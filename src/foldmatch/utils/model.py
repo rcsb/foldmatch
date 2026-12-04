@@ -20,10 +20,10 @@ from foldmatch.search import scoring_system
 from foldmatch.search.scoring_system import BundleMismatchError, BundleUnavailableError, EsmCodesSystem
 
 REPO_ID = "rcsb/rcsb-embedding-model"
-FILE_NAME = "rcsb-embedding-model.pt"
-REVISION = "410606e40b1bb7968ce318c41009355c3ac32503"
+FILE_NAME = "rcsb-embedding-model-po43.pt"
+REVISION = "d0a075aac804f75869342c01558106ca489c3797"
 # sha256 of FILE_NAME at REVISION (its Hugging Face LFS blob name), checked by download-models.
-AGGREGATOR_SHA256 = "0dc20e4fb5f5767bd1c30c9e67b011186c2c68d8eef596ffad121388c567b687"
+AGGREGATOR_SHA256 = "213501d4bb4a7c446bbdb3e0c6ea48f2ccf1b7c70dffa40e4c1ce87158e09e08"
 
 
 class AggregatorWeightsMismatchError(ValueError):
