@@ -1,6 +1,6 @@
 # FoldMatch
 
-**Version** 0.15.0
+**Version** 0.16.0
 
 
 ## Overview
@@ -237,6 +237,8 @@ fm-search similarity-graph  --db-path dbs/my_db --output-file graph.graphml
 ```
 
 All `build` commands accept `--index-type [auto|flat|hnsw|ivf_pq]` and IVF-PQ tuning flags (`--ivf-nlist`, `--ivf-nprobe`). See `fm-search <subcommand> --help` for the full surface.
+
+**A database's aggregator.** Embeddings of different aggregator weights cannot be compared, so FoldMatch records which aggregator computed a set of vectors: every database's `.metadata` holds the sha256 of the aggregator weights file (a subset, such as clustering's representatives, copies its parent's), and so does the schema metadata of the Parquet files of chain or assembly embeddings that `fm-embedding` and the split builds write. `query`, `cluster` and `similarity-graph` refuse a database that records another aggregator, or none (every database built by FoldMatch 0.15.0 or earlier), before its index is read: rebuild it with this FoldMatch. `stats` shows the recorded aggregator. `build embeddings` and `query embedding` refuse a Parquet file that records another aggregator; `.pt` and `.csv` files, whose formats hold no metadata, and Parquet files of FoldMatch 0.15.0 or earlier record none, and are read as this FoldMatch's aggregator's, with one WARNING: make sure they were computed with it. The split builds (`build sequences-embed`, then `sequences-index` or `residue-codes --from-shards`) refuse shards that do not record this FoldMatch's aggregator. ESM3 residue embeddings and residue codes do not depend on the aggregator, so stored residue embedding files only need to be aggregated again (`inference chain-embedding` or `inference assembly-embedding`), not computed again.
 
 `cluster` and `similarity-graph` work on every database type (`--method greedy-leiden` and `--use-gpu-index` on `flat` and `ivf_pq` only). On `ivf_pq` a score is estimated from the PQ codes (the chain's decoded embedding, normalised, against each stored code, as in `query db`), so two identical chains score close to, but not exactly, 1. With `--method leiden` (the default) the k-NN search takes time in proportion to the number of chains and `--max-neighbors`, whatever `--threshold`; `--method greedy` searches only chains no representative has taken, so its time also depends on `--threshold` and on database order. The graph's memory grows with the number of edges, which `--threshold` and `--max-neighbors` bound (at most `--max-neighbors` edges from each chain's search, plus the rescued edges below), and the Leiden step's memory also grows with the number of chains. The Leiden step runs a fixed number of iterations of Leiden (modularity at `--resolution`), 10 unless `--leiden-iterations` says otherwise; `--seed` makes it repeatable. With the default `--leiden-backend igraph` (python-igraph) it runs on one CPU thread. `--leiden-backend networkit` runs NetworKit's ParallelLeiden on `--leiden-threads` threads (default: every OpenMP thread; 1 on macOS, where more are refused), 5-25x faster on large graphs at 64 threads on Linux (126 s against 2,111 s on a 10M-chain graph); there `--leiden-iterations` is a maximum, and the same `--seed` gives the same clusters only with `--leiden-threads 1` (on more threads `--seed` logs a WARNING; repeats at 64 threads agreed at AMI 0.984-0.996 on CATH and Swiss-Prot graphs, 0.795-0.805 on decoy-heavy 10M- and 30.4M-chain graphs). It needs `pip install 'foldmatch[networkit]'`; without it the run is refused before the database is loaded.
 
@@ -731,7 +733,9 @@ The embedding model is trained to predict structural similarity by approximating
 Residue-wise embeddings of protein structures are computed using the [ESM3](https://www.evolutionaryscale.ai/) generative protein language model.
 
 ### **Residue Embedding Aggregator**
-The aggregation component consists of six transformer encoder layers, each with a 3,072-neuron feedforward layer and ReLU activations. After processing through these layers, a summation pooling operation is applied, followed by 12 fully connected residual layers that refine the embeddings into a single 1,536-dimensional vector.
+The aggregation component consists of six transformer encoder layers, each with a 3,072-neuron feedforward layer and ReLU activations. After processing through these layers, a summation pooling operation is applied, followed by 12 fully connected residual layers and a final linear layer that produce a single 1,536-dimensional vector.
+
+Since 0.16.0 FoldMatch uses the PO43 weights (`rcsb-embedding-model-po43.pt` in the [rcsb/rcsb-embedding-model](https://huggingface.co/rcsb/rcsb-embedding-model) repository on Hugging Face), whose output layer is linear; FoldMatch 0.15.0 and earlier used `rcsb-embedding-model.pt`, which ends in a ReLU. The two models' embeddings and scores are not comparable: databases must be rebuilt (see above). The score thresholds and defaults (`--threshold` 0.8 for queries and clustering, `--greedy-threshold` 0.9, `--resolution` 20) are unchanged; they were measured with the earlier model. With sequence input, PO43 is less accurate than the earlier model on very short chains (peptides under 30 residues).
 
 ---
 
