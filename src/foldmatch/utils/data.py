@@ -550,9 +550,11 @@ def stream_embeddings(
     else the first one's (Parquet files are read first, then .pt, then .csv). A single file is
     handled as a degenerate directory-of-one; ``file_extension`` is ignored in that case. A
     folder's subfolders are not read, not even one named like an embedding file, which is
-    skipped with a WARNING unless ``warn_folders`` is False (:func:`embedding_files`).
+    skipped with a WARNING unless ``warn_folders`` is False (:func:`embedding_files`). Before any vector is read, the
+    files' aggregator is checked (:func:`check_embedding_aggregators`).
     """
     parquet_files, point_files = embedding_files(path, file_extension, warn_folders=warn_folders)
+    check_embedding_aggregators(parquet_files, point_files)
 
     by_id = {}
     for f in point_files:
@@ -583,6 +585,32 @@ def stream_embeddings(
             ids_buf, emb_buf = [], []
     if ids_buf:
         yield ids_buf, np.ascontiguousarray(np.stack(emb_buf))
+
+
+def check_embedding_aggregators(parquet_files: List[Path], point_files: List[Path]) -> None:
+    """Refuse (:class:`~foldmatch.aggregator_identity.AggregatorMismatchError`) a Parquet file of embeddings that
+    records another aggregator than this FoldMatch's; warn once about the files that record none, which are read as
+    this FoldMatch's: every .pt and .csv file (their formats hold no metadata) and the Parquet files of FoldMatch 0.15.0
+    or earlier (or of other tools). Reads the Parquet footers only."""
+    from foldmatch import aggregator_identity
+    pinned = aggregator_identity.current()
+    unrecorded = len(point_files)
+    for f in parquet_files:
+        try:
+            recorded = aggregator_identity.from_parquet_metadata(pq.read_schema(f).metadata)
+        except (pa.ArrowException, OSError):
+            recorded = None  # an unreadable file: _parquet_vectors refuses it, naming it
+        if recorded is None:
+            unrecorded += 1
+        elif recorded != pinned:
+            aggregator_identity.check(recorded, f"The embedding file {f}",
+                                      remedy="compute its embeddings again with this FoldMatch")
+    if unrecorded:
+        logging.getLogger(__name__).warning(
+            f"{unrecorded} of the {len(parquet_files) + len(point_files)} embedding file(s) do not record the "
+            f"aggregator that computed them (.pt and .csv files never do; Parquet files of FoldMatch 0.15.0 or earlier "
+            f"do not): they are read as this FoldMatch's aggregator's ({aggregator_identity.short(pinned)}). "
+            f"Embeddings of another aggregator cannot be compared with them (see the CHANGELOG, 0.16.0).")
 
 
 def embedding_files(path: Path, file_extension: Optional[str] = None, *,

@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
 
+from foldmatch import aggregator_identity
 from foldmatch.errors import RefusalError
 from foldmatch.types.api_types import IndexConfig, IndexType
 
@@ -151,6 +152,9 @@ class FaissEmbeddingDatabase:
         self.n_gpus = 0
         self.index_type = None
         self.index_config: Optional[IndexConfig] = None
+        # The aggregator whose vectors the database holds (aggregator_identity.DB_KEY): the pinned one for a build,
+        # the metadata's value (None if it records none: FoldMatch 0.15.0 or earlier) for a load.
+        self.aggregator_sha256: Optional[str] = None
 
     def create_database(
             self,
@@ -171,6 +175,8 @@ class FaissEmbeddingDatabase:
         config = index_config or IndexConfig()
         self.index_config = config
         self.index_type = index_type
+        # The vectors are this FoldMatch's (computed by it, or pre-computed files checked by stream_embeddings).
+        self.aggregator_sha256 = aggregator_identity.current()
         if index_type == IndexType.ivf_pq:
             if use_gpu:
                 logger.warning("use_gpu is not supported for ivf_pq builds; running on CPU.")
@@ -429,6 +435,7 @@ class FaissEmbeddingDatabase:
             'index_type': index_type,
             'index_config': config,
             'parent': parent,
+            aggregator_identity.DB_KEY: self.aggregator_sha256,
         }
         # The metadata file is written last: load_database refuses a folder without it.
         with open(db_folder / f"{index_name}.metadata", 'wb') as f:
@@ -518,12 +525,15 @@ class FaissEmbeddingDatabase:
             subset.add(np.ascontiguousarray(block[rows[lo:hi] - start]))
         faiss.write_index(subset, str(db_folder / f"{index_name}.index"))
 
-    def load_database(self, use_gpu: bool = False):
+    def load_database(self, use_gpu: bool = False, check_aggregator: bool = True):
         """
         Load an existing FAISS database.
 
         Args:
             use_gpu: Whether to load the index to GPU (if available)
+            check_aggregator: Refuse (:class:`~foldmatch.aggregator_identity.AggregatorMismatchError`), before the
+                index is read, a database whose metadata does not record this FoldMatch's aggregator (another one,
+                or none: FoldMatch 0.15.0 or earlier). False only for commands that compare no vectors (``stats``).
         """
         index_file = self.db_folder / f"{self.index_name}.index"
         metadata_file = self.db_folder / f"{self.index_name}.metadata"
@@ -537,6 +547,9 @@ class FaissEmbeddingDatabase:
         self.dimension = metadata['dimension']
         self.index_type = metadata.get('index_type', IndexType.auto)
         self.index_config = metadata.get('index_config')
+        self.aggregator_sha256 = metadata.get(aggregator_identity.DB_KEY)
+        if check_aggregator:
+            aggregator_identity.check(self.aggregator_sha256, f"The database {self.db_folder / self.index_name}")
 
         if self.index_type == IndexType.ivf_pq:
             # The populated index was saved by _create_ivf_pq_ondisk after the
@@ -790,7 +803,8 @@ class FaissEmbeddingDatabase:
             "db_path": str(self.db_folder),
             "index_type": type(self.index).__name__,
             "on_gpu": self.is_gpu_index,
-            "gpu_available": _has_gpu_support()
+            "gpu_available": _has_gpu_support(),
+            "aggregator_sha256": self.aggregator_sha256,
         }
 
     def _save(self):
@@ -816,6 +830,7 @@ class FaissEmbeddingDatabase:
             'dimension': self.dimension,
             'index_type': self.index_type,
             'index_config': self.index_config,
+            aggregator_identity.DB_KEY: self.aggregator_sha256,
         }
         with open(metadata_file, 'wb') as f:
             pickle.dump(metadata, f)

@@ -41,6 +41,11 @@ def _shard(folder: Path, embeddings: dict, name: str = "inference", rank: int = 
     return folder / f"{name}-{rank}.parquet"
 
 
+def _folder_warnings(lines):
+    """The WARNING lines but the one about .pt and .csv files that do not record their aggregator (0.16.0)."""
+    return [line for line in lines if "do not record the aggregator" not in line]
+
+
 def _files(writer, folder: Path, embeddings: dict) -> Path:
     files = writer(str(folder))
     for dom_id, embedding in embeddings.items():
@@ -106,14 +111,15 @@ class EmbeddingFolderTest(unittest.TestCase):
                                        f"not read: {', '.join(skipped)}. {_ADVICE}"])
         with self.assertLogs(_LOGGER, "WARNING") as logs:
             ids, vectors = _read(folder)
-        self.assertEqual(len(logs.output), 1)
+        self.assertEqual(len(_folder_warnings(logs.output)), 1)
         plain_ids, plain_vectors = _read(plain)
         self.assertEqual(ids, plain_ids + ["file-link"])
         np.testing.assert_array_equal(vectors[:len(plain_ids)], plain_vectors)
-        with self.assertNoLogs(_LOGGER, "WARNING"):
+        with self.assertLogs(_LOGGER, "WARNING") as logs:
             self.assertEqual(embedding_files(folder, warn_folders=False), (parquet_files, point_files))
             _read(folder, warn_folders=False)
             refuse_repeated_query_ids(folder)   # the part of dataset.parquet repeats the shard's ids: not read
+        self.assertEqual(_folder_warnings(logs.output), [])  # only the .pt / .csv files' aggregator warning
 
     def test_a_folder_with_only_such_folders(self):
         """No embedding file: today's error, which names the skipped folders too; the WARNING as well."""
@@ -163,7 +169,7 @@ class EmbeddingFolderTest(unittest.TestCase):
                     logging.getLogger(_LOGGER).info("start")
                     result = CliRunner().invoke(search.app, [str(a) for a in args])
                 self.assertEqual(result.exit_code, 0, f"{args}: {result.output} {result.exception!r}")
-                warnings.append([line for line in logs.output if line.startswith("WARNING")])
+                warnings.append(_folder_warnings(line for line in logs.output if line.startswith("WARNING")))
             self.assertEqual([len(w) for w in warnings], [0, 0] if name == "plain" else [1, 1])
             outputs[name] = {suffix: Path(f"{db}{suffix}").read_bytes() for suffix in (".index", ".metadata")}
             outputs[name]["hits"] = hits.read_bytes()

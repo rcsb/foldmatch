@@ -599,9 +599,12 @@ class WriterTest(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_a_plain_writer_keeps_the_legacy_schema_and_bytes(self):
+        """The legacy columns and row groups; since 0.16.0 the schema metadata records the aggregator (and nothing
+        else), so the files equal the legacy writer's but for that metadata."""
+        from foldmatch import aggregator_identity
         writer = ParquetBatchWriter(self.tmp, "x")
         self.assertEqual(writer.schema, pa.schema([("id", pa.string()), ("embedding", pa.list_(pa.float32()))]))
-        self.assertIsNone(writer.schema.metadata)
+        self.assertEqual(writer.schema.metadata, aggregator_identity.parquet_metadata())
         self.assertIsNone(writer.byte_budget)
         rows = _rows(7)
         for buffer_size in (16384, 3):
@@ -616,8 +619,13 @@ class WriterTest(unittest.TestCase):
                         prediction = _prediction(rows[start:start + 2], rs.RESIDUE_CODES if size == 4 else None)
                         new.write_on_batch_end(_TRAINER, None, prediction, None, None, 0, 0)
                     new.on_predict_end(_TRAINER, None)
-                    self.assertEqual(_sha256(self.tmp / f"new{buffer_size}_{size}-0.parquet"),
-                                     _sha256(self.tmp / f"legacy{buffer_size}-0.parquet"))
+                    new_file = pq.ParquetFile(self.tmp / f"new{buffer_size}_{size}-0.parquet")
+                    legacy_file = pq.ParquetFile(self.tmp / f"legacy{buffer_size}-0.parquet")
+                    self.assertEqual(new_file.schema_arrow.metadata, aggregator_identity.parquet_metadata())
+                    self.assertEqual([new_file.metadata.row_group(i).num_rows for i in range(new_file.num_row_groups)],
+                                     [legacy_file.metadata.row_group(i).num_rows
+                                      for i in range(legacy_file.num_row_groups)])
+                    self.assertTrue(new_file.read().replace_schema_metadata(None).equals(legacy_file.read()))
 
     def test_the_schema_is_fixed_at_construction(self):
         for residue_output in rs.RESIDUE_OUTPUTS:
@@ -628,11 +636,13 @@ class WriterTest(unittest.TestCase):
                     (residue_output, pa.large_binary()), ("seq_sha1", pa.binary(20))])
                 metadata = dict(schema.metadata)
                 record = json.loads(metadata.pop(b"foldmatch.pass"))
+                from foldmatch import aggregator_identity
                 self.assertEqual(metadata, {
                     b"foldmatch.residue_output": residue_output.encode(),
                     b"foldmatch.system": b"esm-codes-v1",
                     b"foldmatch.encoding_digest": SYSTEM.encoding_digest().encode(),
                     b"foldmatch.system_digest": SYSTEM.digest().encode(),
+                    **aggregator_identity.parquet_metadata(),
                 })
                 self.assertEqual(tuple(sorted(record)), tuple(sorted(rs.PASS_KEYS)))
                 self.assertEqual({k: record[k] for k in ("min_res_n", "accelerator", "world_size", "esm_precision",

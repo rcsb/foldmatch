@@ -1543,7 +1543,9 @@ def show_statistics(
     embedding_db = EmbeddingDatabase(
         db_path=db_path
     )
-    embedding_db.load()
+    # stats compares no vectors: a database of another aggregator, or of FoldMatch 0.15.0 or earlier, is shown, with
+    # the aggregator it records.
+    embedding_db.load(check_aggregator=False)
     stats = embedding_db.get_db_statistics()
 
     logging.info("DATABASE STATISTICS")
@@ -1555,6 +1557,10 @@ def show_statistics(
     logging.info(f"Total embeddings: {stats['total_embeddings']}")
     logging.info(f"On GPU:           {stats['on_gpu']}")
     logging.info(f"GPU available:    {stats['gpu_available']}")
+    from foldmatch import aggregator_identity
+    recorded = stats['aggregator_sha256']
+    logging.info(f"Aggregator:       {recorded or 'not recorded (built by FoldMatch 0.15.0 or earlier)'}"
+                 + ("" if recorded == aggregator_identity.current() else "  (not this FoldMatch's: rebuild it)"))
     logging.info("="*80 + "\n")
 
 

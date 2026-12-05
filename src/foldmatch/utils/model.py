@@ -22,8 +22,10 @@ from foldmatch.search.scoring_system import BundleMismatchError, BundleUnavailab
 REPO_ID = "rcsb/rcsb-embedding-model"
 FILE_NAME = "rcsb-embedding-model-po43.pt"
 REVISION = "d0a075aac804f75869342c01558106ca489c3797"
-# sha256 of FILE_NAME at REVISION (its Hugging Face LFS blob name), checked by download-models.
-AGGREGATOR_SHA256 = "213501d4bb4a7c446bbdb3e0c6ea48f2ccf1b7c70dffa40e4c1ce87158e09e08"
+# sha256 of FILE_NAME at REVISION (its Hugging Face LFS blob name), checked by download-models and recorded by every
+# database (foldmatch.aggregator_identity). Defined in a module that imports nothing, so that those checks do not
+# import huggingface_hub; change it there with the three pins above.
+from foldmatch.utils.model_pins import AGGREGATOR_SHA256  # noqa: E402,F401
 
 
 class AggregatorWeightsMismatchError(ValueError):
