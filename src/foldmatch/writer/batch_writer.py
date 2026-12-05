@@ -197,8 +197,9 @@ class JsonStorage(DataFrameStorage):
 class ParquetBatchWriter(BasePredictionWriter):
     """Per-rank Parquet shard ``{output_path}/{df_id}-{rank}.parquet``, written in row groups.
 
-    Without ``residue_output`` the schema is the legacy ``id | embedding`` (``list<float32>``, no metadata) and a
-    prediction's elements beyond ``(embeddings, ids)`` are dropped, so plain passes write the same bytes as before. A
+    Without ``residue_output`` the schema is the legacy ``id | embedding`` (``list<float32>``), whose only metadata
+    records the aggregator (:mod:`foldmatch.aggregator_identity`, since 0.16.0), and a prediction's elements beyond
+    ``(embeddings, ids)`` are dropped, so plain passes write the same columns and row groups as before. A
     row holds one embedding vector (a chain, assembly or sequence embedding), so a tensor with more than one axis
     longer than 1 is refused.
 
@@ -212,7 +213,8 @@ class ParquetBatchWriter(BasePredictionWriter):
     With ``residue_output`` (``"residue_codes"`` for builds, ``"query_encoding"`` for queries) and the scoring
     ``system``, the schema, fixed here, adds the payload column (``large_binary``) and ``seq_sha1``
     (``fixed_size_binary(20)``), with the metadata ``foldmatch.residue_output``, ``foldmatch.system``,
-    ``foldmatch.encoding_digest`` and ``foldmatch.system_digest`` (:mod:`foldmatch.search.residue_shards`), and the
+    ``foldmatch.encoding_digest``, ``foldmatch.system_digest`` (:mod:`foldmatch.search.residue_shards`), the
+    aggregator's ``foldmatch.aggregator_sha256``, and the
     pass record ``foldmatch.pass`` (``min_res_n`` and ``esm_revision`` given here; the device type, its ESM3
     precision and the number of ranks added at the start of the pass, before any row is written). Every prediction
     must then be ``(embeddings, ids, payloads, seq_sha1s)``: a writer with a column refuses one without it, and

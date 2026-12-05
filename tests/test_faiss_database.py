@@ -13,6 +13,7 @@ import lightning  # noqa: F401
 import faiss
 import numpy as np
 
+from foldmatch import aggregator_identity
 from foldmatch.search import faiss_database
 from foldmatch.search.faiss_database import FaissEmbeddingDatabase
 from foldmatch.types.api_types import IndexConfig, IndexType
@@ -33,7 +34,8 @@ def _write_one_vector_per_cell_database(folder: Path, name: str, nlist: int) -> 
     faiss.write_index(index, str(folder / f"{name}.index"))
     with open(folder / f"{name}.metadata", "wb") as f:
         pickle.dump({"embedding_ids": [f"chain{i}" for i in range(nlist)], "dimension": d,
-                     "index_type": IndexType.ivf_pq, "index_config": IndexConfig(nlist=nlist, nprobe=4)}, f)
+                     "index_type": IndexType.ivf_pq, "index_config": IndexConfig(nlist=nlist, nprobe=4),
+                     aggregator_identity.DB_KEY: aggregator_identity.current()}, f)
     return vectors
 
 
