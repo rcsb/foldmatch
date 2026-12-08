@@ -35,7 +35,7 @@ class EmbeddingDatabase:
         self.db = FaissEmbeddingDatabase(self.db_folder, self.index_name)
         self._use_gpu_for_search = use_gpu_for_search
 
-    def load(self, use_gpu: Optional[bool] = None, nprobe: Optional[int] = None):
+    def load(self, use_gpu: Optional[bool] = None, nprobe: Optional[int] = None, check_aggregator: bool = True):
         """Load the on-disk FAISS index and metadata into memory.
 
         Read-side callers (search, stats, export) must call this before using
@@ -46,10 +46,12 @@ class EmbeddingDatabase:
             nprobe: Optional override of the search-time IVF nprobe. When set,
                 supersedes the value baked into the index at build time. No-op
                 for non-IVF indexes (flat / hnsw).
+            check_aggregator: Refuse a database built with another aggregator, or by FoldMatch 0.15.0 or earlier
+                (:meth:`FaissEmbeddingDatabase.load_database`). False only for ``stats``.
         """
         if use_gpu is None:
             use_gpu = self._use_gpu_for_search
-        self.db.load_database(use_gpu=use_gpu)
+        self.db.load_database(use_gpu=use_gpu, check_aggregator=check_aggregator)
         if nprobe is not None:
             self.db.set_nprobe(nprobe)
 

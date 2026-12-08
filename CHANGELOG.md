@@ -6,6 +6,59 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While the major version is `0`, breaking changes are released in a minor bump.
 
+## [0.16.0] - 2026-12-04
+
+### Changed
+
+- **A new aggregator model, PO43** (breaking: every database must be
+  rebuilt). FoldMatch now loads `rcsb-embedding-model-po43.pt` from
+  `rcsb/rcsb-embedding-model` on Hugging Face (revision `d0a075aa`, sha256
+  `213501d4...`) instead of `rcsb-embedding-model.pt`. PO43 has the same
+  architecture, with new weights, and `ResidueEmbeddingAggregator` now ends in
+  its linear layer: the output ReLU is removed (it has no weights, so the
+  state-dict keys are unchanged; the earlier weights no longer load into the
+  class as they were used). PO43 finds more structural relatives than the
+  earlier model on CATH, SCOPe40 and large sequence-search benchmarks; with
+  sequence input it is less accurate on very short chains (peptides under 30
+  residues). Its scores are on another scale: chain and assembly embeddings,
+  and the scores between them, change for every input.
+- **Score thresholds and defaults are unchanged** (`--threshold` 0.8 for the
+  queries, `cluster` and `similarity-graph`; `--greedy-threshold` 0.9 and
+  `--resolution` 20 for `--method greedy-leiden`). They were measured with
+  the earlier model.
+- **Databases record their aggregator, and a database of another one is
+  refused** (breaking). A database's `.metadata` holds the sha256 of the
+  aggregator weights that computed its vectors (`aggregator_sha256`; a
+  subset copies its parent's). `query`, `cluster` and `similarity-graph`
+  refuse, before the index is read, a database that records another
+  aggregator or none (every database built by FoldMatch 0.15.0 or earlier),
+  with `Error: ... rebuild it with this FoldMatch` (exit status 1,
+  `AggregatorMismatchError`, a `RefusalError`). `stats` still opens such a
+  database and shows the aggregator it records.
+  `FaissEmbeddingDatabase.load_database` and `EmbeddingDatabase.load` take
+  `check_aggregator` (default True).
+- **Parquet files of chain and assembly embeddings record their aggregator**
+  (`foldmatch.aggregator_sha256` in the schema metadata): the output of
+  `fm-embedding` and the shards of the split builds. Their columns and row
+  groups are unchanged. The split builds (`build sequences-index`, `build
+  residue-codes --from-shards`) refuse shards that do not record this
+  FoldMatch's aggregator, so shards embedded by 0.15.0 must be embedded
+  again.
+- **Pre-computed embedding files** (`build embeddings`, `query embedding`):
+  a Parquet file that records another aggregator is refused. `.pt` and
+  `.csv` files, whose formats hold no metadata, and Parquet files of
+  FoldMatch 0.15.0 or earlier record none: they are read as this FoldMatch's
+  aggregator's, with one WARNING naming how many. Embeddings computed with
+  0.15.0 must be computed again.
+- **To move to 0.16.0**: rebuild every database, index and clustering work
+  folder, and recompute stored chain and assembly embeddings. ESM3 residue
+  embeddings and residue codes do not depend on the aggregator, so stored
+  residue embedding files only need to be aggregated again (`inference
+  chain-embedding` or `assembly-embedding`).
+- The aggregator's sha256 moves to `foldmatch.utils.model_pins`
+  (re-exported as `foldmatch.utils.model.AGGREGATOR_SHA256`), so the checks
+  above do not import huggingface_hub.
+
 ## [0.15.0] - 2026-11-25
 
 ### Changed

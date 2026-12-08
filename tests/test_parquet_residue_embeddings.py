@@ -202,7 +202,8 @@ class ResidueParquetTest(unittest.TestCase):
         path = folder / "inference-0.parquet"
         schema = pq.read_schema(path)
         self.assertEqual(schema.field("embedding").type, pa.list_(pa.float32()))
-        self.assertIsNone(schema.metadata)
+        from foldmatch import aggregator_identity
+        self.assertEqual(schema.metadata, aggregator_identity.parquet_metadata())  # the aggregator only (0.16.0)
         table = pq.read_table(path)
         self.assertEqual(table.column("id").to_pylist(), list(vectors))
         np.testing.assert_array_equal(np.stack(table.column("embedding").to_numpy(zero_copy_only=False)),

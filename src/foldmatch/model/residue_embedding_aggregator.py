@@ -30,8 +30,7 @@ class ResidueEmbeddingAggregator(nn.Module):
             self.embedding = nn.Sequential(OrderedDict([
                 ('norm', nn.LayerNorm(input_features)),
                 ('dropout', nn.Dropout(p=self.dropout)),
-                ('linear', nn.Linear(input_features, hidden_layer)),
-                ('activation', nn.ReLU())
+                ('linear', nn.Linear(input_features, hidden_layer))
             ]))
         else:
             res_block = OrderedDict([(
@@ -40,8 +39,7 @@ class ResidueEmbeddingAggregator(nn.Module):
             ) for i in range(res_block_layers)])
             res_block.update([
                 ('dropout', nn.Dropout(p=self.dropout)),
-                ('linear', nn.Linear(input_features, hidden_layer)),
-                ('activation', nn.ReLU())
+                ('linear', nn.Linear(input_features, hidden_layer))
             ])
             self.embedding = nn.Sequential(res_block)
 

@@ -425,12 +425,16 @@ class CodeFilesTest(_Case):
                                   "encoder_precision": "fp32-no-tf32", "esm_revision": ESM_REVISION})
                 table = pq.read_table(codes / "inference-codes-0.parquet")
                 self.assertEqual(table.column("seq_sha1").to_pylist(), [_sha1(s) for s in sequences])
-                # The embeddings' Parquet is untouched: no metadata, the legacy columns for chain embeddings
+                # The embeddings' Parquet is untouched: the legacy columns for chain embeddings, whose only metadata
+                # records the aggregator (0.16.0); residue embeddings have none
+                from foldmatch import aggregator_identity
                 self.assertEqual(names(out), ["inference-0.parquet"])
                 embeddings = pq.read_schema(out / "inference-0.parquet")
-                self.assertIsNone(embeddings.metadata)
                 if command == "chain":
+                    self.assertEqual(embeddings.metadata, aggregator_identity.parquet_metadata())
                     self.assertEqual(embeddings.names, ["id", "embedding"])
+                else:
+                    self.assertIsNone(embeddings.metadata)
 
     def test_min_res_n_filters_both(self):
         _, reference, ids, _ = _f2c()

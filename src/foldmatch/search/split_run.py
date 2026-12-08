@@ -44,12 +44,14 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from foldmatch import aggregator_identity
 from foldmatch.errors import RefusalError
 from foldmatch.search.db_path import parse_db_path
 from foldmatch.search.residue_code_store import _fsync_dir
 from foldmatch.search.residue_shards import (
     _SHARD_PREFIX, BASE_FIELDS, ID, PASS_KEYS, PAYLOAD_TYPE, RESIDUE_CODES, SEQ_SHA1, SEQ_SHA1_TYPE,
-    ResidueShardError, _column_types, check_shards, read_shard_info, run_shard_files, shard_run_ids, shard_schema, shards_pass_record,
+    ResidueShardError, _column_types, check_shard_aggregators, check_shards, read_shard_info, run_shard_files,
+    shard_run_ids, shard_schema, shards_pass_record,
 )
 from foldmatch.search.sequence_store import SequenceStore
 from foldmatch.utils.dist import RUN_ID_ENV, is_run_id
@@ -238,13 +240,15 @@ def _listed(paths, limit: int = _EXAMPLES) -> str:
 
 
 def check_plain_footers(paths: Sequence) -> None:
-    """Refuse unless every shard is a plain one: the legacy schema ``id | embedding`` (``shard_schema(None)``) with no
-    ``foldmatch.*`` metadata, as a pass without ``--residue-codes`` writes it."""
+    """Refuse unless every shard is a plain one: the legacy columns ``id | embedding`` (``shard_schema(None)``) with
+    no ``foldmatch.*`` metadata but the aggregator's, as a pass without ``--residue-codes`` writes it; then refuse
+    unless every shard records this FoldMatch's aggregator (shards of FoldMatch 0.15.0 or earlier record none)."""
     want = _column_types(shard_schema(None))
     bad = []
     for path in paths:
         schema = _read_schema(path)
-        foldmatch_keys = [key for key in (schema.metadata or {}) if key.startswith(b"foldmatch.")]
+        foldmatch_keys = [key for key in (schema.metadata or {}) if key.startswith(b"foldmatch.")
+                          and key != aggregator_identity.META_AGGREGATOR]
         if _column_types(schema) != want or foldmatch_keys:
             bad.append((Path(path), schema, foldmatch_keys))
     if bad:
@@ -256,6 +260,7 @@ def check_plain_footers(paths: Sequence) -> None:
             f"residue codes): {_listed(p for p, _, _ in bad)}. E.g. {shown}. A run without residue codes has only "
             f"plain shards: these were written by another pass, or changed since."
         )
+    check_shard_aggregators([read_shard_info(p) for p in paths])
 
 
 _CODES_COLUMNS = _column_types(pa.schema(list(BASE_FIELDS) + [(RESIDUE_CODES, PAYLOAD_TYPE),
@@ -321,6 +326,8 @@ def check_codes_footers(paths: Sequence, *, system=None, expect: Optional[Dict[s
             f"{len(bad)} of the {len(infos)} shard(s) do not record a pass with --min-res-n {min_res_n} on "
             f"{world_size} rank(s): {shown}{', ...' if len(bad) > _EXAMPLES else ''}."
         )
+    if expect is not None:  # check_shards (with system) has checked the aggregator
+        check_shard_aggregators(infos)
     return shards_pass_record(infos)
 
 

@@ -29,7 +29,8 @@ shard's footer before any data and refuse shards without the column, mixed shard
 digests) and stale shards (another system's encoding): residue codes need the system's ``encoding_digest`` (a system
 that differs only in its statistics may reuse them), query encodings its ``digest`` too.
 
-A plain pass (no residue output) keeps the legacy schema ``id | embedding`` with no metadata, byte for byte.
+A plain pass (no residue output) keeps the legacy columns ``id | embedding``; its only metadata records the aggregator
+(:mod:`foldmatch.aggregator_identity`, since 0.16.0).
 
 A run's shards are ``emb_<run id>-<rank>.parquet`` (:func:`run_shard_files`, :func:`shard_run_ids`; also imported
 from ``foldmatch.search.embedding_computer``).
@@ -58,6 +59,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from foldmatch import aggregator_identity
 from foldmatch.utils.dist import is_run_id
 
 RESIDUE_CODES = "residue_codes"
@@ -87,7 +89,7 @@ ENCODER_PRECISION = "fp32-no-tf32"
 
 logger = logging.getLogger(__name__)
 
-#: The legacy shard schema (``id | embedding``), unchanged for plain passes.
+#: The legacy shard columns (``id | embedding``), unchanged for plain passes (whose metadata records the aggregator).
 BASE_FIELDS = ((ID, pa.string()), (EMBEDDING, pa.list_(pa.float32())))
 PAYLOAD_TYPE = pa.large_binary()
 SEQ_SHA1_TYPE = pa.binary(SEQ_SHA1_BYTES)
@@ -182,17 +184,19 @@ def pass_metadata(record: Dict[str, Any]) -> dict:
 
 def shard_schema(residue_output: Optional[str] = None, system=None, record: Optional[Dict[str, Any]] = None
                  ) -> pa.Schema:
-    """The shard schema: the legacy ``id | embedding`` (no metadata) without a residue output, else with the
-    residue column, ``seq_sha1`` and the metadata of ``system`` (required then) and of the pass ``record``
-    (:func:`pass_record`; one with every field unknown by default)."""
+    """The shard schema: the legacy columns ``id | embedding`` without a residue output, else with the residue
+    column, ``seq_sha1`` and the metadata of ``system`` (required then) and of the pass ``record``
+    (:func:`pass_record`; one with every field unknown by default). Every shard's metadata records the aggregator of
+    its embeddings (:data:`~foldmatch.aggregator_identity.META_AGGREGATOR`, this FoldMatch's)."""
     residue_output = check_residue_output(residue_output)
     if residue_output is None:
         if record is not None:
             raise ValueError("a pass record is only kept in a shard with a residue output")
-        return pa.schema(list(BASE_FIELDS))
+        return pa.schema(list(BASE_FIELDS), metadata=aggregator_identity.parquet_metadata())
     if system is None:
         raise ValueError(f"a {residue_output} shard schema needs the scoring system")
     metadata = shard_metadata(residue_output, system)
+    metadata.update(aggregator_identity.parquet_metadata())
     metadata.update(pass_metadata(pass_record() if record is None else record))
     return pa.schema(list(BASE_FIELDS) + [(residue_output, PAYLOAD_TYPE), (SEQ_SHA1, SEQ_SHA1_TYPE)],
                      metadata=metadata)
@@ -281,6 +285,8 @@ class ShardInfo:
     system_digest: Optional[str]
     column_types: tuple
     pass_record: Optional[Dict[str, Any]] = field(default=None, compare=False)
+    #: The aggregator of the shard's embeddings (None: none recorded, FoldMatch 0.15.0 or earlier).
+    aggregator_sha256: Optional[str] = field(default=None, compare=False)
 
     @property
     def key(self) -> tuple:
@@ -330,7 +336,8 @@ def read_shard_info(path) -> ShardInfo:
             raise ResidueShardError(f"{path}: its {META_PASS.decode()} metadata is not a JSON object")
     return ShardInfo(path=Path(path), residue_output=text(META_RESIDUE_OUTPUT), system=text(META_SYSTEM),
                      encoding_digest=text(META_ENCODING_DIGEST), system_digest=text(META_SYSTEM_DIGEST),
-                     column_types=_column_types(schema), pass_record=record)
+                     column_types=_column_types(schema), pass_record=record,
+                     aggregator_sha256=aggregator_identity.from_parquet_metadata(meta))
 
 
 def shards_pass_record(infos: Sequence[ShardInfo]) -> Dict[str, Any]:
@@ -349,6 +356,16 @@ def shards_pass_record(infos: Sequence[ShardInfo]) -> Dict[str, Any]:
                        + (f", and they differ in {', '.join(differing)}" if differing else "")
                        + f"; using {infos[0].path.name}'s")
     return out
+
+
+def check_shard_aggregators(infos: Sequence[ShardInfo]) -> None:
+    """Refuse (:class:`~foldmatch.aggregator_identity.AggregatorMismatchError`) unless every shard records this
+    FoldMatch's aggregator: shards embedded by FoldMatch 0.15.0 or earlier record none."""
+    bad = [info for info in infos if info.aggregator_sha256 != aggregator_identity.current()]
+    if bad:
+        more = f" (and {len(bad) - 1} more of the {len(infos)} shards)" if len(bad) > 1 else ""
+        aggregator_identity.check(bad[0].aggregator_sha256, f"The embedding shard {bad[0].path}{more}",
+                                  remedy="embed the sequences again with this FoldMatch")
 
 
 def check_shards(paths: Iterable, residue_output: str, system) -> List[ShardInfo]:
@@ -392,6 +409,7 @@ def check_shards(paths: Iterable, residue_output: str, system) -> List[ShardInfo
     if stale:
         raise ResidueShardError(f"stale embedding shards: {where} hold {info.describe()}, which is not the encoding "
                                 f"of {system.name} ({'; '.join(stale)}). Rebuild them with this FoldMatch.")
+    check_shard_aggregators(infos)
     return infos
 
 
