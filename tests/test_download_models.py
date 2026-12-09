@@ -25,6 +25,7 @@ import textwrap
 import unittest
 from contextlib import ExitStack, contextmanager, redirect_stderr
 from pathlib import Path
+from types import MappingProxyType
 from unittest import mock
 
 import huggingface_hub
@@ -35,6 +36,7 @@ from typer.testing import CliRunner
 import foldmatch
 from foldmatch.cli import args_utils
 from foldmatch.search import scoring_system as ss
+from foldmatch.structural import system as structure_system
 from foldmatch.utils import model
 from foldmatch.utils.esm import loaders
 
@@ -205,6 +207,11 @@ class _HubCase(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         loaders._hashed.clear()
         self.addCleanup(loaders._hashed.clear)
+        # the fake Hub serves one revision per repo: the esm-codes-v1 bundle. The structure-code systems (same repo,
+        # another revision) are tested on the real Hub (StructureBundleDownloadTest), so they are hidden here.
+        patcher = mock.patch.object(structure_system, "REGISTRY", MappingProxyType({}))
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def hub(self, name="hub") -> _FakeHub:
         cache = Path(self._tmp.name) / name
@@ -281,7 +288,7 @@ class DownloadOnlyTest(_HubCase):
                     r = self.invoke(label, "--system", ss.DEFAULT_ESM_CODES, "--system", "nope")
                 self.assertEqual(r.exit_code, 2, r.output)
                 text = " ".join(r.output.replace("\u2502", " ").split())     # rich wraps the message in a box
-                self.assertIn("unknown esm-codes scoring system 'nope'; this FoldMatch knows: "
+                self.assertIn("unknown residue-code system 'nope'; this FoldMatch knows: "
                               f"{', '.join(ss.known_names())}", text)
                 self.assertEqual((hub.calls, refused, _listing(hub.cache)), ([], [], []))
 
@@ -434,7 +441,7 @@ class OfflineSubprocessTest(_HubCase):
         before = _listing(hub.cache)
         for label in CLIS:
             with self.subTest(cli=label):
-                result, lines, stderr = _run(label, hub.cache, pins=SYNTHETIC_PINS)
+                result, lines, stderr = _run(label, hub.cache, "--system", ss.DEFAULT_ESM_CODES, pins=SYNTHETIC_PINS)
                 self.assertEqual(result["exit"], 0, stderr[-3000:])
                 self.assertFalse(result["esm"] or result["lightning"], result)
                 self.assertEqual([line.split(",")[0] for line in lines],
@@ -517,7 +524,7 @@ class RealCacheTest(unittest.TestCase):
         cache = Path(hf_constants.HF_HUB_CACHE)
         repos = [_repo_dir(cache, r) for r in (loaders.ESM_REPO_ID, model.REPO_ID, system.bundle_repo)]
         before = [_listing(r) for r in repos]
-        result, lines, stderr = _run("fm-search", cache)
+        result, lines, stderr = _run("fm-search", cache, "--system", system.name)
         self.assertEqual(result["exit"], 0, stderr[-3000:])
         self.assertFalse(result["esm"] or result["lightning"], result)
         self.assertEqual(len(lines), 3, lines)
@@ -543,6 +550,33 @@ class RealBundleDownloadTest(unittest.TestCase):
             snapshot = _repo_dir(cache, system.bundle_repo) / "snapshots" / system.bundle_revision
             self.assertEqual(lines[-1], f"esm-codes bundle {system.name}: {system.bundle_repo}@"
                                         f"{system.bundle_revision}, 5 files, sha256 verified, in {snapshot}")
+            for name, sha in system.bundle_files:
+                self.assertEqual(model._file_sha256(snapshot / name), sha, name)
+            before = _listing(cache)
+            result, lines2, stderr = _run("fm-search", cache, "--system", system.name, stub=True, offline=True)
+            self.assertEqual(result["exit"], 0, stderr[-3000:])
+            self.assertEqual(lines2, lines)
+            self.assertEqual(_listing(cache), before)
+
+
+class StructureBundleDownloadTest(unittest.TestCase):
+    """``fm-search download-models --system esm-codes-s8`` downloads the published structure-code bundle into an empty
+    cache (ESM3 and the aggregator stubbed), then serves it offline with no new file. Needs the Hub: skipped with
+    HF_HUB_OFFLINE=1."""
+
+    def test_fresh_download_then_offline(self):
+        if hf_constants.HF_HUB_OFFLINE:
+            self.skipTest("needs the Hugging Face Hub (HF_HUB_OFFLINE=1)")
+        system = structure_system.get(structure_system.DEFAULT_STRUCTURE_CODES)
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "hub"
+            cache.mkdir()
+            result, lines, stderr = _run("fm-search", cache, "--system", system.name, stub=True, offline=False)
+            self.assertEqual(result["exit"], 0, stderr[-3000:])
+            snapshot = _repo_dir(cache, system.bundle_repo) / "snapshots" / system.bundle_revision
+            self.assertEqual(lines[-1], f"structure-code bundle {system.name}: {system.bundle_repo}@"
+                                        f"{system.bundle_revision}, {len(system.bundle_files)} files, sha256 verified, "
+                                        f"in {(snapshot / system.bundle_json).parent}")
             for name, sha in system.bundle_files:
                 self.assertEqual(model._file_sha256(snapshot / name), sha, name)
             before = _listing(cache)
