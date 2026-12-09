@@ -279,6 +279,9 @@ class OptionTest(unittest.TestCase):
             result = CliRunner().invoke(embedding.app, ["from-structures", command, "--help"],
                                         env={"COLUMNS": "200"})
             texts[command] = _flat(result.output)
+            if command == "chain":   # P11: the structure codes (tests/test_structure_code_files.py)
+                self.assertIn("Also compute each chain's structure codes", texts[command])
+                continue
             self.assertNotIn("--output-codes-folder PATH", texts[command], command)
             self.assertNotIn("--output-codes-name", texts[command], command)
         for command, text in texts.items():
@@ -1299,9 +1302,11 @@ class LibraryTest(_Case):
                 chain_complete_inference.predict(src_stream=_FASTA, src_from=SrcEsmFrom.fasta, out_folder=tmp,
                                                  out_format=OutFormat.parquet, out_codes_folder=codes,
                                                  residue_output=rs.RESIDUE_CODES)
-            with self.assertRaisesRegex(ValueError, "residue codes needs sequence \\(FASTA\\) input"):
-                chain_complete_inference.predict(src_stream=[("1acb", str(_TEST_PATH / "resources/pdb/1acb.cif"),
-                                                              "1acb")], src_location="stream", out_codes_folder=codes)
+            # Structure input with a codes folder writes structure codes (P11, tests/test_structure_code_files.py);
+            # their CA coordinates need structure input and the codes folder
+            with self.assertRaisesRegex(ValueError, "out_codes_ca adds CA coordinates"):
+                chain_complete_inference.predict(src_stream=_FASTA, src_from=SrcEsmFrom.fasta, out_folder=tmp,
+                                                 out_codes_folder=codes, out_codes_ca=True)
             for predict, kwargs in ((sequence_inference.predict, {"fasta_file": _FASTA}),
                                     (chain_complete_inference.predict, {"src_stream": _FASTA,
                                                                         "src_from": SrcEsmFrom.fasta})):

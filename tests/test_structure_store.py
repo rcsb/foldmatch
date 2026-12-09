@@ -75,8 +75,8 @@ class RecordsTest(unittest.TestCase):
         np.testing.assert_array_equal(rec.row_ca, [0, -1, 1, 2, -1, 3])
         has = np.isfinite(geometry.ca).all(1)
         np.testing.assert_array_equal(rec.ca, geometry.ca[has])
-        np.testing.assert_array_equal(rec.res_id, [10, 12, 13, 15])
-        self.assertEqual(rec.ins_code, "  A ")
+        np.testing.assert_array_equal(rec.res_id, [10, 11, 12, 13, 14, 15])
+        self.assertEqual(rec.ins_code, "   A  ")
         self.assertEqual(rec.residue_keys(), [(10, ""), (12, ""), (13, "A"), (15, "")])
         self.assertEqual(rec.sequence, seq)
 
@@ -344,7 +344,7 @@ class BuildEndToEndTest(unittest.TestCase):
                     np.testing.assert_array_equal(rec.codes, codes)
                     ca = atom_ch[atom_ch.atom_name == "CA"]
                     np.testing.assert_array_equal(rec.ca, ca.coord)
-                    np.testing.assert_array_equal(rec.res_id, ca.res_id)
+                    np.testing.assert_array_equal(rec.res_id[rec.row_ca >= 0], ca.res_id)
                     self.assertEqual(rec.sequence, prot.sequence)
                     self.assertEqual(rec.name, atom_ch.chain_id[0])
         store.close()

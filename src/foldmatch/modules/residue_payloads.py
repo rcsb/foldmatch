@@ -35,8 +35,9 @@ class ResiduePayloads:
         residue_output = check_residue_output(residue_output)
         if (residue_head is None) != (residue_output is None):
             raise ValueError("residue_head and residue_output go together: pass both (a residue pass) or neither")
-        if code_files and residue_output != RESIDUE_CODES:
-            raise ValueError(f"code files hold {RESIDUE_CODES}, not {residue_output or 'no residue output'}")
+        if code_files and residue_output not in (RESIDUE_CODES, STRUCTURE_RECORD):
+            raise ValueError(f"code files hold {RESIDUE_CODES} or {STRUCTURE_RECORD}, not "
+                             f"{residue_output or 'no residue output'}")
         self.residue_head = residue_head
         self.residue_output = residue_output
         self.code_files = bool(code_files)

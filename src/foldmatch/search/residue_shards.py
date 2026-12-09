@@ -235,6 +235,19 @@ def code_table_schema(system, record: Optional[Dict[str, Any]] = None) -> pa.Sch
                      metadata=metadata)
 
 
+def structure_code_table_schema(system, record: Optional[Dict[str, Any]] = None, *, include_ca: bool = False
+                                ) -> pa.Schema:
+    """The schema of fm-embedding's structure-code Parquet files (``from-structures chain --output-codes-folder``):
+    :func:`code_table_schema`'s ``id | residue_codes | seq_sha1`` (same kind and metadata, the structure-code system's)
+    then each row's residue number and insertion code, ``res_id: list<int32> | ins_code: list<string>``, and with
+    ``include_ca`` its CA coordinates, ``ca: list<fixed_size_list<float32, 3>>`` (NaN for a residue without a CA)."""
+    base = code_table_schema(system, record)
+    fields = list(base) + [pa.field("res_id", pa.list_(pa.int32())), pa.field("ins_code", pa.list_(pa.string()))]
+    if include_ca:
+        fields.append(pa.field("ca", pa.list_(pa.list_(pa.float32(), 3))))
+    return pa.schema(fields, metadata=base.metadata)
+
+
 def _concat_payloads(payloads: Sequence[bytes], total: int):
     """One contiguous buffer holding ``payloads`` back to back (``total`` bytes)."""
     return b"".join(payloads)

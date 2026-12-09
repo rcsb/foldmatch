@@ -9,14 +9,14 @@ biotite residue of the filtered chain, CA or not). A record keeps, per chain:
   one, ``int32 [L]``. Built by residue key (residue number, insertion code), never by position: the keys of the ESM3
   input are compared with the AtomArray's before anything is recorded (:func:`chain_geometry`);
 * ``ca``: the CA coordinates of the residues with one, ``float32 [n_ca, 3]`` (biotite parses float32: exact);
-* ``res_id``: their residue numbers (``label_seq_id`` for mmCIF and BinaryCIF input, the author residue number for
-  PDB input), ``int32 [n_ca]``, and ``ins_code``: their insertion codes, one character each (``" "`` = none);
+* ``res_id``: every row's residue number (``label_seq_id`` for mmCIF and BinaryCIF input, the author residue number
+  for PDB input), ``int32 [L]``, and ``ins_code``: every row's insertion code, one character each (``" "`` = none);
 * ``sequence``: the one-letter sequence of the ``L`` rows (ESM3's input sequence);
 * ``name``: the chain's name in its structure (FoldMatch's chain id, ``label_asym_id`` for mmCIF).
 
 Shard payload (``structure_record`` column, :mod:`foldmatch.search.residue_shards`), little-endian:
 ``"FMSR" | u32 version (1) | u32 L | u32 n_ca | u32 name bytes`` then ``name`` (UTF-8), ``codes``, ``row_ca``,
-``ca``, ``res_id``, ``ins_code`` (``n_ca`` ASCII bytes), ``sequence`` (``L`` ASCII bytes). An empty payload marks a
+``ca``, ``res_id``, ``ins_code`` (``L`` ASCII bytes), ``sequence`` (``L`` ASCII bytes). An empty payload marks a
 chain the pass could not record (the pass never raises; the store refuses it after the pass).
 
 numpy only (no torch, no biotite at import).
@@ -75,11 +75,16 @@ class ChainRecord:
 
     @property
     def n_ca(self) -> int:
-        return len(self.res_id)
+        return len(self.ca)
+
+    def row_keys(self):
+        """``(res_id, ins_code)`` of every row (``""`` = no insertion code)."""
+        return [(int(r), "" if c == NO_INS_CODE else c) for r, c in zip(self.res_id.tolist(), self.ins_code)]
 
     def residue_keys(self):
         """``(res_id, ins_code)`` of each residue with a CA, in CA order (the keys of the alignment API)."""
-        return [(int(r), "" if c == NO_INS_CODE else c) for r, c in zip(self.res_id.tolist(), self.ins_code)]
+        keys = self.row_keys()
+        return [keys[i] for i in np.flatnonzero(self.row_ca >= 0).tolist()]
 
 
 def chain_geometry(atom_array, protein_chain, name: str) -> ChainGeometry:
@@ -126,8 +131,8 @@ def pack(codes: np.ndarray, geometry: ChainGeometry, sequence: str) -> bytes:
     return b"".join((
         _HEADER.pack(MAGIC, VERSION, n, n_ca, len(name)), name, codes.tobytes(), row_ca.tobytes(),
         np.ascontiguousarray(geometry.ca[has], dtype="<f4").tobytes(),
-        np.ascontiguousarray(geometry.res_id[has], dtype="<i4").tobytes(),
-        "".join(geometry.ins_code[has].tolist()).encode("ascii"), sequence.encode("ascii"),
+        np.ascontiguousarray(geometry.res_id, dtype="<i4").tobytes(),
+        "".join(geometry.ins_code.tolist()).encode("ascii"), sequence.encode("ascii"),
     ))
 
 
@@ -139,7 +144,7 @@ def unpack(payload, code_bytes: int, where: str = "structure record") -> ChainRe
     magic, version, n, n_ca, name_len = _HEADER.unpack_from(buf, 0)
     if magic != MAGIC or version != VERSION:
         raise StructureRecordError(f"{where}: not a version-{VERSION} structure record")
-    sizes = (name_len, n * code_bytes, 4 * n, 12 * n_ca, 4 * n_ca, n_ca, n)
+    sizes = (name_len, n * code_bytes, 4 * n, 12 * n_ca, 4 * n, n, n)
     if len(buf) != _HEADER.size + sum(sizes):
         raise StructureRecordError(f"{where}: {len(buf)} bytes, expected {_HEADER.size + sum(sizes)}")
     parts, at = [], _HEADER.size
@@ -157,13 +162,14 @@ def unpack(payload, code_bytes: int, where: str = "structure record") -> ChainRe
 
 
 def check_record(record: ChainRecord, where: str) -> None:
-    """Refuse a record that is not internally consistent: at least one row; codes ``[L, *]``; ``row_ca`` is ``-1``
-    or the next CA index, row by row, ending at ``n_ca``; ``ins_code`` and ``sequence`` of the right lengths; finite
+    """Refuse a record that is not internally consistent: at least one row; codes, ``res_id``, ``ins_code`` and
+    ``sequence`` of ``L`` rows; ``row_ca`` is ``-1`` or the next CA index, row by row, ending at ``n_ca``; finite
     coordinates."""
     n, n_ca = record.n_rows, record.n_ca
     if n == 0:
         raise StructureRecordError(f"{where}: no residues")
-    if record.codes.shape[0] != n or len(record.sequence) != n or len(record.ins_code) != n_ca:
+    if record.codes.shape[0] != n or len(record.sequence) != n or len(record.ins_code) != n \
+            or len(record.res_id) != n:
         raise StructureRecordError(f"{where}: inconsistent lengths")
     has = record.row_ca >= 0
     if int(has.sum()) != n_ca or not np.array_equal(record.row_ca[has], np.arange(n_ca)) \
@@ -171,3 +177,27 @@ def check_record(record: ChainRecord, where: str) -> None:
         raise StructureRecordError(f"{where}: the row -> CA map is not a residue-ordered map onto {n_ca} CA atoms")
     if record.ca.shape != (n_ca, 3) or not np.isfinite(record.ca).all():
         raise StructureRecordError(f"{where}: CA coordinates are not {n_ca} finite triples")
+
+
+#: The columns of a structure code table beside the codes (fm-embedding from-structures chain --output-codes-folder).
+RES_ID, INS_CODE, CA = "res_id", "ins_code", "ca"
+
+
+def code_table(record: Optional[ChainRecord], code_bytes: int, include_ca: bool) -> dict:
+    """The structure code table of a chain, row by row (row ``i`` = residue ``i`` of the ESM3 input): ``codes``
+    ``uint8 [L, code_bytes]``, ``res_id`` ``int32 [L]``, ``ins_code`` (``L`` strings, ``""`` = none) and, with
+    ``include_ca``, ``ca`` ``float32 [L, 3]`` (NaN for a residue without a CA atom). ``record`` ``None`` (a chain the
+    pass could not record) gives an empty table."""
+    if record is None:
+        table = {"codes": np.zeros((0, code_bytes), np.uint8), RES_ID: np.zeros(0, np.int32), INS_CODE: []}
+        if include_ca:
+            table[CA] = np.zeros((0, 3), np.float32)
+        return table
+    table = {"codes": np.array(record.codes, dtype=np.uint8), RES_ID: np.array(record.res_id, dtype=np.int32),
+             INS_CODE: ["" if c == NO_INS_CODE else c for c in record.ins_code]}
+    if include_ca:
+        ca = np.full((record.n_rows, 3), np.nan, dtype=np.float32)
+        has = record.row_ca >= 0
+        ca[has] = record.ca[record.row_ca[has]]
+        table[CA] = ca
+    return table

@@ -3,7 +3,7 @@
 Three files sit next to a FAISS database ``P`` = ``{db_folder}/{index_name}``:
 
 * ``P.structures.bin``: per chain, back to back in the order :meth:`StructureStore.create` received them, one block
-  ``codes uint8 [L, code_bytes] | row_ca int32 [L] | ca float32 [n_ca, 3] | res_id int32 [n_ca]`` (little-endian),
+  ``codes uint8 [L, code_bytes] | row_ca int32 [L] | ca float32 [n_ca, 3] | res_id int32 [L]`` (little-endian),
   padded to a multiple of 8 bytes (:mod:`foldmatch.structural.records` says what each array is).
 * ``P.structures.idx``: SQLite, ``chains(entry, ord, name, offset, n_rows, n_ca, sequence, ins_code, seq_sha1,
   entity_seq_id, vector)`` keyed by ``(entry, ord)`` (``WITHOUT ROWID``): ``entry`` is the FAISS id, ``ord`` the
@@ -430,9 +430,9 @@ def _record(data, offset, n, n_ca, code_bytes, name, seq, ins, entity, vector) -
     codes = take(n * code_bytes, np.uint8, (n, code_bytes))
     row_ca = take(4 * n, "<i4", (n,)).astype(np.int32)
     ca = take(12 * n_ca, "<f4", (n_ca, 3)).astype(np.float32)
-    res_id = take(4 * n_ca, "<i4", (n_ca,)).astype(np.int32)
+    res_id = take(4 * n, "<i4", (n,)).astype(np.int32)
     return ChainRecord(name=name, codes=codes, row_ca=row_ca, ca=ca, res_id=res_id,
-                       ins_code=" " * n_ca if ins is None else ins, sequence=seq, entity_seq_id=entity,
+                       ins_code=" " * n if ins is None else ins, sequence=seq, entity_seq_id=entity,
                        vector=None if vector is None else np.frombuffer(vector, "<f4").astype(np.float32))
 
 

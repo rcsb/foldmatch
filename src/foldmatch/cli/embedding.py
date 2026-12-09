@@ -53,6 +53,19 @@ _OUTPUT_CODES_FOLDER_HELP = (
     "file there is refused. The esm-codes bundle (~26 MB) is "
     "downloaded once; on several nodes, or under srun or torchrun, run 'fm-embedding download-models' first."
 )
+_OUTPUT_STRUCTURE_CODES_FOLDER_HELP = (
+    "Also compute each chain's structure codes in the same ESM3 pass and write them to this folder, which must exist "
+    "and must not be --output-folder (a subfolder of it will do): the 8-byte per-residue esm-codes-s8 codes, computed "
+    "from ESM3 with the chain's coordinates, that 'fm-search build structures --structure-store' stores. One row per "
+    "residue: its residue number (label_seq_id for mmCIF, the author number for PDB files), its insertion code and 8 "
+    "integers (0-255); with --include-ca also its CA coordinates (empty, or NaN, for a residue without one). Row i of "
+    "a chain is its residue i, row i + 1 of the residue embeddings that 'from-structures residue' writes. Written in "
+    "--output-format: <id>.csv (with a header) or <id>.pt (a dict) per chain, or <output-codes-name>-<rank>.parquet or "
+    ".json.gz. A chain whose codes cannot be computed gets an empty table, and the run exits with status 1 once every "
+    "file is written. The esm-codes-s8 bundle (~26 MB) is downloaded once; on several nodes, or under srun or "
+    "torchrun, run 'fm-embedding download-models' first."
+)
+_INCLUDE_CA_HELP = "With --output-codes-folder: also write each residue's CA coordinates (float32, as parsed)."
 _OUTPUT_CODES_NAME_HELP = (
     "File name for storing residue codes, with --output-codes-folder. Used when output-format is parquet or json: "
     "<name>-<rank>.parquet or <name>-<rank>.json.gz (default <output-name>-codes)."
@@ -195,6 +208,19 @@ def from_structures_chain(
         min_res_n: Annotated[int, typer.Option(
             help='Consider only chains with at least <min_res_n> residues.'
         )] = 0,
+        output_codes_folder: Annotated[Optional[Path], typer.Option(
+            exists=True,
+            file_okay=False,
+            dir_okay=True,
+            resolve_path=True,
+            help=_OUTPUT_STRUCTURE_CODES_FOLDER_HELP
+        )] = None,
+        output_codes_name: Annotated[Optional[str], typer.Option(
+            help=_OUTPUT_CODES_NAME_HELP
+        )] = None,
+        include_ca: Annotated[bool, typer.Option(
+            help=_INCLUDE_CA_HELP
+        )] = False,
         batch_size: Annotated[int, typer.Option(
             help='Number of samples processed together in one iteration.'
         )] = 1,
@@ -217,28 +243,35 @@ def from_structures_chain(
             help='Logging level.'
         )] = LogLevel.info
 ):
+    codes = _codes_options(output_codes_folder, output_codes_name, output_folder, output_name)
+    if include_ca and codes is None:
+        raise typer.BadParameter("adds CA coordinates to the structure codes of --output-codes-folder, which is not "
+                                 "given.", param_hint="--include-ca")
     set_log_level(log_level)
 
     from foldmatch.utils.data import scan_structure_folder
     src_stream = scan_structure_folder(src_folder, structure_format, structure_file_extension)
     from foldmatch.inference.chain_complete_inference import predict
-    predict(
-        src_stream=src_stream,
-        src_location=SrcLocation.stream,
-        src_from=SrcEsmFrom.structure,
-        structure_format=structure_format,
-        min_res_n=min_res_n,
-        batch_size=batch_size,
-        num_workers=num_workers,
-        num_nodes=num_nodes,
-        accelerator=accelerator,
-        devices=arg_devices(devices),
-        out_format=output_format,
-        out_folder=output_folder,
-        out_name=output_name,
-        strategy=strategy,
-        return_predictions=False,
-    )
+    with _refusals(codes is not None):
+        predict(
+            src_stream=src_stream,
+            src_location=SrcLocation.stream,
+            src_from=SrcEsmFrom.structure,
+            structure_format=structure_format,
+            min_res_n=min_res_n,
+            batch_size=batch_size,
+            num_workers=num_workers,
+            num_nodes=num_nodes,
+            accelerator=accelerator,
+            devices=arg_devices(devices),
+            out_format=output_format,
+            out_folder=output_folder,
+            out_name=output_name,
+            strategy=strategy,
+            return_predictions=False,
+            **_codes_keywords(codes),
+            **({"out_codes_ca": True} if include_ca else {}),
+        )
 
 
 @from_structures_app.command(
