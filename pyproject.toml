@@ -58,10 +58,13 @@ build-backend = "hatchling.build"
 exclude = [
     "/src/foldmatch/_native/_fmsw_*",
     "/src/foldmatch/_native/._fmsw_*",
+    "/src/foldmatch/_native/_fmstruct.*",
+    "/src/foldmatch/_native/._fmstruct.*",
 ]
 
 [tool.hatch.build.targets.wheel.hooks.custom]
-# hatch_build.py compiles the fmsw Smith-Waterman kernel (one library per ISA) and tags the wheel
+# hatch_build.py compiles the fmsw Smith-Waterman kernel (one library per ISA) and the fmstruct structural kernels
+# (one library) and tags the wheel
 # py3-none-<platform>; FOLDMATCH_REQUIRE_NATIVE=1 makes a compile failure fatal (otherwise: pure wheel + warning).
 path = "hatch_build.py"
 

@@ -1,8 +1,9 @@
 """Packaging of the native Smith-Waterman kernel (PLAN section 7, P3.2; test matrix: CI tier ``packaging``).
 
 What is checked:
-- wheel contents: every ``_fmsw_*`` library expected for the wheel's platform, built for that architecture, embedding
-  the source sha256 of the shipped kernel source (= this tree), a non-pure ``py3-none-<platform>`` tag;
+- wheel contents: every ``_fmsw_*`` library expected for the wheel's platform and the ``_fmstruct`` library, built
+  for that architecture, embedding the source sha256 of the shipped kernel source (= this tree), a non-pure
+  ``py3-none-<platform>`` tag;
 - sdist contents: the default hatchling set (no include list) with the hook, the C source and the test fixtures,
   and no compiled library;
 - stale libraries: the in-place libraries of this tree embed its source sha256;
@@ -57,6 +58,7 @@ def _load_by_path(name: str, path: Path):
 # the tree's library-discovery module, loaded by path: these tests never import the foldmatch package itself
 TREE = _load_by_path("_packaging_test_native", NATIVE_SRC / "__init__.py")
 TREE_SHA = TREE.source_sha256()
+TREE_FMSTRUCT_SHA = TREE.fmstruct_source_sha256()
 DP_GOLDEN = re.search(r'^DP_GOLDEN_SYNTH_SHA256 = "([0-9a-f]{64})"',
                       (ROOT / "src" / "foldmatch" / "search" / "swkern.py").read_text(), re.M).group(1)
 FMSWI_GOLDEN = re.search(r'^GOLDEN_SHA256 = "([0-9a-f]{64})"',
@@ -193,6 +195,11 @@ try:
     out["selftest"] = swkern.selftest()
 except swkern.KernelError as e:
     out["error"] = str(e)
+from foldmatch.structural import native as fmstruct
+try:
+    out["fmstruct"] = fmstruct.load().info()
+except fmstruct.FmstructError as e:
+    out["fmstruct_error"] = str(e)
 print(json.dumps(out, default=str))
 """
 
@@ -271,8 +278,9 @@ def test_wheel_contents(wheels, tmp_path):
             assert "Classifier: Operating System :: MacOS" in pkg
             assert "OS Independent" not in pkg
 
-            libs = sorted(n for n in names if Path(n).name.startswith(("_fmsw_", "._fmsw_")))
-            expected = sorted(f"foldmatch/_native/_fmsw_{isa}{suffix}" for isa in isas)
+            libs = sorted(n for n in names if Path(n).name.startswith(("_fmsw_", "._fmsw_", "_fmstruct", "._fmstruct")))
+            fmstruct_lib = f"foldmatch/_native/_fmstruct{suffix}"
+            expected = sorted([f"foldmatch/_native/_fmsw_{isa}{suffix}" for isa in isas] + [fmstruct_lib])
             assert libs == expected, f"{wheel.name}: libraries {libs}, expected {expected}"
             # auditwheel / delocate vendor external libraries here; the kernel needs none beyond libc / libm
             assert not [n for n in names if n.startswith(("foldmatch.libs/", "foldmatch/.dylibs/"))], wheel.name
@@ -285,7 +293,18 @@ def test_wheel_contents(wheels, tmp_path):
                 assert z.read(n) == (ROOT / "src" / n).read_bytes(), f"{wheel.name}: {n} differs from the tree"
             sha = _source_files_sha(shipped, tmp_path / wheel.name)
             assert sha == TREE_SHA
-            for lib in libs:
+            for n in (*TREE.FMSTRUCT_SOURCE_FILES, "VENDORED.md"):
+                data = z.read(f"foldmatch/_native/fmstruct/{n}")
+                assert data == (NATIVE_SRC / "fmstruct" / n).read_bytes(), f"{wheel.name}: fmstruct/{n} differs"
+            for n in ("foldmatch/structural/native.py",):
+                assert z.read(n) == (ROOT / "src" / n).read_bytes(), f"{wheel.name}: {n} differs from the tree"
+            data = z.read(fmstruct_lib)
+            fmt, lib_arch = _binary_kind(data)
+            assert fmt == ("macho" if macos else "elf") and lib_arch == arch, f"{fmstruct_lib}: {fmt} {lib_arch}"
+            assert TREE_FMSTRUCT_SHA.encode("ascii") in data, f"{wheel.name}: {fmstruct_lib} is not from this tree"
+            assert b"/foldmatch-fmsw-" not in data and b"/foldmatch-fmstruct-" not in data, \
+                f"{wheel.name}: {fmstruct_lib} records a temporary build directory"
+            for lib in [x for x in libs if x != fmstruct_lib]:
                 data = z.read(lib)
                 fmt, lib_arch = _binary_kind(data)
                 assert fmt == ("macho" if macos else "elf") and lib_arch == arch, f"{lib}: {fmt} {lib_arch}"
@@ -316,18 +335,21 @@ def test_sdist_contents(sdist):
             return t.extractfile(files[rel]).read()
 
         kernel_sources = [f"src/foldmatch/_native/fmsw/{name}" for name in TREE.SOURCE_FILES]
+        kernel_sources += [f"src/foldmatch/_native/fmstruct/{name}" for name in TREE.FMSTRUCT_SOURCE_FILES]
         required = ["pyproject.toml", "hatch_build.py", "README.md", "LICENSE.md", "PKG-INFO",
                     "src/foldmatch/_native/__init__.py", "src/foldmatch/_native/build.py", *kernel_sources,
                     "src/foldmatch/search/swkern.py", "src/foldmatch/search/swint.py", "tests/conftest.py",
                     "tests/test_swkern.py", "tests/esm_codes_reference.py", "tests/test_swint.py",
-                    "tests/blosum62_reference.py", "tests/test_packaging.py"]
+                    "tests/blosum62_reference.py", "tests/test_packaging.py", "src/foldmatch/structural/native.py",
+                    "src/foldmatch/_native/fmstruct/VENDORED.md", "tests/test_fmstruct.py", "tests/fmstruct_cases.py",
+                    "tests/data/fmstruct_goldens.npz"]
         required += [p.relative_to(ROOT).as_posix() for p in sorted((ROOT / "tests/resources/esm_codes").rglob("*"))
                      if p.is_file()]
         missing = [r for r in required if r not in files]
         assert not missing, f"missing from {sdist.name}: {missing}"
         for rel in ("pyproject.toml", "hatch_build.py", *kernel_sources, "src/foldmatch/_native/build.py"):
             assert read(rel) == (ROOT / rel).read_bytes(), f"{sdist.name}: {rel} differs from the tree"
-        compiled = [r for r in files if Path(r).name.startswith(("_fmsw_", "._fmsw_"))
+        compiled = [r for r in files if Path(r).name.startswith(("_fmsw_", "._fmsw_", "_fmstruct", "._fmstruct"))
                     or r.endswith((".so", ".dylib", ".pyc", ".o")) or "__pycache__" in r]
         assert not compiled, f"compiled files in {sdist.name}: {compiled}"
         pkg = read("PKG-INFO").decode()
@@ -358,6 +380,10 @@ def test_in_place_libraries_match_the_tree():
         assert path is not None, f"{isa} library missing after the developer build"
         assert native_build.library_is_current(path), f"{path} is stale"
     assert swkern.load().source_sha256 == TREE_SHA
+    from foldmatch.structural import native as fmstruct
+    assert _native.fmstruct_source_sha256() == TREE_FMSTRUCT_SHA
+    assert native_build.fmstruct_is_current(_native.find_fmstruct_library()), "the fmstruct library is stale"
+    assert fmstruct.open_library().source_sha256 == TREE_FMSTRUCT_SHA
 
 
 # =====================================================================================================================
@@ -379,6 +405,9 @@ def test_wheel_selftest_in_clean_venv(wheels, tmp_path):
         kernel = report["kernel"]
         assert kernel["abi"] == 1 and kernel["source_sha256"] == TREE_SHA == out["source_sha256"]
         assert Path(kernel["path"]).resolve().is_relative_to(py.parent.parent.resolve())
+        assert "fmstruct_error" not in out, out.get("fmstruct_error")
+        assert out["fmstruct"]["source_sha256"] == TREE_FMSTRUCT_SHA
+        assert Path(out["fmstruct"]["path"]).resolve().is_relative_to(py.parent.parent.resolve())
         machine = TREE.normalized_machine()
         if machine == "arm64":
             assert kernel["isa"] == "neon"
@@ -420,7 +449,7 @@ def test_pure_wheel_without_a_compiler_and_its_refusal(build_python, tmp_path):
     (wheel,) = out.glob("*.whl")
     assert wheel.name.endswith("-py3-none-any.whl"), wheel.name
     with zipfile.ZipFile(wheel) as z:
-        assert not [n for n in z.namelist() if "_fmsw_" in n]
+        assert not [n for n in z.namelist() if "_fmsw_" in n or "/_fmstruct" in n]
         assert "Root-Is-Purelib: true" in z.read(next(n for n in z.namelist() if n.endswith(".dist-info/WHEEL"))).decode()
     py = _make_venv(tmp_path / "venv-pure")
     _install(py, wheel)
@@ -428,6 +457,7 @@ def test_pure_wheel_without_a_compiler_and_its_refusal(build_python, tmp_path):
     assert o["libraries"] == []
     assert "not found" in o["error"] and "without its native kernel" in o["error"], o["error"]
     assert TREE.REINSTALL_COMMAND in o["error"], o["error"]
+    assert "not found" in o["fmstruct_error"] and TREE.REINSTALL_COMMAND in o["fmstruct_error"], o["fmstruct_error"]
 
 
 def test_require_native_makes_a_compile_failure_fatal(build_python, tmp_path):
@@ -465,7 +495,7 @@ def test_partial_compile_failure(build_python, tmp_path):
     (wheel,) = out.glob("*.whl")
     assert wheel.name.endswith("-py3-none-any.whl"), wheel.name
     with zipfile.ZipFile(wheel) as z:
-        assert not [n for n in z.namelist() if "_fmsw_" in n]
+        assert not [n for n in z.namelist() if "_fmsw_" in n or "/_fmstruct" in n]
         wheel_meta = z.read(next(n for n in z.namelist() if n.endswith(".dist-info/WHEEL"))).decode()
         assert "Root-Is-Purelib: true" in wheel_meta
     out = tmp_path / "dist-required"
@@ -484,14 +514,16 @@ def test_editable_build_compiles_in_place(build_python, tmp_path):
     proj.mkdir()
     for name in ("pyproject.toml", "README.md", "LICENSE.md", "hatch_build.py"):
         shutil.copy(ROOT / name, proj / name)
-    shutil.copytree(ROOT / "src", proj / "src", ignore=shutil.ignore_patterns("_fmsw_*", "._fmsw_*", "__pycache__"))
+    shutil.copytree(ROOT / "src", proj / "src", ignore=shutil.ignore_patterns("_fmsw_*", "._fmsw_*", "_fmstruct.*",
+                                                                             "._fmstruct.*", "__pycache__"))
     out = tmp_path / "dist"
     res = _run([build_python, "-m", "hatchling", "build", "-t", "wheel:editable", "-d", out], cwd=proj,
                env=_build_env(**{REQUIRE_ENV: "1"}))
     assert res.returncode == 0, res.stdout + res.stderr
     (wheel,) = out.glob("*.whl")
     with zipfile.ZipFile(wheel) as z:
-        assert not [n for n in z.namelist() if "_fmsw_" in n], "the editable wheel must not carry libraries"
+        assert not [n for n in z.namelist() if "_fmsw_" in n or "/_fmstruct" in n], \
+            "the editable wheel must not carry libraries"
     native = proj / "src" / "foldmatch" / "_native"
     built = sorted(p.name for p in native.glob("_fmsw_*"))
     assert built == sorted(TREE.library_filename(isa) for isa in TREE.machine_isas())
@@ -499,6 +531,9 @@ def test_editable_build_compiles_in_place(build_python, tmp_path):
         current = TREE_SHA.encode("ascii") in (native / name).read_bytes()
         assert current, f"{name} does not embed source sha256 {TREE_SHA}"
     assert not list(native.glob("._fmsw_*")), "temporary build files left behind"
+    fmstruct_lib = native / TREE.fmstruct_library_filename()
+    assert fmstruct_lib.is_file() and TREE_FMSTRUCT_SHA.encode("ascii") in fmstruct_lib.read_bytes()
+    assert not list(native.glob("._fmstruct*")), "temporary build files left behind"
 
 
 _TAG_PROBE = "import json, hatch_build; print(json.dumps(hatch_build.target_platform()))"

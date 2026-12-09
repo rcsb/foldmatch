@@ -93,11 +93,16 @@ jobs:
         if: matrix.job == 'kernel-x86'
         run: grep -qw avx2 /proc/cpuinfo
 
-      - name: Build every ISA library of this machine
+      - name: Build every ISA library of this machine and the structural kernel library
         run: python -m foldmatch._native.build
 
       - name: Kernel tests
         run: python -m pytest tests/test_swkern.py -rs
+
+      # The structural kernels (fmstruct) against the research libraries' outputs: bit for bit on Linux x86-64 (gcc and
+      # clang), to a relative 1e-12 elsewhere (the kernels' libm calls).
+      - name: Structural kernel tests
+        run: python -m pytest tests/test_fmstruct.py -rs
 
       # The esm-codes registry golden digests (plan P4 acceptance: identical on Linux and macOS). The test module needs
       # only the standard library and foldmatch.search.scoring_system, so it runs on every kernel runner.
@@ -110,8 +115,8 @@ jobs:
             FOLDMATCH_SW_ISA=$isa python -m foldmatch.search.swkern
           done
 
-  # The kernel test module against ASan + UBSan builds of the sse2, avx2 and generic libraries (undersized workspaces
-  # and bad arguments included). The sanitizer runtime is preloaded because python itself is not instrumented.
+  # The kernel test modules against ASan + UBSan builds of the sse2, avx2 and generic libraries (undersized workspaces
+  # and bad arguments included) and of the structural kernel library. The sanitizer runtime is preloaded because python itself is not instrumented.
   kernel-sanitize:
     name: kernel-sanitize (ASan + UBSan, gcc)
     runs-on: ubuntu-latest
@@ -146,6 +151,7 @@ jobs:
           export ASAN_OPTIONS=detect_leaks=0:abort_on_error=1
           export UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1
           python -m pytest tests/test_swkern.py -rs
+          python -m pytest tests/test_fmstruct.py -rs
 
   # Every PR: the sdist, a wheel built from it, the wheel and sdist content tests, selftest() from the wheel in a clean
   # venv, and the build-hook tests (pure-wheel fallback, FOLDMATCH_REQUIRE_NATIVE, editable build, platform tag).
