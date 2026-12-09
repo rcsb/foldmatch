@@ -1001,7 +1001,7 @@ class DownloadModelsTest(unittest.TestCase):
             with self.subTest(cli=label):
                 r = CliRunner().invoke(app, ["download-models", "--system", "esm-codes-a", "--system", "nope"])
                 self.assertEqual(r.exit_code, 2, r.output)
-                self.assertIn("unknown esm-codes scoring system 'nope'", r.output)
+                self.assertIn("unknown residue-code system 'nope'", " ".join(r.output.replace("\u2502", " ").split()))
                 self.assertIn("esm-codes-a, esm-codes-b", r.output)
                 self.assertNotIn("database", r.output)
         self.assertEqual(self.fetched, [])
