@@ -235,6 +235,7 @@ fm-search build embeddings  --embedding-folder out/chain --output-db dbs/my_db
 
 # Query the database (--output-file is required)
 fm-search query structure   --db-path dbs/my_db --query-structure q.cif --output-file hits.tsv
+fm-search query structures  --db-path dbs/my_db --structure-folder queries/ --output-file hits.tsv
 fm-search query sequences   --db-path dbs/my_db --fasta-file q.fasta --tmp-embedding-folder tmp --output-file hits.tsv
 fm-search query embedding   --db-path dbs/my_db --embedding-folder out/chain --output-file hits.tsv
 fm-search query db          --query-db-path dbs/queries --subject-db-path dbs/my_db --output-file hits.tsv
@@ -312,13 +313,13 @@ The header always names the columns actually emitted, in the order emitted — f
 sequence-identity search that is your `--format-output` selection. `--format-mode`
 controls only the file's shape; `--format-output` controls which columns it holds.
 
-An **embedding-only** search — `query structure`, `query embedding`, or any query whose database has no sequence store — emits three columns:
+An **embedding-only** search — `query structure` and `query structures` (default scoring), `query embedding`, or any query whose database has no sequence store — emits three columns:
 
 ```
 query   target   embscore
 ```
 
-A **sequence-identity** search (Stage 2, below) emits the columns chosen with `--format-output`, which default to those same three followed by the alignment statistics.
+A **structural** search (`--scoring structure`, below) emits `query target embscore tm qtm ttm n_aligned`. A **sequence-identity** search (Stage 2, below) emits the columns chosen with `--format-output`, which default to those same three followed by the alignment statistics.
 
 `cluster` uses the same convention with its own columns:
 
@@ -335,6 +336,28 @@ chain_id   cluster_id   cluster_size   representative
 Under `greedy` the cluster is the representative's greedy cluster. Under `greedy-leiden` `cluster_id` and `cluster_size` are the final cluster (the Leiden cluster of the chain's representative, counted in chains), and `representative` is still the greedy representative, so the chains of one greedy cluster share a `cluster_id`. `cluster_id` 0 is the largest cluster, under every method (ties under greedy in representative order, under `leiden` and `greedy-leiden` by the smallest chain index). Rows are in database order; `--min-cluster-size` drops the rows of smaller clusters (under `greedy-leiden`, by the final size).
 
 (`similarity-graph` is the one exception: GraphML is a graph format, not tabular.)
+
+#### Structural search (TM-score)
+
+`query structure` and `query structures` take `--scoring structure`: the embedding search's top `--top-k` hits per query chain (default 500 under this scoring) are re-scored by a structural alignment and sorted by its TM-score. The query chain's structure codes (esm-codes-s8: ESM3 with the chain's coordinates, then the S8 encoder) are aligned to each hit's stored codes by Smith-Waterman (offset 0.25, gap open 5, gap extend 0.5); the aligned residues that have a CA atom on both sides are superposed and scored by the TM-score of those fixed pairs (US-align's convention, at most 20 refinements from the Kabsch superposition; fewer than 3 pairs score 0). The database needs a structure store (`fm-search build structures --structure-store`, chain granularity); a database without one is refused before ESM3 is loaded.
+
+```bash
+fm-search build structures --structure-folder data/pdb --output-db dbs/my_db --tmp-embedding-folder tmp --structure-store
+fm-search query structure  --db-path dbs/my_db --query-structure q.cif --output-file hits.tsv --scoring structure
+fm-search query structures --db-path dbs/my_db --structure-folder queries/ --output-file hits.tsv \
+    --scoring structure --min-tm 0.5
+```
+
+| Column | Meaning |
+|---|---|
+| `embscore` | the embedding score of the hit (Stage 1) |
+| `tm` | `max(qtm, ttm)`, the sort key (descending; ties by `embscore`, then target id) |
+| `qtm`, `ttm` | the TM-score normalised by the query's / the target's number of CA residues |
+| `n_aligned` | the aligned residue pairs with a CA on both sides |
+
+The embedding `--threshold` (default 0.8 under `--scoring embedding`) is refused under `--scoring structure`: structurally similar chains often score far below it, so it would remove them before they are scored. `--min-tm` keeps the hits with `tm` at least its value. A pair too large for the alignment kernel (query length x target length over 2^28) has empty `tm`, `qtm`, `ttm` and `n_aligned`, is listed after the scored hits, and is counted in a warning. Assembly queries (`--granularity assembly`) are refused under `--scoring structure` in this version. The per-pair alignment (residue pairs and superposition) is available from Python: `foldmatch.structural.chain.align_chains`.
+
+`query structures` searches with every structure file of `--structure-folder` (`--file-extension`, default by format) in one run: the models are loaded once, and each protein chain of each file is a query named `<file stem>.<chain>`, as the build names it. A file without a chain to embed, or longer than `--max-res`, is skipped with a warning.
 
 #### Two-stage sequence search (exact identity)
 

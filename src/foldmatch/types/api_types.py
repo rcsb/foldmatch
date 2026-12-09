@@ -114,6 +114,14 @@ class FormatMode(str, Enum):
     tsv = "tsv"                    # tab-separated with a header row
 
 
+class StructureScoring(str, Enum):
+    """Scoring of ``fm-search query structure`` / ``query structures`` (P11 D6): ``embedding`` ranks Stage 1's hits by
+    the embedding score (the default for now); ``structure`` re-scores them with the structural Stage 2 (S8 code
+    alignment + TM-score, from the database's structure store) and ranks them by TM-score."""
+    embedding = "embedding"
+    structure = "structure"
+
+
 class ScoringChoice(str, Enum):
     """Stage-2 scoring of ``fm-search query sequences``: one scoring per query run, never both (D7, user
     2026-10-13). ``blosum62`` is the default for now; which one becomes the default is decided before the release."""

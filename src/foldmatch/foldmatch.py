@@ -85,6 +85,23 @@ class FoldMatch:
         return {atom_ch.chain_id[0]: self.__chain_embedding(atom_ch)
                 for atom_ch in self.__protein_chains(structure, chain_id)}
 
+    def residue_embedding_by_chain_with_geometry(
+            self,
+            src_structure: StreamSrc,
+            structure_format: StructureFormat = StructureFormat.mmcif,
+            chain_id: str = None
+    ):
+        """``{chain id: (ESM3 rows [L + 2, 1536], ChainGeometry)}``: :meth:`residue_embedding_by_chain`'s rows, with
+        each chain's residue keys and CA coordinates (:func:`foldmatch.structural.records.chain_geometry`, keyed by
+        residue as the build's structure records are)."""
+        self.__check_residue_embedding()
+        structure = get_structure_from_src(src_structure, structure_format)
+        out = {}
+        for atom_ch in self.__protein_chains(structure, chain_id):
+            name = str(atom_ch.chain_id[0])
+            out[name] = self.__chain_embedding(atom_ch, geometry=True)
+        return out
+
     def residue_embedding_by_assembly(
             self,
             src_structure: StreamSrc,
@@ -150,13 +167,19 @@ class FoldMatch:
                              f"residues (max {self.max_res} residues)")
         return [atom_ch for atom_ch, _ in chains]
 
-    def __chain_embedding(self, atom_ch):
-        # One protein chain, read as the build reads it (EsmProtFromStructure, EsmAssemblyFromStructure)
+    def __chain_embedding(self, atom_ch, geometry: bool = False):
+        # One protein chain, read as the build reads it (EsmProtFromStructure, EsmAssemblyFromStructure); with
+        # geometry, (rows, ChainGeometry) as the build's structure records take it
+        name = str(atom_ch.chain_id[0])
         atom_ch = filter_residues(atom_ch)
-        atom_ch = rename_atom_attr(atom_ch)
-        protein_chain = ProteinChain.from_atomarray(atom_ch)
+        protein_chain = ProteinChain.from_atomarray(rename_atom_attr(atom_ch))
+        geo = None
+        if geometry:
+            from foldmatch.structural.records import chain_geometry
+            geo = chain_geometry(atom_ch, protein_chain, name)          # refused before ESM3 if keys differ
         protein = ESMProtein.from_protein_chain(protein_chain)
-        return per_residue_embedding(self.__residue_embedding, protein)
+        rows = per_residue_embedding(self.__residue_embedding, protein)
+        return (rows, geo) if geometry else rows
 
     def __check_residue_embedding(self):
         if self.__residue_embedding is None:

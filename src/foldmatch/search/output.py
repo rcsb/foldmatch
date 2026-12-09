@@ -9,11 +9,12 @@ Every result file has the same shape — delimited rows, one record per line, no
 header — so downstream parsing never has to branch on which command produced a
 file, and a column name means the same thing everywhere.
 
-Three column sets are defined here:
+Four column sets are defined here:
 
 * :data:`EMBEDDING_OUTPUT_FIELDS` — an embedding-only search.
 * :data:`OUTPUT_FIELD_DESCRIPTIONS` — the selectable Stage-2 alignment columns
   (``--format-output``), of which :data:`DEFAULT_OUTPUT_FIELDS` is the default.
+* :data:`STRUCTURE_OUTPUT_FIELDS` — a structural search (``--scoring structure``).
 * :data:`CLUSTER_OUTPUT_FIELDS` — ``fm-search cluster``.
 
 --------------------------------------------------------------------------- #
@@ -164,6 +165,38 @@ def write_embedding_results(
                 yield delimiter.join((query_id, target_id, format_embedding_score(score)))
 
     n = _emit(EMBEDDING_OUTPUT_FIELDS, _rows(), output_file, format_mode)
+    logger.info(f"Wrote {n} result row(s) to {output_file}")
+
+
+# --------------------------------------------------------------------------- #
+# Structural Stage-2 output (query structure(s) --scoring structure)
+# --------------------------------------------------------------------------- #
+
+# Columns of a structural search: the embedding score of Stage 1, then the TM-scores of the structural alignment
+# (``tm`` = max(qtm, ttm); qtm / ttm normalised by the query's / the target's CA count) and the CA pairs aligned.
+STRUCTURE_OUTPUT_FIELDS: Tuple[str, ...] = ("query", "target", "embscore", "tm", "qtm", "ttm", "n_aligned")
+
+
+def format_tm_score(score: float) -> str:
+    """A TM-score with 4 decimals (TM-align's precision); empty for a pair without a score (NaN)."""
+    return "" if score != score else f"{score:.4f}"
+
+
+def write_structure_results(results, output_file: str, format_mode: FormatMode = FormatMode.headless_tsv) -> None:
+    """Write structural Stage-2 hits (``{query id: [StructureHit, ...]}``, each list in its output order) as
+    :data:`STRUCTURE_OUTPUT_FIELDS` rows; a pair the kernel skipped has empty ``tm``, ``qtm``, ``ttm`` and
+    ``n_aligned``."""
+    delimiter = format_spec(format_mode).delimiter
+
+    def _rows():
+        for query_id, hits in results.items():
+            for h in hits:
+                skipped = h.qtm != h.qtm
+                yield delimiter.join((query_id, h.target, format_embedding_score(h.embscore),
+                                      format_tm_score(h.tm), format_tm_score(h.qtm), format_tm_score(h.ttm),
+                                      "" if skipped else str(int(h.n_aligned))))
+
+    n = _emit(STRUCTURE_OUTPUT_FIELDS, _rows(), output_file, format_mode)
     logger.info(f"Wrote {n} result row(s) to {output_file}")
 
 
