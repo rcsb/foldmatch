@@ -64,7 +64,14 @@ from foldmatch.utils.dist import is_run_id
 
 RESIDUE_CODES = "residue_codes"
 QUERY_ENCODING = "query_encoding"
+#: Builds of structure databases with a structure store (``build structures --structure-store``): one structure
+#: record per chain (:mod:`foldmatch.structural.records`: the structure-code system's target codes, the row -> CA map,
+#: the CA coordinates and residue ids), from ESM3 rows computed WITH coordinates. Structure input only.
+STRUCTURE_RECORD = "structure_record"
+#: The esm-codes payloads of a sequence pass.
 RESIDUE_OUTPUTS = (RESIDUE_CODES, QUERY_ENCODING)
+#: Every payload kind a shard may hold.
+SHARD_OUTPUTS = RESIDUE_OUTPUTS + (STRUCTURE_RECORD,)
 #: The kind (``foldmatch.residue_output``) of fm-embedding's residue-code Parquet files: one ``[L, 8]`` table per
 #: sequence, not a payload column beside an embedding. Not a residue output of a shard: the shard readers refuse it.
 RESIDUE_CODE_TABLE = "residue_code_table"
@@ -104,28 +111,36 @@ class ResidueShardError(ValueError):
 
 
 def check_residue_output(value) -> Optional[str]:
-    """``None``, ``"residue_codes"`` or ``"query_encoding"``; anything else raises ``ValueError``."""
+    """``None``, ``"residue_codes"``, ``"query_encoding"`` or ``"structure_record"``; anything else raises
+    ``ValueError``."""
     if value is None:
         return None
     value = getattr(value, "value", value)
-    if value not in RESIDUE_OUTPUTS:
-        raise ValueError(f"unknown residue output {value!r}; expected None or one of {list(RESIDUE_OUTPUTS)}")
+    if value not in SHARD_OUTPUTS:
+        raise ValueError(f"unknown residue output {value!r}; expected None or one of {list(SHARD_OUTPUTS)}")
     return value
 
 
 def residue_width(residue_output: str, system) -> int:
     """Payload values per residue: the code bytes (8) or the query encoding's dimensions (64; both encoders map
     to ``code_bits`` outputs)."""
+    _refuse_structure_record(residue_output)
     return system.code_bytes if check_residue_output(residue_output) == RESIDUE_CODES else system.code_bits
 
 
 def payload_row_bytes(residue_output: str, system) -> int:
     """Payload bytes per residue: 8 for residue codes, 128 for query encodings (64 x float16)."""
+    _refuse_structure_record(residue_output)
     if check_residue_output(residue_output) == RESIDUE_CODES:
         return system.code_bytes
     if np.dtype(system.query_dtype) != np.dtype(np.float16):
         raise ResidueShardError(f"{system.name}: query_dtype {system.query_dtype!r} is not implemented (float16)")
     return system.code_bits * QUERY_ENCODING_DTYPE.itemsize
+
+
+def _refuse_structure_record(residue_output) -> None:
+    if check_residue_output(residue_output) == STRUCTURE_RECORD:
+        raise ValueError(f"{STRUCTURE_RECORD} payloads have no fixed size per residue")
 
 
 def shard_metadata(residue_output: str, system) -> dict:

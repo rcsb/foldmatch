@@ -713,9 +713,10 @@ def residue_files(res_folder, structure_names: Iterable, res_format) -> List[Tup
 
 
 #: The files of a database that the commands read, ``<db path><suffix>``: the index and its metadata and inverted lists,
-#: the sequence store, and the residue-code store (``cli.search._SEQUENCE_DB_SUFFIXES``, ``search.residue_code_store``).
+#: the sequence store, the residue-code store (``cli.search._SEQUENCE_DB_SUFFIXES``, ``search.residue_code_store``) and
+#: the structure store (``structural.store``).
 DATABASE_SUFFIXES = (".index", ".metadata", ".invlists", ".sequences", ".rescodes.bin", ".rescodes.idx",
-                     ".rescodes.json")
+                     ".rescodes.json", ".structures.bin", ".structures.idx", ".structures.json")
 #: The files of a database's residue-code store, ``<db path>.rescodes.*`` (``search.split_run._CODE_STORE_GLOB``).
 CODE_STORE_GLOB = ".rescodes.*"
 

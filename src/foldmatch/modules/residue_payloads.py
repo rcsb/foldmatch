@@ -4,7 +4,8 @@ import logging
 
 import numpy as np
 
-from foldmatch.search.residue_shards import QUERY_ENCODING_DTYPE, RESIDUE_CODES, check_residue_output
+from foldmatch.search.residue_shards import QUERY_ENCODING_DTYPE, RESIDUE_CODES, STRUCTURE_RECORD, \
+    check_residue_output
 from foldmatch.utils.sequence import normalize_sequence, seq_sha1
 
 logger = logging.getLogger(__name__)
@@ -54,16 +55,20 @@ class ResiduePayloads:
                 )
 
     def _residue_payloads(self, prot_batch, prot_embeddings):
-        """``(payloads, seq_sha1s)`` of a batch, as tuples, from its proteins' ESM3 embeddings."""
+        """``(payloads, seq_sha1s)`` of a batch, as tuples, from its proteins' ESM3 embeddings. A
+        ``structure_record`` pass takes ``(esm_prot, name, geometry)`` items
+        (:class:`foldmatch.structural.records.ChainGeometry`), the others ``(esm_prot, name)``."""
         payloads = []
         digests = []
-        for (esm_prot, name), embeddings in zip(prot_batch, prot_embeddings):
-            payload, digest = self._residue_payload(esm_prot.sequence, name, embeddings)
+        for item, embeddings in zip(prot_batch, prot_embeddings):
+            esm_prot, name = item[0], item[1]
+            geometry = item[2] if len(item) > 2 else None
+            payload, digest = self._residue_payload(esm_prot.sequence, name, embeddings, geometry)
             payloads.append(payload)
             digests.append(digest)
         return tuple(payloads), tuple(digests)
 
-    def _residue_payload(self, sequence, name, embeddings):
+    def _residue_payload(self, sequence, name, embeddings, geometry=None):
         """``(payload bytes, 20-byte seq_sha1)`` of one protein; an empty payload instead of any exception."""
         sequence = sequence or ""
         if not sequence.isascii():
@@ -76,6 +81,11 @@ class ResiduePayloads:
                                       f"(expected {len(sequence) + 2} with BOS and EOS)"), digest
         try:
             rows = embeddings[1:-1]  # S1: residues 1..L, BOS and EOS removed (a view; the embeddings are untouched)
+            if self.residue_output == STRUCTURE_RECORD:
+                from foldmatch.structural.records import pack
+                if geometry is None:
+                    raise ValueError("no chain geometry (the dataset was not asked for structure records)")
+                return pack(self.residue_head.encode_target(rows).cpu().numpy(), geometry, sequence), digest
             if self.residue_output == RESIDUE_CODES:
                 payload = self.residue_head.encode_target(rows).cpu().numpy()
             else:

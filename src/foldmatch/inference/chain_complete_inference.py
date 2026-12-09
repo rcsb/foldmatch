@@ -19,7 +19,8 @@ from foldmatch.errors import MissingResidueCodesError, RefusalError
 from foldmatch.inference.utils import is_distributed, list_inputs
 from foldmatch.modules.chain_complete_module import ChainCompleteModule
 from foldmatch.search import scoring_system as _ss
-from foldmatch.search.residue_shards import QUERY_ENCODING, RESIDUE_CODES, check_residue_output
+from foldmatch.structural import system as _structure_system
+from foldmatch.search.residue_shards import QUERY_ENCODING, RESIDUE_CODES, STRUCTURE_RECORD, check_residue_output
 from foldmatch.types.api_types import StructureFormat, Accelerator, Devices, Strategy, \
     SrcEsmFrom, FileOrStreamTuple, SrcLocation, OutFormat
 from foldmatch.utils.data import identity_collate
@@ -67,6 +68,11 @@ def predict(
     take (duplicate ids, ``<``/``>``, non-ASCII; :meth:`FastaPreflight.problems`). Any accelerator works, the Apple
     GPU (MPS) included (D18).
 
+    ``residue_output="structure_record"`` (``build structures --structure-store``) is the structure counterpart:
+    structure input only, ``scoring_system`` a structure-code system (:mod:`foldmatch.structural.system`; ``None`` =
+    ``esm-codes-s8``), and each payload a chain's structure record (:mod:`foldmatch.structural.records`: the system's
+    target codes of the ESM3 rows computed with coordinates, the row -> CA map, CA coordinates and residue ids).
+
     ``out_codes_folder`` (fm-embedding's ``--output-codes-folder``) also computes each sequence's residue codes in
     the same ESM3 pass, the esm-codes target codes ``uint8 [L, 8]`` of ``scoring_system`` (``None``, the default,
     selects ``DEFAULT_ESM_CODES``, ``esm-codes-v1``: what ``fm-search build sequences --residue-codes`` stores), and
@@ -102,6 +108,7 @@ def predict(
         raise ValueError(_STRUCTURE_INPUT.format(what="residue codes"))
     residue_head = None
     prepared = None
+    shard_system = None
     codes = None
     inputs = []
     outputs = None
@@ -122,19 +129,26 @@ def predict(
         src_stream = codes.preflight
     elif out_codes_name is not None:
         raise ValueError("out_codes_name names the residue-code files of out_codes_folder, which is not given")
+    elif residue_output == STRUCTURE_RECORD:
+        shard_system = check_structure_record_pass(scoring_system, src_from=src_from, out_folder=out_folder,
+                                                  out_format=out_format)
+        logger.info(f"{residue_output} with {shard_system.name}: loading the structure-code head")
+        residue_head = _structure_system.load_head(shard_system, device=torch.device("cpu"),
+                                                   local_files_only=not bundle_fetch_allowed(num_nodes))
     elif residue_output is not None:
         prepared = check_residue_pass(residue_output, scoring_system, src_from=src_from, out_folder=out_folder,
                                       out_format=out_format, num_nodes=num_nodes)
         src_stream = strict_fasta_preflight(src_stream, min_res_n)
         logger.info(f"{residue_output} with {prepared.system.name}: loading the residue-code head")
         residue_head = prepared.load_head(device=torch.device("cpu"))
+        shard_system = prepared.system
     elif scoring_system is not None:
         raise ValueError("scoring_system is only used with residue_output or out_codes_folder, and neither is given")
 
     if out_folder is not None:
         if out_format == OutFormat.parquet:
             inference_writer = ParquetBatchWriter(out_folder, out_name) if residue_output is None else \
-                residue_shard_writer(out_folder, out_name, residue_output, prepared.system, min_res_n=min_res_n)
+                residue_shard_writer(out_folder, out_name, residue_output, shard_system, min_res_n=min_res_n)
         elif out_format == OutFormat.json:
             inference_writer = JsonStorage(out_folder, out_name)
         elif out_format == OutFormat.pt:
@@ -151,7 +165,8 @@ def predict(
         src_stream=src_stream,
         src_location=src_location,
         structure_format=structure_format,
-        min_res_n=min_res_n
+        min_res_n=min_res_n,
+        geometry=residue_output == STRUCTURE_RECORD,
     ) if src_from == SrcEsmFrom.structure else EsmProtFromFasta(
         fasta_file=src_stream,
         min_res_n=min_res_n
@@ -268,6 +283,9 @@ def prepare_scoring_system(scoring_system=None, *, residue_output: str = "residu
     cached already, and the check reads and writes nothing else.
     """
     residue_output = check_residue_output(residue_output)
+    if residue_output == STRUCTURE_RECORD:
+        raise ValueError(f"{STRUCTURE_RECORD} uses a structure-code system (check_structure_record_pass), not an "
+                         f"esm-codes scoring system")
     if isinstance(scoring_system, _ss.PreparedSystem):
         return _ss.resolve(scoring_system)
     if scoring_system is None:
@@ -292,6 +310,23 @@ def check_residue_pass(residue_output, scoring_system=None, *, src_from=SrcEsmFr
     if out_folder is not None and out_format != OutFormat.parquet:
         raise ValueError(f"{residue_output} is written to Parquet shards only, not {OutFormat(out_format).value}")
     return prepare_scoring_system(scoring_system, residue_output=residue_output, num_nodes=num_nodes)
+
+
+def check_structure_record_pass(scoring_system=None, *, src_from=SrcEsmFrom.structure, out_folder=None,
+                                out_format=OutFormat.parquet):
+    """The refusals of a structure-record pass (``build structures --structure-store``) that do not need the input,
+    then its structure-code system (:mod:`foldmatch.structural.system`; ``None`` = ``DEFAULT_STRUCTURE_CODES``; a
+    system must be exactly the registry entry of its name): structure input only, written to Parquet shards."""
+    if src_from != SrcEsmFrom.structure:
+        raise ValueError(f"{STRUCTURE_RECORD} needs structure input: the structure codes are computed from ESM3 "
+                         f"embeddings with coordinates, and FASTA input has none")
+    if out_folder is None or out_format != OutFormat.parquet:
+        raise ValueError(f"{STRUCTURE_RECORD} is written to Parquet shards only")
+    if scoring_system is None:
+        scoring_system = _structure_system.DEFAULT_STRUCTURE_CODES
+    if isinstance(scoring_system, str):
+        return _structure_system.get(scoring_system)
+    return _structure_system.registered(scoring_system)
 
 
 _STRUCTURE_INPUT = ("{what} needs sequence (FASTA) input: the residue-code encoders were trained on sequence-only "

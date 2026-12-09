@@ -46,7 +46,8 @@ class ChainCompleteModule(ResiduePayloads, LightningModule):
     def predict_step(self, prot_batch, batch_idx):
         prot_embeddings = []
         prot_names = []
-        for esm_prot, name in prot_batch:
+        for item in prot_batch:  # (esm_prot, name), or (esm_prot, name, geometry) for structure records
+            esm_prot, name = item[0], item[1]
             embeddings = per_residue_embedding(self.esm3, esm_prot)
             prot_embeddings.append(embeddings)
             prot_names.append(name)

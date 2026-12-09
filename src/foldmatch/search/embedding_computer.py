@@ -17,7 +17,8 @@ from foldmatch.types.api_types import (
 from foldmatch.search.query_encodings import QueryEncodingIndex
 # run_shard_files and shard_run_ids live with the shard schema (torch-free); they are imported from here too.
 from foldmatch.search.residue_shards import (
-    _SHARD_PREFIX, ResidueCodeBatch, check_residue_output, iter_residue_codes, run_shard_files, shard_run_ids,
+    _SHARD_PREFIX, STRUCTURE_RECORD, ResidueCodeBatch, check_residue_output, iter_residue_codes, run_shard_files,
+    shard_run_ids,
 )
 from foldmatch.utils.dist import RUN_ID_ENV, exported_run_id, is_run_id, run_id
 from foldmatch.utils.fasta import read_id_at, read_record_at
@@ -78,8 +79,15 @@ class EmbeddingComputer:
             accelerator: Accelerator = Accelerator.auto,
             devices: Devices = 'auto',
             strategy: Strategy = Strategy.auto,
+            structure_system=None,
     ):
-        """Compute chain or assembly embeddings from a directory of structure files."""
+        """Compute chain or assembly embeddings from a directory of structure files.
+
+        ``structure_system`` (a structure-code system or its name; chain granularity only) also writes each chain's
+        structure record to the shards (residue output ``structure_record``), read back with
+        :meth:`iter_structure_records`. Returns once every rank has left the pass, so rank 0 may read the shards."""
+        if structure_system is not None and granularity != Granularity.chain:
+            raise ValueError("structure records are written for chain databases only (granularity chain)")
         if file_extension is None:
             file_extension = '.cif' if structure_format == StructureFormat.mmcif else '.pdb'
 
@@ -116,6 +124,8 @@ class EmbeddingComputer:
                     strategy=strategy,
                     out_format=OutFormat.parquet,
                     return_predictions=False,
+                    **({} if structure_system is None else {"residue_output": STRUCTURE_RECORD,
+                                                            "scoring_system": structure_system}),
                 )
             else:
                 assembly_predict(
@@ -137,6 +147,9 @@ class EmbeddingComputer:
                     out_format=OutFormat.parquet,
                     return_predictions=False,
                 )
+        # A rank's shard is complete only once that rank has left the pass: wait for every rank, so rank 0 may read
+        # the shards as soon as this returns.
+        _wait_for_every_rank()
 
     def compute_from_fasta(
             self,

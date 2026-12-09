@@ -161,6 +161,12 @@ _RESIDUE_CODES_HELP = (
     "Sequence (FASTA) databases only."
 )
 
+_STRUCTURE_STORE_HELP = (
+    "Also store each chain's structure record in the same pass (structure-conditioned 8-byte residue codes, "
+    "CA coordinates and residue ids: about 30 B per residue), for the structural Stage 2. "
+    "Chain databases (--granularity chain) only; a one-time ~26 MB download."
+)
+
 _FROM_SHARDS_HELP = (
     "Folder holding the embedding shards that this database's 'build sequences "
     "--residue-codes' run kept (its --tmp-embedding-folder; a build keeps them "
@@ -333,6 +339,9 @@ def build_database_from_structures(
         cleanup_embeddings: Annotated[bool, typer.Option(
             help=_CLEANUP_EMBEDDINGS_HELP
         )] = False,
+        structure_store: Annotated[bool, typer.Option(
+            help=_STRUCTURE_STORE_HELP
+        )] = False,
         log_level: Annotated[LogLevel, typer.Option(
             help='Logging level.'
         )] = LogLevel.info
@@ -357,8 +366,16 @@ def build_database_from_structures(
     if use_gpu_index:
         logging.info("GPU acceleration for FAISS index: enabled")
 
-    # Read-only, on every rank, before ESM3.
-    _refuse_existing_outputs(output_db, _INDEX_SUFFIXES)
+    # Read-only, on every rank, before ESM3 (stale structure-store files next to a new index are refused too).
+    _refuse_existing_outputs(output_db, _INDEX_SUFFIXES, sidecar_globs=(_STRUCTURE_STORE_GLOB,))
+    structure_system = None
+    if structure_store:
+        if granularity != Granularity.chain:
+            raise typer.BadParameter("--structure-store is implemented for chain databases (--granularity chain) "
+                                     "only", param_hint="'--structure-store'")
+        from foldmatch.inference.chain_complete_inference import check_structure_record_pass
+        with _refusals():
+            structure_system = check_structure_record_pass(out_folder=tmp_embedding_folder)
 
     from foldmatch.search.embedding_computer import EmbeddingComputer
     embedding_computer = EmbeddingComputer(
@@ -376,6 +393,7 @@ def build_database_from_structures(
         accelerator=accelerator,
         devices=arg_devices(devices),
         strategy=strategy,
+        structure_system=structure_system,
     )
 
     if not _is_rank_zero():
@@ -391,8 +409,32 @@ def build_database_from_structures(
         index_type=index_type,
         index_config=IndexConfig(nlist=ivf_nlist, nprobe=ivf_nprobe),
     )
+    if structure_system is not None:
+        _build_structure_store(embedding_computer, embedding_db, structure_system)
     if cleanup_embeddings:
         embedding_computer.remove_shards()
+
+
+def _build_structure_store(embedding_computer, embedding_db, system):
+    """Rank 0, after the FAISS index: the structure store from this run's shards (``create`` then ``validate``
+    against the FAISS ids, manifest last). A refusal removes only the store's files and keeps the shards and the
+    index."""
+    from foldmatch.search.residue_shards import STRUCTURE_RECORD, check_shards
+    from foldmatch.structural.store import StructureStore, iter_structure_records
+    store = StructureStore(embedding_db.db_folder, embedding_db.index_name)
+    kept = (f"The FAISS index is built; this build's shards are kept in {embedding_computer.embedding_folder} "
+            f"(run id {embedding_computer.run_id}).")
+    with _refusals(note=kept):
+        shards = embedding_computer.shard_files()
+        infos = check_shards(shards, STRUCTURE_RECORD, system)
+        record, build = _code_store_build(embedding_computer.run_id, infos, from_shards=False)
+        build["esm_revision"] = record["esm_revision"]
+        build["min_res_n"] = record["min_res_n"]
+        store.create(iter_structure_records(shards, system), system, build=build)
+        manifest = store.validate(embedding_db.db.chain_ids)
+    logging.info(f"Structure store written to {store.manifest_path} ({manifest['entries']} entries, "
+                 f"{manifest['residues']} residues, system {manifest['system_name']})")
+    return manifest
 
 
 @build_db_app.command(
@@ -1945,6 +1987,7 @@ def _check_comp_bias_corr_scale(scale: float):
 # present refuses the build before ESM3 (create_db and SequenceStore.create
 # would only refuse it after the whole pass).
 _INDEX_SUFFIXES = (".index", ".metadata", ".invlists")
+_STRUCTURE_STORE_GLOB = ".structures.*"
 _SEQUENCE_DB_SUFFIXES = _INDEX_SUFFIXES + (".sequences",)
 
 
