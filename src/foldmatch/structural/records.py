@@ -96,7 +96,8 @@ def chain_geometry(atom_array, protein_chain, name: str) -> ChainGeometry:
     from biotite.structure import get_residue_starts
     starts = get_residue_starts(atom_array)
     keys = list(zip(np.asarray(atom_array.res_id[starts]).tolist(), [str(c) for c in atom_array.ins_code[starts]]))
-    pc_keys = list(zip(np.asarray(protein_chain.residue_index).tolist(), [str(c) for c in protein_chain.insertion_code]))
+    pc_keys = list(zip(np.asarray(protein_chain.residue_index).tolist(),
+                       [str(c) for c in protein_chain.insertion_code]))
     if keys != pc_keys:
         raise StructureRecordError(f"chain {name}: the residue keys of the ESM3 input differ from the structure's "
                                    f"({len(pc_keys)} vs {len(keys)} residues)")
@@ -180,20 +181,22 @@ def check_record(record: ChainRecord, where: str) -> None:
 
 
 #: The columns of a structure code table beside the codes (fm-embedding from-structures chain --output-codes-folder).
-RES_ID, INS_CODE, CA = "res_id", "ins_code", "ca"
+CHAIN, RES_ID, INS_CODE, CA = "chain", "res_id", "ins_code", "ca"
 
 
 def code_table(record: Optional[ChainRecord], code_bytes: int, include_ca: bool) -> dict:
     """The structure code table of a chain, row by row (row ``i`` = residue ``i`` of the ESM3 input): ``codes``
-    ``uint8 [L, code_bytes]``, ``res_id`` ``int32 [L]``, ``ins_code`` (``L`` strings, ``""`` = none) and, with
-    ``include_ca``, ``ca`` ``float32 [L, 3]`` (NaN for a residue without a CA atom). ``record`` ``None`` (a chain the
-    pass could not record) gives an empty table."""
+    ``uint8 [L, code_bytes]``, ``chain`` (``L`` strings, the chain's name), ``res_id`` ``int32 [L]``, ``ins_code``
+    (``L`` strings, ``""`` = none) and, with ``include_ca``, ``ca`` ``float32 [L, 3]`` (NaN for a residue without a CA
+    atom). ``record`` ``None`` (a chain the pass could not record) gives an empty table."""
     if record is None:
-        table = {"codes": np.zeros((0, code_bytes), np.uint8), RES_ID: np.zeros(0, np.int32), INS_CODE: []}
+        table = {"codes": np.zeros((0, code_bytes), np.uint8), CHAIN: [], RES_ID: np.zeros(0, np.int32),
+                 INS_CODE: []}
         if include_ca:
             table[CA] = np.zeros((0, 3), np.float32)
         return table
-    table = {"codes": np.array(record.codes, dtype=np.uint8), RES_ID: np.array(record.res_id, dtype=np.int32),
+    table = {"codes": np.array(record.codes, dtype=np.uint8), CHAIN: [record.name] * record.n_rows,
+             RES_ID: np.array(record.res_id, dtype=np.int32),
              INS_CODE: ["" if c == NO_INS_CODE else c for c in record.ins_code]}
     if include_ca:
         ca = np.full((record.n_rows, 3), np.nan, dtype=np.float32)

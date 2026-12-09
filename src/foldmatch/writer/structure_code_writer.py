@@ -2,15 +2,15 @@
 
 Each chain's table (:func:`foldmatch.structural.records.code_table`) holds, row by row (row ``i`` = residue ``i`` of
 the ESM3 input, row ``i + 1`` of ``from-structures residue``'s embeddings): the structure-code system's 8 code bytes,
-the residue number and insertion code and, with ``--include-ca``, the CA coordinates (float32 as parsed; missing for a
-residue without a CA atom). A chain whose codes could not be computed gets an empty table. Formats:
+the chain, the residue number and insertion code and, with ``--include-ca``, the CA coordinates (float32 as parsed;
+missing for a residue without a CA atom). A chain whose codes could not be computed gets an empty table. Formats:
 
-* csv, ``<codes folder>/<id>.csv``: a header ``res_id,ins_code,code_0,...,code_7[,ca_x,ca_y,ca_z]`` then one line per
-  residue (an empty field for no insertion code or no CA);
-* pt, ``<codes folder>/<id>.pt``: a dict ``{"codes": uint8 [L, 8], "res_id": int32 [L], "ins_code": [L str],
-  "ca": float32 [L, 3]}`` (``ca`` with ``--include-ca``; NaN for no CA);
-* json, ``<codes name>-<rank>.json.gz``: one record ``{"id", "residue_codes", "res_id", "ins_code"[, "ca"]}`` per
-  chain (orient records; null for no CA);
+* csv, ``<codes folder>/<id>.csv``: a header ``chain,res_id,ins_code,code_0,...,code_7[,ca_x,ca_y,ca_z]`` then one
+  line per residue (an empty field for no insertion code or no CA);
+* pt, ``<codes folder>/<id>.pt``: a dict ``{"codes": uint8 [L, 8], "chain": [L str], "res_id": int32 [L],
+  "ins_code": [L str], "ca": float32 [L, 3]}`` (``ca`` with ``--include-ca``; NaN for no CA);
+* json, ``<codes name>-<rank>.json.gz``: one record ``{"id", "residue_codes", "chain", "res_id", "ins_code"[, "ca"]}``
+  per chain (orient records; null for no CA);
 * parquet, ``<codes name>-<rank>.parquet``: :func:`foldmatch.search.residue_shards.structure_code_table_schema`.
 """
 from collections import deque
@@ -25,7 +25,7 @@ from lightning.pytorch.callbacks import BasePredictionWriter
 from foldmatch.search.residue_shards import (ID, RESIDUE_CODES, SEQ_SHA1, SEQ_SHA1_BYTES, SEQ_SHA1_TYPE,
                                              STRUCTURE_RECORD, code_table_type, pass_record,
                                              structure_code_table_schema)
-from foldmatch.structural.records import CA, INS_CODE, RES_ID, StructureRecordError, code_table, unpack
+from foldmatch.structural.records import CA, CHAIN, INS_CODE, RES_ID, StructureRecordError, code_table, unpack
 from foldmatch.writer.batch_writer import DEFAULT_BYTE_BUDGET, CoreBatchWriter
 
 
@@ -61,12 +61,12 @@ def _check_module(pl_module):
 
 def _csv_text(table) -> str:
     codes = table["codes"]
-    header = ["res_id", "ins_code"] + [f"code_{k}" for k in range(codes.shape[1])]
+    header = ["chain", "res_id", "ins_code"] + [f"code_{k}" for k in range(codes.shape[1])]
     if CA in table:
         header += ["ca_x", "ca_y", "ca_z"]
     lines = [",".join(header)]
     for i in range(len(codes)):
-        fields = [str(int(table[RES_ID][i])), table[INS_CODE][i]] + [str(int(v)) for v in codes[i]]
+        fields = [table[CHAIN][i], str(int(table[RES_ID][i])), table[INS_CODE][i]] + [str(int(v)) for v in codes[i]]
         if CA in table:
             fields += ["" if np.isnan(v) else str(v) for v in table[CA][i]]  # str(np.float32): exact round trip
         lines.append(",".join(fields))
@@ -111,8 +111,8 @@ class TensorStructureCodeWriter(_ItemWriter):
         super().__init__(output_path, "pt", code_bytes, include_ca)
 
     def _write_embedding(self, table, dom_id):
-        obj = {"codes": torch.from_numpy(table["codes"]), RES_ID: torch.from_numpy(table[RES_ID]),
-               INS_CODE: list(table[INS_CODE])}
+        obj = {"codes": torch.from_numpy(table["codes"]), CHAIN: list(table[CHAIN]),
+               RES_ID: torch.from_numpy(table[RES_ID]), INS_CODE: list(table[INS_CODE])}
         if CA in table:
             obj[CA] = torch.from_numpy(table[CA])
         torch.save(obj, self.claim_file(dom_id))
@@ -143,10 +143,10 @@ class JsonStructureCodeStorage(BasePredictionWriter):
         def column(key):
             out = np.empty(len(self._tables), dtype=object)
             for k, table in enumerate(self._tables):
-                out[k] = table[key] if key != INS_CODE else list(table[key])
+                out[k] = list(table[key]) if key in (CHAIN, INS_CODE) else table[key]
             return out
-        frame = {"id": pd.Series(self._ids, dtype=object), RESIDUE_CODES: column("codes"), RES_ID: column(RES_ID),
-                 INS_CODE: column(INS_CODE)}
+        frame = {"id": pd.Series(self._ids, dtype=object), RESIDUE_CODES: column("codes"), CHAIN: column(CHAIN),
+                 RES_ID: column(RES_ID), INS_CODE: column(INS_CODE)}
         if self.include_ca:
             frame[CA] = column(CA)
         pd.DataFrame(frame).to_json(f"{self.out_path}/{self.codes_name}-{trainer.global_rank}.json.gz",
@@ -213,6 +213,7 @@ class ParquetStructureCodeWriter(BasePredictionWriter):
             ID: pa.array(self._ids, type=pa.string()),
             RESIDUE_CODES: nested("codes", self.system.code_bytes, pa.uint8()).cast(code_table_type(self.system)),
             SEQ_SHA1: pa.array(self._digests, type=SEQ_SHA1_TYPE),
+            CHAIN: pa.array([list(t[CHAIN]) for t in self._tables], type=pa.list_(pa.string())),
             RES_ID: pa.ListArray.from_arrays(offsets, pa.array(np.concatenate([t[RES_ID] for t in self._tables]),
                                                                type=pa.int32())),
             INS_CODE: pa.array([list(t[INS_CODE]) for t in self._tables], type=pa.list_(pa.string())),

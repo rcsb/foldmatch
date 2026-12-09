@@ -212,14 +212,14 @@ fm-embedding from-sequences chain --fasta-file seqs.fasta --output-folder out/se
 fm-search build embeddings --embedding-folder out/seq-chain --output-db db/chains
 ```
 
-`from-structures chain` takes `--output-codes-folder FOLDER` too, and writes each chain's **structure codes**: the 8-byte esm-codes-s8 codes, computed from ESM3 with the chain's coordinates (the codes that `fm-search build structures --structure-store` stores; the sequence-only esm-codes-v1 codes are never computed from structures). Each row is one residue of the chain, in the order ESM3 reads it (row `i` is row `i + 1` of `from-structures residue`'s embeddings), with its residue number (`label_seq_id` for mmCIF, the author number for PDB files) and insertion code, so that the codes are matched to the structure by residue, never by position; `--include-ca` adds the residue's CA coordinates (float32 as parsed; empty in csv, NaN in pt, null in json, NaN in parquet for a residue without a CA atom). Files and checks are those of the sequence codes, with these layouts:
+`from-structures chain` takes `--output-codes-folder FOLDER` too, and writes each chain's **structure codes**: the 8-byte esm-codes-s8 codes, computed from ESM3 with the chain's coordinates (the codes that `fm-search build structures --structure-store` stores; the sequence-only esm-codes-v1 codes are never computed from structures). Each row is one residue of the chain, in the order ESM3 reads it (row `i` is row `i + 1` of `from-structures residue`'s embeddings), with its chain (`label_asym_id` for mmCIF, the chain id for PDB files), residue number (`label_seq_id` for mmCIF, the author number for PDB files) and insertion code, so that the codes are matched to the structure by residue, never by position; `--include-ca` adds the residue's CA coordinates (float32 as parsed; empty in csv, NaN in pt, null in json, NaN in parquet for a residue without a CA atom). Files and checks are those of the sequence codes, with these layouts:
 
 | Format | Structure-code files | Layout |
 |---|---|---|
-| `csv` | `<id>.csv` (`<structure>.<chain>`) | a header `res_id,ins_code,code_0,...,code_7[,ca_x,ca_y,ca_z]`, then one line per residue |
-| `pt` | `<id>.pt` | a dict `{"codes": uint8 [L, 8], "res_id": int32 [L], "ins_code": [L str], "ca": float32 [L, 3]}` (`ca` with `--include-ca`) |
-| `parquet` | `<output-codes-name>-<rank>.parquet` | columns `id`, `residue_codes`, `seq_sha1`, `res_id` (`list<int32>`), `ins_code` (`list<string>`), `ca` (`list<fixed_size_list<float32, 3>>`, with `--include-ca`); the metadata names esm-codes-s8 |
-| `json` | `<output-codes-name>-<rank>.json.gz` | records `{"id", "residue_codes", "res_id", "ins_code"[, "ca"]}` |
+| `csv` | `<id>.csv` (`<structure>.<chain>`) | a header `chain,res_id,ins_code,code_0,...,code_7[,ca_x,ca_y,ca_z]`, then one line per residue |
+| `pt` | `<id>.pt` | a dict `{"codes": uint8 [L, 8], "chain": [L str], "res_id": int32 [L], "ins_code": [L str], "ca": float32 [L, 3]}` (`ca` with `--include-ca`) |
+| `parquet` | `<output-codes-name>-<rank>.parquet` | columns `id`, `residue_codes`, `seq_sha1`, `chain` (`list<string>`), `res_id` (`list<int32>`), `ins_code` (`list<string>`), `ca` (`list<fixed_size_list<float32, 3>>`, with `--include-ca`); the metadata names esm-codes-s8 |
+| `json` | `<output-codes-name>-<rank>.json.gz` | records `{"id", "residue_codes", "chain", "res_id", "ins_code"[, "ca"]}` |
 
 `from-structures residue` and `assembly` have no codes option yet.
 

@@ -57,7 +57,7 @@ _OUTPUT_STRUCTURE_CODES_FOLDER_HELP = (
     "Also compute each chain's structure codes in the same ESM3 pass and write them to this folder, which must exist "
     "and must not be --output-folder (a subfolder of it will do): the 8-byte per-residue esm-codes-s8 codes, computed "
     "from ESM3 with the chain's coordinates, that 'fm-search build structures --structure-store' stores. One row per "
-    "residue: its residue number (label_seq_id for mmCIF, the author number for PDB files), its insertion code and 8 "
+    "residue: its chain (label_asym_id for mmCIF), its residue number (label_seq_id for mmCIF, the author number for PDB files), its insertion code and 8 "
     "integers (0-255); with --include-ca also its CA coordinates (empty, or NaN, for a residue without one). Row i of "
     "a chain is its residue i, row i + 1 of the residue embeddings that 'from-structures residue' writes. Written in "
     "--output-format: <id>.csv (with a header) or <id>.pt (a dict) per chain, or <output-codes-name>-<rank>.parquet or "

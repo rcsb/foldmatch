@@ -101,10 +101,12 @@ class FormatsTest(unittest.TestCase):
         for key in self.chains:
             path = self.tmp / "codes" / f"{key}.csv"
             self.assertEqual(file_kinds.file_kind(path), file_kinds.RESIDUE_CODES)
-            frame = pd.read_csv(path, dtype={"ins_code": str}, keep_default_na=False, na_values={"ca_x": [""],
+            frame = pd.read_csv(path, dtype={"ins_code": str, "chain": str}, keep_default_na=False,
+                                na_values={"ca_x": [""],
                                 "ca_y": [""], "ca_z": [""]})
-            self.assertEqual(list(frame.columns), ["res_id", "ins_code"] + [f"code_{k}" for k in range(8)]
+            self.assertEqual(list(frame.columns), ["chain", "res_id", "ins_code"] + [f"code_{k}" for k in range(8)]
                              + ["ca_x", "ca_y", "ca_z"])
+            self.assertEqual(set(frame["chain"]), {key.split(".")[-1]})
             codes, res_id, ins, ca = self._want(key)
             np.testing.assert_array_equal(frame[[f"code_{k}" for k in range(8)]].to_numpy(), codes)
             np.testing.assert_array_equal(frame["res_id"].to_numpy(), res_id)
@@ -118,7 +120,8 @@ class FormatsTest(unittest.TestCase):
             path = self.tmp / "codes" / f"{key}.pt"
             self.assertEqual(file_kinds.file_kind(path), file_kinds.RESIDUE_CODES)
             obj = torch.load(path, weights_only=True)
-            self.assertEqual(set(obj), {"codes", "res_id", "ins_code"})
+            self.assertEqual(set(obj), {"codes", "chain", "res_id", "ins_code"})
+            self.assertEqual(obj["chain"], [key.split(".")[-1]] * len(obj["res_id"]))
             codes, res_id, ins, _ = self._want(key)
             np.testing.assert_array_equal(obj["codes"].numpy(), codes)
             np.testing.assert_array_equal(obj["res_id"].numpy(), res_id)
@@ -136,13 +139,14 @@ class FormatsTest(unittest.TestCase):
         meta = table.schema.metadata
         self.assertEqual(meta[META_RESIDUE_OUTPUT], RESIDUE_CODE_TABLE.encode())
         self.assertEqual(meta[META_SYSTEM], b"esm-codes-s8")
-        self.assertEqual(table.column_names, ["id", "residue_codes", "seq_sha1", "res_id", "ins_code", "ca"])
+        self.assertEqual(table.column_names, ["id", "residue_codes", "seq_sha1", "chain", "res_id", "ins_code", "ca"])
         rows = table.to_pylist()
         self.assertEqual(sorted(r["id"] for r in rows), sorted(self.chains))
         for row in rows:
             codes, res_id, ins, ca = self._want(row["id"])
             np.testing.assert_array_equal(np.array(row["residue_codes"], np.uint8), codes)
             np.testing.assert_array_equal(row["res_id"], res_id)
+            self.assertEqual(row["chain"], [row["id"].split(".")[-1]] * len(res_id))
             self.assertEqual(row["ins_code"], ins)
             np.testing.assert_array_equal(np.array(row["ca"], np.float32), ca)
             self.assertEqual(row["seq_sha1"], hashlib.sha1(self.chains[row["id"]][0].encode()).digest())
@@ -155,7 +159,8 @@ class FormatsTest(unittest.TestCase):
         records = json.loads(gzip.open(path).read())
         self.assertEqual(sorted(r["id"] for r in records), sorted(self.chains))
         for rec in records:
-            self.assertEqual(list(rec), ["id", "residue_codes", "res_id", "ins_code", "ca"])
+            self.assertEqual(list(rec), ["id", "residue_codes", "chain", "res_id", "ins_code", "ca"])
+            self.assertEqual(rec["chain"], [rec["id"].split(".")[-1]] * len(rec["res_id"]))
             codes, res_id, ins, ca = self._want(rec["id"])
             np.testing.assert_array_equal(np.array(rec["residue_codes"], np.uint8), codes)
             np.testing.assert_array_equal(rec["res_id"], res_id)
@@ -168,7 +173,7 @@ class FormatsTest(unittest.TestCase):
         self.assertEqual(r.exit_code, 1, r.output)
         self.assertIn("1 chain(s) got no residue codes", " ".join(str(r.exception).split()))
         self.assertEqual((self.tmp / "codes" / "1acb.B.csv").read_text().splitlines(),
-                         ["res_id,ins_code," + ",".join(f"code_{k}" for k in range(8))])
+                         ["chain,res_id,ins_code," + ",".join(f"code_{k}" for k in range(8))])
         self.assertTrue((self.tmp / "codes" / "1acb.A.csv").exists())
 
 

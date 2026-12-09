@@ -121,7 +121,7 @@ def pt_kind(path) -> Optional[str]:
     not yet a whole zip archive, which cannot be loaded."""
     import torch
     tensor = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
-    if isinstance(tensor, dict) and set(tensor) >= {"codes", "res_id", "ins_code"}:
+    if isinstance(tensor, dict) and set(tensor) >= {"codes", "chain", "res_id", "ins_code"}:
         tensor = tensor["codes"]  # a chain's structure codes (from-structures chain --output-codes-folder)
     if not isinstance(tensor, torch.Tensor):
         return None
@@ -133,7 +133,7 @@ def pt_kind(path) -> Optional[str]:
 def csv_kind(path) -> Optional[str]:
     """A ``.csv`` file by its first line (in its first :data:`CSV_HEAD` bytes; no header, as the writers write it):
     residue codes when it is a whole line of 8 integers 0-255 or the header of structure codes
-    (``res_id,ins_code,code_0,...``); embeddings when its values are numbers, at least one
+    (``chain,res_id,ins_code,code_0,...``); embeddings when its values are numbers, at least one
     of them written as a float ('0.5', '1e-05'), as every float value is (a chain embedding is one value per line, a
     residue embedding one residue per line). A line not ended in the bytes read (cut short, or long) is judged on its
     values but the last, which may be cut; 8 integers are never codes then. An empty file (an empty code table, say)
@@ -146,7 +146,7 @@ def csv_kind(path) -> Optional[str]:
     except UnicodeDecodeError:
         return None
     fields = (text[:-1] if ended and text.endswith("\r") else text).split(",")
-    if ended and fields[:3] == ["res_id", "ins_code", "code_0"]:
+    if ended and fields[:4] == ["chain", "res_id", "ins_code", "code_0"]:
         return RESIDUE_CODES  # a chain's structure codes (from-structures chain --output-codes-folder), its header
     if ended and len(fields) == CODE_BYTES and all(_INTEGER.fullmatch(f) and int(f) <= 255 for f in fields):
         return RESIDUE_CODES
