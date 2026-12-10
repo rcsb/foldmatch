@@ -1,8 +1,11 @@
 import gzip
+import hashlib
 import os
 import zlib
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Mapping, Tuple
 
 import numpy as np
 from biotite import DeserializationError, InvalidFileError
@@ -15,6 +18,56 @@ from biotite.structure.io.pdbx import CIFFile, get_structure, get_assembly, Bina
 from foldmatch.errors import InternalError, RefusalError
 
 STRUCTURE_FORMATS = ("mmcif", "pdb", "binarycif")
+
+#: The assembly ID of a whole-file entry: a file that lists no assemblies is one assembly entry, <stem>-0, in every
+#: assembly build, as a query of a whole file is (fm-search query structure without --assembly-id).
+WHOLE_FILE_ASSEMBLY_ID = "0"
+#: The entity id the research record builder gave a chain no entity category names (prep_embed.py:142). FoldMatch
+#: gives such a chain its entity_seq_id instead (EntityInfo.chain_entity); an entity id or a canonical sequence that
+#: is a masked value is read as absent.
+UNKNOWN_ENTITY = "?"
+# The values biotite reads for a masked mmCIF/BinaryCIF field ('.' inapplicable, '?' missing), and an empty one: none
+# of them names an entity or a sequence
+_MASKED = (".", UNKNOWN_ENTITY, "")
+
+
+def entity_seq_id(sequence: str) -> str:
+    """The id of a sequence: "s" + the first 12 hex digits of the SHA-1 of its UTF-8 bytes (prep_embed.py:144)."""
+    return "s" + hashlib.sha1(sequence.encode()).hexdigest()[:12]
+
+
+@dataclass(frozen=True)
+class EntityInfo:
+    """A structure file's entity categories, read as the research record builder read them (prep_embed.py:32-51), from
+    the same read as the structure (get_structure_from_src(..., entities=True)):
+
+    * asym_entity: label_asym_id -> entity id, from struct_asym (a repeated id keeps its last row), then, for the
+      label_asym_ids it does not name, atom_site's first label_entity_id over all its rows;
+    * entity_sequence: entity id -> entity_poly's canonical one-letter sequence (pdbx_seq_one_letter_code_can, else
+      pdbx_seq_one_letter_code), whitespace removed;
+    * from_file: False for PDB input, which has no entity categories (both maps empty).
+
+    A masked value ('.', '?') or an empty one names no entity and no sequence: it is left out of both maps (DESIGN
+    X41; research read them as names). Plain dicts: picklable."""
+    asym_entity: Mapping[str, str]
+    entity_sequence: Mapping[str, str]
+    from_file: bool
+
+    def chain_entity(self, chain_id: str, sequence: str) -> Tuple[str, str]:
+        """(entity, entity_seq_id) of the protein chain chain_id whose ESM3 input sequence is sequence: entity groups
+        the copies of a molecule (orbits), entity_seq_id says which chains hold the same molecule (step 1, identity).
+
+        mmCIF/BinaryCIF: entity = the chain's entity id, entity_seq_id = entity_seq_id(the entity's canonical
+        sequence), or entity_seq_id(sequence) for an entity entity_poly gives none (prep_embed.py:142-144). A chain no
+        category names, and every chain of a PDB file: entity = entity_seq_id = entity_seq_id(sequence)."""
+        entity = self.asym_entity.get(chain_id) if self.from_file else None
+        if entity is None:
+            eid = entity_seq_id(sequence)
+            return eid, eid
+        return entity, entity_seq_id(self.entity_sequence.get(entity) or sequence)
+
+
+_NO_ENTITIES = EntityInfo({}, {}, False)
 
 # What reading a file that is not a valid structure file of its format raises, in the calls made under _refusing alone
 # (biotite's readers and the decompression and decoding below them). Measured on biotite 1.7.1 with truncated,
@@ -40,10 +93,12 @@ def get_structure_from_src(
         src_structure,
         structure_format="mmcif",
         *,
-        assembly_id=None
+        assembly_id=None,
+        entities=False
 ):
     """The structure (its first model) of a file, or of its assembly assembly_id: an AtomArray, in an assembly with
-    each copy of a chain numbered by its sym_id.
+    each copy of a chain numbered by its sym_id. With entities, (AtomArray, EntityInfo): the file's entity categories,
+    from the same read of the source (PDB input: an EntityInfo without entities, from_file False).
 
     src_structure is a path (a str or a PathLike, decompressed if it ends in .gz) or an open stream, text for mmcif and
     pdb, binary for binarycif; a seekable stream is read from its start. assembly_id is a str.
@@ -70,10 +125,14 @@ def get_structure_from_src(
                 structure = get_structure(cif_file, model=1, use_author_fields=False)
             else:
                 structure = get_assembly(cif_file, assembly_id=assembly_id, model=1, use_author_fields=False)
+            # A malformed entity category is the file's fault too
+            info = _entity_info(cif_file.block) if entities else None
 
     if structure_format == "pdb" and assembly_id is not None:
         structure = _number_pdb_copies(structure)
-    return structure
+    if not entities:
+        return structure
+    return structure, (_NO_ENTITIES if structure_format == "pdb" else info)
 
 
 def protein_chain_iter(structure, min_res_n=0, chain_id=None):
@@ -118,6 +177,24 @@ def get_assemblies(structure, structure_format="mmcif"):
         return tuple(list_assemblies(cif_file).keys())
 
 
+def assembly_ids(structure, structure_format="mmcif"):
+    """The assembly IDs a file (a path or a stream, as get_structure_from_src reads it) lists, in file order; () for a
+    valid file that lists none (mmCIF/BinaryCIF: no pdbx_struct_assembly category; PDB: no REMARK 300). A file that is
+    not a valid structure file of that format is refused as get_assemblies refuses it."""
+    structure_format = _check_format(structure_format)
+    _check_source(structure, structure_format)
+    with _opened(structure, structure_format) as src, _refusing("assemblies", structure, structure_format):
+        if structure_format == "pdb":
+            pdb_file = PDBFile.read(src)
+            if pdb_file.get_remark(300) is None:
+                return ()
+            return tuple(list_pdb_assemblies(pdb_file))
+        cif_file = (CIFFile if structure_format == "mmcif" else BinaryCIFFile).read(src)
+        if "pdbx_struct_assembly" not in cif_file.block:
+            return ()
+        return tuple(list_assemblies(cif_file).keys())
+
+
 def rename_atom_attr(atom_ch):
     return array([__rename_atom(a) for a in atom_ch])
 
@@ -159,6 +236,47 @@ def __protein_chains(structure, starts, min_res_n):
         if n_pol > 0 and n_pol >= min_res_n:
             atoms = np.concatenate([starts[k] + np.flatnonzero(aa[starts[k]:starts[k + 1]]) for k in kept])
             yield structure[atoms], n_pol
+
+
+def _entity_info(block) -> EntityInfo:
+    # prep_embed.py:32-51 on the block the structure was read from, tolerant of absent pieces (where research raised a
+    # KeyError, that source is skipped: equal results wherever research succeeded), masked values left out (X41)
+    asym_entity = {}
+    if "struct_asym" in block:
+        category = block["struct_asym"]
+        if "id" in category and "entity_id" in category:
+            for asym, entity in zip(category["id"].as_array(str).tolist(),
+                                    category["entity_id"].as_array(str).tolist()):
+                if entity in _MASKED:
+                    asym_entity.pop(asym, None)  # a later row of an id replaces an earlier one
+                else:
+                    asym_entity[asym] = entity
+    if "atom_site" in block:
+        category = block["atom_site"]
+        if "label_asym_id" in category and "label_entity_id" in category:
+            # The first named entity of each label_asym_id over all the rows (all models): research's setdefault loop,
+            # without a Python loop over every atom
+            asym = category["label_asym_id"].as_array(str)
+            entity = category["label_entity_id"].as_array(str)
+            named = ~np.isin(entity, _MASKED)
+            asym, entity = asym[named], entity[named]
+            _, first = np.unique(asym, return_index=True)
+            for k in np.sort(first).tolist():
+                asym_entity.setdefault(str(asym[k]), str(entity[k]))
+    entity_sequence = {}
+    if "entity_poly" in block:
+        category = block["entity_poly"]
+        column = next((c for c in ("pdbx_seq_one_letter_code_can", "pdbx_seq_one_letter_code") if c in category),
+                      None)
+        if "entity_id" in category and column is not None:
+            for entity, sequence in zip(category["entity_id"].as_array(str).tolist(),
+                                        category[column].as_array(str).tolist()):
+                sequence = "".join(sequence.split())
+                if sequence in _MASKED:
+                    entity_sequence.pop(entity, None)
+                else:
+                    entity_sequence[entity] = sequence
+    return EntityInfo(asym_entity, entity_sequence, True)
 
 
 class _IndexedPDBFile(PDBFile):

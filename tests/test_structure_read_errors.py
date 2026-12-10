@@ -28,7 +28,7 @@ from biotite.structure.io.pdbx import BinaryCIFFile, CIFCategory, CIFFile, get_s
 from foldmatch.errors import InternalError, RefusalError
 from foldmatch.types.api_types import StructureFormat
 from foldmatch.utils import structure_parser
-from foldmatch.utils.structure_parser import get_assemblies, get_structure_from_src
+from foldmatch.utils.structure_parser import EntityInfo, assembly_ids, get_assemblies, get_structure_from_src
 
 _CIF_PATH = Path(__file__).parent / "resources" / "pdb" / "1acb.cif"
 _CIF = _CIF_PATH.read_text()
@@ -371,6 +371,73 @@ class NotTheFilesFaultTest(_Files):
             with self.assertRaises(RefusalError) as refused:
                 get_structure_from_src(io.StringIO(_CIF), "mmcif")
         self.assertIs(refused.exception, refusal)
+
+
+class AssemblyIdsTest(_Files):
+    """assembly_ids (P11 step 5, A1): get_assemblies' listing, but () for a valid file that lists no assemblies (whose
+    whole file is then one assembly entry, <stem>-0); malformed files refused as get_assemblies refuses them, and
+    get_assemblies unchanged (it still refuses a file without assemblies)."""
+
+    def test_listed(self):
+        self.assertEqual(assembly_ids(io.StringIO(_CIF), "mmcif"), ("1",))
+        self.assertEqual(assembly_ids(io.StringIO(_PDB), StructureFormat.pdb), ("1",))
+        self.assertEqual(assembly_ids(self.write("1acb.cif.gz", gzip.compress(_CIF.encode())), "mmcif"), ("1",))
+
+    def test_none_listed(self):
+        cif = _CIF.replace("_pdbx_struct_assembly.", "_x.")
+        pdb = _PDB[len(_REMARKS):]
+        for name, source, structure_format in (("mmcif", io.StringIO(cif), "mmcif"),
+                                               ("mmcif path", self.write("x.cif", cif), "mmcif"),
+                                               ("binarycif", io.BytesIO(_BCIF), "binarycif"),
+                                               ("pdb", io.StringIO(pdb), "pdb")):
+            with self.subTest(name):
+                self.assertEqual(assembly_ids(source, structure_format), ())
+                self.assertRefused(lambda: get_assemblies(source, structure_format), action="assemblies")
+
+    def test_malformed_refused(self):
+        text = _PDB.replace(f"{'REMARK 300 BIOMOLECULE: 1':<80}\n", "")
+        self.assertRefused(lambda: assembly_ids(io.StringIO(text), "pdb"), cause=IndexError, action="assemblies")
+        self.assertRefused(lambda: assembly_ids(io.BytesIO(_BCIF[:len(_BCIF) // 2]), "binarycif"),
+                           action="assemblies")
+        self.assertRefused(lambda: assembly_ids(self.write("plain.cif.gz", _CIF), "mmcif"), cause=gzip.BadGzipFile,
+                           action="assemblies")
+
+    def test_not_the_files_fault(self):
+        with self.assertRaises(ValueError) as raised:
+            assembly_ids(io.StringIO(_CIF), "xyz")
+        self.assertNotIsInstance(raised.exception, RefusalError)
+        with self.assertRaises(TypeError):
+            assembly_ids(_BCIF, "binarycif")
+        with self.assertRaises(FileNotFoundError):
+            assembly_ids(str(self.folder / "missing.cif"), "mmcif")
+
+    def test_a_stream_is_read_from_its_start_each_time(self):
+        stream = io.StringIO(_CIF.replace("_pdbx_struct_assembly.", "_x."))
+        self.assertEqual(assembly_ids(stream, "mmcif"), ())
+        self.assertEqual(assembly_ids(stream, "mmcif"), ())
+        self.assertGreater(get_structure_from_src(stream, "mmcif").array_length(), 0)
+        self.assertFalse(stream.closed)
+
+
+class EntitiesReadTest(_Files):
+    """get_structure_from_src(..., entities=True): the same refusals and the same structure as without."""
+
+    def test_each_format(self):
+        for structure_format, content in (("mmcif", _CIF), ("pdb", _PDB), ("binarycif", _BCIF)):
+            with self.subTest(structure_format):
+                def stream():
+                    return io.StringIO(content) if isinstance(content, str) else io.BytesIO(content)
+                structure, info = get_structure_from_src(stream(), structure_format, entities=True)
+                self.assertIsInstance(info, EntityInfo)
+                self.assertEqual(info.from_file, structure_format != "pdb")
+                self.assertTrue(np.array_equal(structure.coord,
+                                               get_structure_from_src(stream(), structure_format).coord))
+
+    def test_refusals_unchanged(self):
+        self.assertRefused(lambda: get_structure_from_src(io.StringIO(_CIF[:len(_CIF) // 3]), "mmcif", entities=True))
+        self.assertRefused(lambda: get_structure_from_src(io.StringIO(_CIF), "mmcif", assembly_id="9", entities=True),
+                           cause=KeyError)
+        self.assertRefused(lambda: get_structure_from_src(io.BytesIO(b"5"), "binarycif", entities=True))
 
 
 if __name__ == "__main__":
