@@ -1,8 +1,8 @@
 """Deterministic assemblies for the engine goldens of the structural Stage 2 (assembly path, P11 step 5).
 
 :func:`build_cases` turns the frozen parse of the two fixture files (``tests/resources/pdb/1acb.cif``, ``2uzi.cif``;
-the ``parse`` block of ``tests/data/structure_assembly_goldens.npz``, read by :func:`parse_from_npz`) into nine small
-assemblies G1-G9 (:data:`CASES`); :data:`PAIRS` are all 81 ordered pairs, self pairs included. Every chain is a dict
+the ``parse`` block of ``tests/data/structure_assembly_goldens.npz``, read by :func:`parse_from_npz`) into ten small
+assemblies G1-G10 (:data:`CASES`); :data:`PAIRS` are all 100 ordered pairs, self pairs included. Every chain is a dict
 of the research database fields of one chain (``prep_embed.py``) plus its FoldMatch key:
 
 * ``name``: the chain's name in the research record (unique within the assembly; copies are ``A-2``, ``A-3``, ...),
@@ -17,7 +17,10 @@ The synthetic model outputs are integer draws only (``numpy.random.Generator.int
 elementwise arithmetic and ``packbits``: the same bytes on every platform.
 
 * q16: per sequence group a table ``Q`` in ``[-127, 127]^{rows x 64}``, ``q16 = Q / 64`` (float16-exact). 1acb B's
-  encodings are degenerate (every row equal to its first): as a query its step-1 SW is ``no_hit`` (research guard).
+  encodings are degenerate (every row equal to its first): as a query its step-1 SW is ``no_hit`` (research guard),
+  and so is every setting-D SW call of the correspondences: G10 (1acb B alone) against an assembly without 1acb B
+  has mapper-input chain pairs but no correspondence (the ``empty`` row full_e produces: "no codes+id correspondence
+  on the N mapper-input chain pairs"; G8's empty rows are "no mapper-input pair").
 * codes: ``packbits((Q > 0) XOR flips)``, 5 % independent flips per chain; the mutant of G9 has its own table, 1acb A's
   table plus integer noise, so mutant and 1acb A align along the diagonal.
 * chain vectors (``/ 64``, float32-exact): 1acb A and the mutant share a base (cosine about 0.9), 1acb B and 2uzi A a
@@ -57,6 +60,7 @@ CASES = {
     "G7": "2UZIx6: 2uzi x 6 (18 chains) by translations along z and a 2-fold",
     "G8": "NOCA: one chain without a CA atom (0 kept chains: empty)",
     "G9": "1ACBmut: 1acb A as a mutant (other entity_seq_id, 3 rows without CA) and 2uzi C",
+    "G10": "1ACB-B: 1acb B alone (degenerate q16: empty rows with mapper-input pairs but no correspondence)",
 }
 CASE_IDS = tuple(CASES)
 PAIRS = tuple((q, t) for q in CASE_IDS for t in CASE_IDS)
@@ -264,6 +268,9 @@ def build_cases(parse):
     cases["G9"] = [_chain(a1, name="A", entity="1", eid=_MUTANT_EID, group="mutant", qkey=("mutant",),
                           drop_ca=(100, 101, 102)),
                    _chain(c2, name="B", entity="2", group="2uzi.C", qkey=("2uzi.C",))]
+
+    # G10: 1acb B alone (its degenerate q16 kept: no SW hit as a query, so no correspondence off the identity map)
+    cases["G10"] = [whole(b1, "1acb")]
 
     _add_outputs(cases, P)
     for cid, chains in cases.items():

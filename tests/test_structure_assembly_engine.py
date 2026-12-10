@@ -1,13 +1,13 @@
 """P11 step 5: the engine of the assembly path of the structural Stage 2 (the port of research algorithm C).
 
-* Goldens: the nine assemblies of ``tests/structure_assembly_cases.py`` (81 ordered pairs), scored by the RESEARCH
+* Goldens: the ten assemblies of ``tests/structure_assembly_cases.py`` (100 ordered pairs), scored by the RESEARCH
   engine (``assembly/allvsall/code_e`` under the full_e configuration, traced with the dual harness hooks) on NERSC
   and stored in ``tests/data/structure_assembly_goldens.npz`` (``work/p11/step5/goldens/make_assembly_goldens.py``):
   every row field, Stage A of every record, and the staged outputs (chain tiers, TMc and gate matrices, the
-  correspondences' hash, mapper pairs / transform / score, polish final pairs and seed transform), read from the
-  port through its private ``_trace`` sink. Bit for bit when :func:`golden_regime` holds (Linux x86-64 with the
-  golden's numpy, scipy and numpy BLAS build); elsewhere discrete fields exactly and floats to a tolerance for the
-  pairs a Mac probe of the research engine marked ``portable``.
+  correspondences' hash, mapper pairs / transform / score, K3 rounds, polish final pairs, d8 count and seed
+  transform), read from the port through its private ``_trace`` sink. Bit for bit when :func:`golden_regime` holds
+  (Linux x86-64 with the golden's numpy, scipy, numpy BLAS build and numpy SIMD extensions); elsewhere discrete
+  fields exactly and floats to a tolerance for the pairs a Mac probe of the research engine marked ``portable``.
 * Cross-checks without research code (X1-X11): batching and order invariance, self pairs, rigid motion, the gate
   switched off (``kappa=None``), counter invariants, identity maps, the D8 alignment API, scoring in a thread, Stage A
   owned by the record, chains without a CA atom.
@@ -35,7 +35,7 @@ from foldmatch import _native
 from foldmatch.structural import system as S
 
 GOLDENS = Path(__file__).parent / "data" / "structure_assembly_goldens.npz"
-GOLDENS_SHA256 = "b09b8a761350651d18c0694947da482988e011076761fe1829d3ed4eee9be6f3"
+GOLDENS_SHA256 = "9bd948337cf10b4fb7d7542abbd04a504da1e4b7ac8e6598a22fd799c707e56c"
 PDB = Path(__file__).parent / "resources" / "pdb"
 SYSTEM = S.get(S.DEFAULT_STRUCTURE_CODES)
 EVENTS = ("sw", "step1", "cell", "mapper", "start", "iterate", "polish", "pair")
@@ -100,20 +100,32 @@ def _version(dist: str) -> Optional[str]:
         return None
 
 
+def numpy_simd() -> List[str]:
+    """numpy's own enabled x86 SIMD extensions that pick its argsort / ufunc paths (AVX512*, AVX2, FMA3; sorted)."""
+    try:
+        from numpy._core._multiarray_umath import __cpu_features__ as feats
+    except ImportError:                                     # numpy < 2
+        from numpy.core._multiarray_umath import __cpu_features__ as feats
+    return sorted(k for k, v in feats.items() if v and (k.startswith("AVX512") or k in ("AVX2", "FMA3")))
+
+
 def golden_regime(meta) -> Tuple[bool, str]:
-    """(exact, why): Linux x86-64, numpy and scipy versions and numpy's own BLAS (internal_api, version, architecture)
-    equal to the golden's. Besides the C kernels, the engine's numpy parts (Stage A's SVD and products, the chain
-    vectors' norms and dot products, argsort, cbrt) follow the wheel and the BLAS kernel chosen for the CPU; threads
-    are not part of the guard (scoring runs with BLAS at one thread)."""
+    """(exact, why): Linux x86-64, numpy and scipy versions, numpy's own BLAS (internal_api, version, architecture)
+    and numpy's enabled SIMD extensions (:func:`numpy_simd`) equal to the golden's. Besides the C kernels, the
+    engine's numpy parts (Stage A's SVD and products, the chain vectors' norms and dot products, argsort, cbrt) follow
+    the wheel, the BLAS kernel chosen for the CPU and numpy's own CPU dispatch; threads are not part of the guard
+    (scoring runs with BLAS at one thread)."""
     want = meta["regime"]
     machine = _native.normalized_machine()
     if not (sys.platform.startswith("linux") and machine == "x86_64"):
         return False, f"exact goldens need Linux x86-64 (this is {sys.platform} {machine})"
-    have = {"numpy": np.__version__, "scipy": _version("scipy"), "numpy_blas": numpy_blas()}
-    for key in ("numpy", "scipy", "numpy_blas"):
-        if have[key] != want[key]:
-            return False, f"{key} {have[key]} differs from the goldens' {want[key]}"
-    return True, f"golden regime: numpy {want['numpy']}, scipy {want['scipy']}, numpy BLAS {want['numpy_blas']}"
+    have = {"numpy": np.__version__, "scipy": _version("scipy"), "numpy_blas": numpy_blas(),
+            "numpy_simd": numpy_simd()}
+    for key in ("numpy", "scipy", "numpy_blas", "numpy_simd"):
+        if have[key] != want.get(key):
+            return False, f"{key} {have[key]} differs from the goldens' {want.get(key)}"
+    return True, (f"golden regime: numpy {want['numpy']}, scipy {want['scipy']}, numpy BLAS {want['numpy_blas']}, "
+                  f"numpy SIMD {want['numpy_simd']}")
 
 
 # =====================================================================================================================
@@ -177,9 +189,9 @@ def _tf12(T):
 
 
 def corr_sha(items):
-    """make_assembly_goldens.corr_sha: sha256 of [(i, j, int32 (n, 2))] sorted by (i, j)."""
+    """make_assembly_goldens.corr_sha: sha256 of [(i, j, int32 (n, 2))] in insertion order."""
     h = hashlib.sha256()
-    for i, j, arr in sorted(items, key=lambda x: (x[0], x[1])):
+    for i, j, arr in items:
         arr = np.ascontiguousarray(np.asarray(arr).reshape(-1, 2), dtype=np.int32)
         h.update(np.array([i, j, len(arr)], np.int64).tobytes())
         h.update(arr.tobytes())
@@ -232,8 +244,13 @@ def flatten_port(cases, records, results) -> Dict[str, np.ndarray]:
             out[f"map__{k}__pairs"] = np.array([tuple(x) for x in mp.pairs], np.int64).reshape(-1, 2)
             out[f"map__{k}__T"] = _tf12(mp.transform)
             out[f"map__{k}__s"] = np.array(mp.detail.s, np.float64)
+        it = ev.get("iterate")
+        if it is not None:
+            for f in ("rounds", "rounds_adopted", "max_iter"):
+                out[f"it__{k}__{f}"] = np.array(int(getattr(it, f)), np.int64)
         pol = ev.get("polish")
         if pol is not None:
+            out[f"pol__{k}__n_within_d8"] = np.array(int(pol.score.n_within_d8), np.int64)
             fp = pol.final_pairs
             out[f"pol__{k}__units"] = np.array([(i, j, len(qi)) for i, j, qi, _ti in fp], np.int64).reshape(-1, 3)
             out[f"pol__{k}__qi"] = np.ascontiguousarray(
@@ -271,7 +288,8 @@ def differences(gold, got, *, exact: bool, portable=None) -> List[str]:
     (status and record-derived row fields for every pair)."""
     n = len(C.PAIRS)
     portable = np.ones(n, bool) if portable is None else np.asarray(portable, bool)
-    keys = sorted(set(got) | {k for k in gold if k.startswith(("rec__", "row__", "s1__", "cell__", "map__", "pol__"))})
+    keys = sorted(set(got) | {k for k in gold if k.startswith(("rec__", "row__", "s1__", "cell__", "map__", "it__",
+                                                                "pol__"))})
     bad = []
     for key in keys:
         if key not in gold or key not in got:
@@ -485,9 +503,10 @@ def _residue_keys(cases, cid, rec):
 
 
 def test_x8_alignment_api_gives_the_scores(engine, cases, records, port):
+    from foldmatch.structural import polish, tmscore
     assembly = engine[0]
     for (q, t), (s, ev) in port.items():
-        if t not in ("G1", "G3", "G5", "G8", "G9"):
+        if t not in ("G1", "G3", "G5", "G8", "G9", "G10"):
             continue
         aln = assembly.align_assemblies(records[q], records[t], SYSTEM)
         assert _row(aln.score) == _row(s), (q, t)
@@ -505,6 +524,12 @@ def test_x8_alignment_api_gives_the_scores(engine, cases, records, port):
         if s.n_aligned == 0:                    # an empty mapper answer: scored 0 by the min-pairs rule
             assert aln.transform is None
             continue
+        # the final scorer re-run on the final pairs with the seed `given` gives (qtm, ttm) bit for bit (T X8)
+        X = np.asarray(records[q].ca_all, np.float64)[np.asarray(pol.q_global)]
+        Y = np.asarray(records[t].ca_all, np.float64)[np.asarray(pol.t_global)]
+        again = tmscore.apply_min_pairs_rule(tmscore.tm_score_bounded(X, Y, records[q].L, records[t].L,
+                                                                      seeds=[pol.given], n_it=polish.N_IT))
+        assert (float(again.qtm).hex(), float(again.ttm).hex()) == (float(s.qtm).hex(), float(s.ttm).hex()), (q, t)
         assert np.array_equal(aln.within_d8, np.asarray(pol.score.mask_d8, bool))
         assert int(aln.within_d8.sum()) == pol.score.n_within_d8
         want = pol.score.transform_q if s.qtm >= s.ttm else pol.score.transform_t
