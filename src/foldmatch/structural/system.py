@@ -125,9 +125,11 @@ def _registry(*systems: StructureCodesSystem) -> Mapping[str, StructureCodesSyst
 #: Every structure-code system this FoldMatch can build and query. Entries are immutable once frozen (golden digests
 #: in tests/test_structural_system.py).
 REGISTRY: Mapping[str, StructureCodesSystem] = _registry(
-    # esm-codes-s8: E3's S8 seed-0 head (S8_s0.pt sha256 fa335383...) + zcw50_struct (b9c2c743...), converted by P11
-    # step 1; FROZEN 2026-12-09 at the upload to rcsb/foldmatch-esm-codes. FoldMatch's structure path + these files
-    # reproduce the research codes bit for bit on 12,412 benchmark structures (NERSC job 62924926).
+    # esm-codes-s8: the E3 S8 recipe's seed-0 head (S8_s0.pt sha256 f237e7c7...) + zcw50_struct (063a72f7...),
+    # retrained 2026-12-10 on ESM3 rows computed in ESM3's training state (esm_to_device; same data, splits and recipe
+    # as the first, unreleased S8 head of 2026-12-09) and converted as in P11 step 1; FROZEN 2026-12-10 at the upload to
+    # rcsb/foldmatch-esm-codes. The encoder head with these files reproduces the research encoder bit for bit on the
+    # run's 424,981 validation residues; 7,897-chain AUC1 0.945 / 0.991 / 1.000 (TM 0.6 / 0.7 / 0.8).
     StructureCodesSystem(
         name="esm-codes-s8",
         esm_repo="rcsb/rcsb-esm",
@@ -135,25 +137,25 @@ REGISTRY: Mapping[str, StructureCodesSystem] = _registry(
         embedding_tap="per_residue_embedding",
         input="structure_chain_v1",
         transform_name="zcw50_struct",
-        transform_sha256="95926bafbb37cf4946164dba1be09d1c11569fa1aa0d55f664ede7760ae96622",
-        target_encoder_sha256="fe69464b02f7612f14ff1e3ca22d5c145091913dae15d1c00b506041ada60a35",
+        transform_sha256="d1ceffcea82e0ee2093e89820f0b27d3044cad1095d554af5f05bc8303f54b34",
+        target_encoder_sha256="dca9937a226de0f6e4427d5eb0b1777423062a7640897e55d367b0f956dac36c",
         encoder_architecture="esm-codes-mlp-v1",
         code_bits=64,
         code_bytes=8,
         bitorder="big",
         sign_rule="bit_k = (h_k >= 0)",
-        query_encoder_sha256="70ad630d3171f28b5d1f87f8b37ab50fa4d75b1c5f6db04f538a6fff483c5255",
+        query_encoder_sha256="08a890c6f7d4280b79889e4abd8e3bf94123c079dcd8c0c0c26b96533dadf63f",
         dp="fmsw/1",
         setting_chain=DPSetting(0.25, 5.0, 0.5),
         setting_corr=DPSetting(1.0, 5.0, 0.5),
         bundle_repo="rcsb/foldmatch-esm-codes",
-        bundle_revision="945216f94a388297eefafe07fa2eaa8853357b64",
+        bundle_revision="9983625e1fd16a7c1dedc86d25947405298b8b46",
         bundle_files=(
             ("LICENSE", "49f7a86fb623fa33dcb951fd53f840795989eadb9f03dda5c0587a2f451258d1"),
-            ("README.md", "0b1ac2081e11e73044d7937e4437e12333ab830e60a23987a764a961098530b2"),
-            ("esm-codes-s8/bundle.json", "9711515d11d3a8ab56560da2bc6b3e496777ce5e5960c8c472cd3e26d27b24c0"),
+            ("README.md", "1350f6ff7ff3f91d35f2763eb0564a61a18d0c4a5d69b955af5c483b77424f4f"),
+            ("esm-codes-s8/bundle.json", "7416cbdae40d2bf1ebb376465cf67133191a56f6f7b846bddd37638f9493ac49"),
             ("esm-codes-s8/esm_codes_s8_encoders.pt",
-             "a2f00ec0715657d2a301f767dab22801c5c4d786c2e196c82eaea495ffec498f"),
+             "9f983524762fdc2ee7edb9dfc2c1031354cca46fc3fa2a979748f33b61856e50"),
         ),
         encoders_file="esm-codes-s8/esm_codes_s8_encoders.pt",
         bundle_json="esm-codes-s8/bundle.json",

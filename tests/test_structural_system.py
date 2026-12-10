@@ -14,8 +14,8 @@ from huggingface_hub import constants as hf_constants
 from foldmatch.search.scoring_system import BundleMismatchError, BundleUnavailableError, UnknownScoringSystemError
 from foldmatch.structural import system as S
 
-FROZEN_DIGEST = "ee75526f92f37ba2"             # esm-codes-s8, frozen 2026-12-09
-FROZEN_ENCODING_DIGEST = "6c0c8e5782bf6ecf"
+FROZEN_DIGEST = "2d36a673bc594848"             # esm-codes-s8, frozen 2026-12-10 (retrained head)
+FROZEN_ENCODING_DIGEST = "c945bd30b49de164"
 
 
 def _bundle_files():
@@ -39,7 +39,7 @@ class RegistryTest(unittest.TestCase):
         self.assertEqual((s.setting_corr.offset, s.setting_corr.gap_open, s.setting_corr.gap_extend),
                          (1.0, 5.0, 0.5))
         self.assertEqual(s.input, "structure_chain_v1")
-        self.assertEqual(s.bundle_revision, "945216f94a388297eefafe07fa2eaa8853357b64")
+        self.assertEqual(s.bundle_revision, "9983625e1fd16a7c1dedc86d25947405298b8b46")
 
     def test_golden(self):
         s = S.get("esm-codes-s8")
