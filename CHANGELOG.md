@@ -6,6 +6,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While the major version is `0`, breaking changes are released in a minor bump.
 
+## [Unreleased]
+
+### Changed
+
+- **ESM3 runs on CUDA as the training rows were made** (breaking for GPU
+  databases: GPU-built chain and assembly embeddings and residue codes change
+  slightly; rebuild them). Every command now puts ESM3 in the state of
+  `esm`'s own `ESM3.from_pretrained` on the GPU, which made the rows the
+  PO43 aggregator and the residue-code heads were trained on: the rotary
+  frequencies (a buffer the weights file does not hold) are computed on the
+  GPU, and the weights are cast to bfloat16. Before, the Lightning commands
+  (`fm-embedding`, `fm-search build`) built ESM3 on the CPU and kept the
+  CPU's rotary frequencies and float32 weights, and the `FoldMatch` class
+  (`fm-search query structure`) built it on the GPU in float32, so the two
+  differed from each other and from the training rows. Both now give the
+  training rows bit for bit (checked on 100 CATH domains against the stored
+  training embeddings). ESM3 also takes about half the GPU memory.
+  `foldmatch.utils.esm.loaders.esm_to_device` does it; `esm_open` and the
+  Lightning modules call it.
+- **CPU and Apple-GPU (MPS) runs are unchanged** and stay float32: `esm`
+  enables bfloat16 autocast only on CUDA, and on the CPU or MPS its forward
+  pass does not run with bfloat16 weights. Their rows differ from the GPU's
+  a little more than before (largest element difference about 75 for rows
+  of norm about 9,000; row cosine above 0.9996). On MPS the rotary
+  frequencies are now the CPU's in every command.
+
 ## [0.16.0] - 2026-12-04
 
 ### Changed
