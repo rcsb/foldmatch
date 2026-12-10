@@ -134,11 +134,16 @@ class AssemblyRecord:
     ``[n_rows, 64]``, a non-finite CA, a repeated ``(name, copy)``) are a ``ValueError``. Query encodings are not
     checked for finiteness here (a query prep failure is a failure of the pair that reaches it).
 
-    Stage A runs here, with BLAS at one thread (``code_alignment._in_process_regime``); bulk builders should enter that
-    regime once around their loop."""
+    The whole construction (the vector normalisation and Stage A) runs with BLAS at one thread
+    (``code_alignment._in_process_regime``), as research's whole process did (CE:22-24); bulk builders should enter
+    that regime once around their loop."""
 
     def __init__(self, id: str, chains: Sequence[AssemblyChain], *, library: Optional[native.Library] = None):
         from foldmatch.search import code_alignment
+        with code_alignment._in_process_regime():
+            self._build(id, chains, library)
+
+    def _build(self, id: str, chains: Sequence[AssemblyChain], library: Optional[native.Library]) -> None:
         self.id = str(id)
         chains = tuple(chains)
         seen = set()
@@ -202,9 +207,8 @@ class AssemblyRecord:
             self.codes_all = None
         self.code_start = _ro(np.concatenate([[0], np.cumsum([len(r) for r in ri])])[:-1].astype(np.int64))
         self.code_len = _ro(np.array([len(r) for r in ri], np.int64))
-        with code_alignment._in_process_regime():
-            self.side = mapper.MapperSide.build(self.ca, self.label_seq_id, self.entity, lens.tolist(), self.L)
-            self.bounds = polish.chain_bounds(self.ca_all, self.offsets, library)
+        self.side = mapper.MapperSide.build(self.ca, self.label_seq_id, self.entity, lens.tolist(), self.L)
+        self.bounds = polish.chain_bounds(self.ca_all, self.offsets, library)
 
     @classmethod
     def from_records(cls, id: str, records: Sequence[ChainRecord], *, q16=None,

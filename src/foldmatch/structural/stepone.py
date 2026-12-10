@@ -166,11 +166,11 @@ def sw_many(pq: PreparedQuery, i: int, target, js: Sequence[int], params, *, ker
 def sw_batch(pq: PreparedQuery, i: int, target, js: Sequence[int], params, setting: str,
              counts: MutableMapping[str, int], deadline: Deadline, where: Where, *, kernel,
              trace: Trace = None) -> List[SwHit]:
-    """:func:`sw_many` as the stages run it: the deadline checked first, ``where.chains`` set to the batch's chain
-    pairs, kernel-skipped pairs counted (``n_sw_skipped``) and the ``"sw"`` trace event."""
-    deadline.check(where)
+    """:func:`sw_many` as the stages run it: ``where.chains`` set to the batch's chain pairs and the deadline checked
+    first, kernel-skipped pairs counted (``n_sw_skipped``) and the ``"sw"`` trace event."""
     qk, tk = pq.record.chain_keys, target.chain_keys
     where.chains = pair_label([(chain_label(*qk[i]), [chain_label(*tk[j]) for j in js])])
+    deadline.check(where)
     hits = sw_many(pq, i, target, js, params, kernel=kernel)
     skipped = sum(1 for h in hits if h.status == FAILED)
     if skipped:
@@ -261,8 +261,8 @@ def step_one(pq: PreparedQuery, target, counts: MutableMapping[str, int], deadli
             i, j, (s, qi, ti, _S) = res[(e, f)]
             if s != HIT or len(qi) < TMC_MIN_PAIRS:
                 continue
-            deadline.check(where)
             where.chains = pair_label([(chain_label(*q.chain_keys[i]), [chain_label(*target.chain_keys[j])])])
+            deadline.check(where)
             Rm[e, f] = _tmc(q.ca[i], target.ca[j], qi, ti, library)
             _count(counts, "n_tmc")
     tier_pre, best, related = entity_tiers(Rm, related_min=TAU, tol=TOL, identical=ident)

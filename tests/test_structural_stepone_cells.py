@@ -518,7 +518,7 @@ def test_step_one_deadline_and_tmc_failure(kern, lib):
     where = Where("step 1")
     with pytest.raises(PairTimeout) as e:
         _run_step1(q, t, kern, lib, where=where, deadline=Deadline(0.0, 5.0, clock=lambda: next(ticks)))
-    assert e.value.stage == "step 1" and where.chains == "A vs B"          # expired before the second TMc
+    assert e.value.stage == "step 1" and where.chains == "A vs C:2"        # expired at the second TMc, named
     where = Where("step 1")
     counts = {}
     with pytest.raises(native.FmstructError):
@@ -646,7 +646,7 @@ def test_correspondences_deadline_names_chains(kern, lib):
     with pytest.raises(PairTimeout) as e:
         cells.correspondences(pq, t, st, counts, Deadline(0.0, 0.0, clock=lambda: 1.0), where, params_d=SD,
                               kernel=kern)
-    assert e.value.stage == "correspondences" and where.chains is None
+    assert e.value.stage == "correspondences" and where.chains == "A vs B:3"   # the first batch's chains, not None
     assert "n_sw_corr" not in counts
 
 
