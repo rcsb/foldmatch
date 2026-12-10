@@ -122,6 +122,14 @@ class StructureScoring(str, Enum):
     structure = "structure"
 
 
+class OnPairError(str, Enum):
+    """What a failure while scoring one query-target pair of the structural Stage 2 does (``--on-pair-error``, the
+    library's ``on_error``; P11 A3): ``raise`` stops the run with the error (the default); ``warn`` scores the pair 0
+    with status ``error``, logs a warning naming it and goes on. (Member ``raise_``: ``raise`` is a keyword.)"""
+    raise_ = "raise"
+    warn = "warn"
+
+
 class ScoringChoice(str, Enum):
     """Stage-2 scoring of ``fm-search query sequences``: one scoring per query run, never both (D7, user
     2026-10-13). ``blosum62`` is the default for now; which one becomes the default is decided before the release."""

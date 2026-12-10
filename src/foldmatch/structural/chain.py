@@ -106,15 +106,30 @@ class ChainQuery:
                              f"{self.side.n_rows} residues")
 
 
+#: The statuses of a chain-path pair: scored, skipped by the kernel (too large; no score), failed (``on_error="warn"``).
+STATUSES = ("ok", "skipped", "error")
+#: The reason recorded on a pair the kernel skipped.
+SKIPPED_REASON = "too large for the code alignment kernel"
+
+
 @dataclass(frozen=True)
 class ChainScores:
-    """Per target (in the order given): ``qtm``, ``ttm`` float64 (NaN = skipped by the kernel), ``n_aligned`` int64
-    (aligned CA pairs), ``sw_score`` float32 (the code alignment's score; NaN = skipped) and ``skipped``."""
+    """Per target (in the order given): ``qtm``, ``ttm`` float64, ``n_aligned`` int64 (aligned CA pairs), ``sw_score``
+    float32 (the code alignment's score), ``status`` (``"ok"``, ``"skipped"``: the kernel skipped the pair as too
+    large, ``"error"``: the pair failed under ``on_error="warn"``) and ``reason`` (``""`` for ok, the reason
+    otherwise). A skipped pair has NaN scores and 0 aligned pairs; a failed one ``qtm = ttm = 0.0``, 0 aligned pairs
+    and a NaN ``sw_score``."""
     qtm: np.ndarray
     ttm: np.ndarray
     n_aligned: np.ndarray
     sw_score: np.ndarray
-    skipped: np.ndarray
+    status: np.ndarray
+    reason: Tuple[str, ...]
+
+    @property
+    def skipped(self) -> np.ndarray:
+        """``status == "skipped"``."""
+        return self.status == "skipped"
 
     @property
     def tm(self) -> np.ndarray:
@@ -127,18 +142,24 @@ class ChainAlignment:
     """One pair's alignment (:func:`align_chains`): the scores, the aligned residue pairs the TM-score used
     (``query_rows`` / ``target_rows``: code rows; ``query_keys`` / ``target_keys``: their residue keys) and the
     superposition of the reported score (``transform``: ``x_target = R @ x_query + t``; ``None`` when there is none),
-    plus the full code-alignment path (``path``: int32 ``[P, 2]`` rows, ``-1`` = gap)."""
+    plus the full code-alignment path (``path``: int32 ``[P, 2]`` rows, ``-1`` = gap). ``status`` and ``reason`` as
+    :class:`ChainScores`'; a pair that is not ``ok`` has no pairs, path or transform."""
     qtm: float
     ttm: float
     n_aligned: int
     sw_score: float
-    skipped: bool
+    status: str
     query_rows: np.ndarray
     target_rows: np.ndarray
     query_keys: Tuple[ResidueKey, ...]
     target_keys: Tuple[ResidueKey, ...]
     transform: Optional[Transform]
     path: np.ndarray
+    reason: str = ""
+
+    @property
+    def skipped(self) -> bool:
+        return self.status == "skipped"
 
     @property
     def tm(self) -> float:
@@ -172,10 +193,53 @@ def _layout(targets: Sequence[ChainTarget]):
     return codes, starts, lens
 
 
-def score_chains(query: ChainQuery, targets: Sequence[ChainTarget], system, *, kernel=None,
-                 library: Optional[native.Library] = None, chunk: int = CHUNK) -> ChainScores:
-    """The chain path's scores of ``query`` against every target (module docstring)."""
+def _chains_label(query: ChainSide, target: ChainSide) -> str:
+    """The chains of a pair in messages (:func:`~foldmatch.structural.failures.pair_label`): each query chain vs the
+    target's chains."""
+    from foldmatch.structural.failures import pair_label
+    tnames = list(dict.fromkeys(k[0] for k in target.keys))
+    return pair_label([(q, tnames) for q in dict.fromkeys(k[0] for k in query.keys)])
+
+
+def _query_prep(query: ChainQuery, kern) -> np.ndarray:
+    """The query's kernel prep, once per call. Query encodings the kernel refuses (NaN or Inf) are an
+    :class:`~foldmatch.errors.InternalError`: the query builders refuse them before (``chain_queries``), so reaching
+    the scorer with them is a bug, never a refusal."""
+    from foldmatch.errors import InternalError
     from foldmatch.search import swkern
+    try:
+        return swkern.query_prep(np.ascontiguousarray(query.q16), kern)
+    except ValueError as e:
+        raise InternalError(f"{query.id}: the query encodings cannot be prepared for the code alignment kernel: "
+                            f"{e}") from e
+
+
+def score_chains(query: ChainQuery, targets: Sequence[ChainTarget], system, *, kernel=None,
+                 library: Optional[native.Library] = None, chunk: int = CHUNK,
+                 on_error: str = "raise") -> ChainScores:
+    """The chain path's scores of ``query`` against every target (module docstring).
+
+    ``on_error`` (:mod:`foldmatch.structural.failures`): what a failure of one pair does. ``"raise"`` (the default)
+    raises :class:`~foldmatch.errors.PairScoringError` naming the pair and the stage (``"code alignment"``,
+    ``"TM-score"``); ``"warn"`` logs one WARNING for the pair and scores it 0 with status ``error``. A chunk of
+    targets whose code alignment fails is aligned again one target per call, so the failure is the pair's that fails
+    alone, and every other pair's bits are those of the chunked call. Only ``Exception`` is handled: KeyboardInterrupt
+    and SystemExit propagate. The query's kernel prep is not a pair's: query encodings it refuses (NaN or Inf) raise
+    :class:`~foldmatch.errors.InternalError`. No summary is logged (the rerank's). Another ``on_error`` is a
+    ``ValueError``.
+
+    Runs with BLAS at one thread (``code_alignment._in_process_regime``): the limit is process-wide, so other threads
+    of the process run BLAS at one thread while the call is active."""
+    from foldmatch.search import code_alignment
+    from foldmatch.structural.failures import check_on_error
+    mode = check_on_error(on_error)
+    with code_alignment._in_process_regime():
+        return _score_chains(query, targets, system, kernel, library, int(chunk), mode)
+
+
+def _score_chains(query, targets, system, kernel, library, chunk, on_error) -> ChainScores:
+    from foldmatch.search import swkern
+    from foldmatch.structural.failures import pair_failed
     kern = kernel or swkern.load()
     lib = library or native.load()
     params = system.setting_chain.params()
@@ -184,64 +248,121 @@ def score_chains(query: ChainQuery, targets: Sequence[ChainTarget], system, *, k
     ttm = np.full(n, np.nan)
     n_aligned = np.zeros(n, np.int64)
     sw = np.full(n, np.nan, np.float32)
-    skipped = np.zeros(n, bool)
+    status = np.full(n, "ok", dtype="<U7")
+    reason = [""] * n
     if not n:
-        return ChainScores(qtm, ttm, n_aligned, sw, skipped)
-    qp = swkern.query_prep(np.ascontiguousarray(query.q16), kern)
+        return ChainScores(qtm, ttm, n_aligned, sw, status, ())
+
+    def failed(j, exc, stage):
+        reason[j] = pair_failed(exc, on_error, query=query.id, target=targets[j].id, stage=stage,
+                                chains=_chains_label(query.side, targets[j].side))
+        status[j] = "error"
+        qtm[j] = ttm[j] = 0.0
+        n_aligned[j] = 0
+        sw[j] = np.nan
+
+    def scored(j, r, k):
+        if r.skipped[k]:
+            status[j], reason[j] = "skipped", SKIPPED_REASON
+            return
+        qtm[j] = ttm[j] = 0.0
+        sw[j] = r.scores[k]
+        try:
+            path = r.path_of(k)
+        except Exception as e:  # noqa: BLE001 -- one pair's failure; not BaseException
+            failed(j, e, "code alignment")
+            return
+        try:
+            count, res, _ = _score(query.side, targets[j].side, path, lib)
+        except Exception as e:  # noqa: BLE001
+            failed(j, e, "TM-score")
+            return
+        n_aligned[j] = count
+        if res is not None:
+            qtm[j], ttm[j] = res.qtm, res.ttm
+
+    qp = _query_prep(query, kern)
     codes, starts, lens = _layout(targets)
-    for c0 in range(0, n, int(chunk)):
-        js = np.arange(c0, min(n, c0 + int(chunk)))
-        r = swkern.align(qp, codes, starts[js], params, lengths=lens[js], kernel=kern)
+    for c0 in range(0, n, chunk):
+        js = np.arange(c0, min(n, c0 + chunk))
+        try:
+            r = swkern.align(qp, codes, starts[js], params, lengths=lens[js], kernel=kern)
+        except Exception:  # noqa: BLE001 -- a chunk's failure: each of its pairs alone says whose it is
+            for j in js.tolist():
+                one = np.array([j])
+                try:
+                    r1 = swkern.align(qp, codes, starts[one], params, lengths=lens[one], kernel=kern)
+                except Exception as e:  # noqa: BLE001
+                    failed(j, e, "code alignment")
+                    continue
+                scored(j, r1, 0)
+            continue
         for k, j in enumerate(js.tolist()):
-            if r.skipped[k]:
-                skipped[j] = True
-                continue
-            qtm[j] = ttm[j] = 0.0
-            sw[j] = r.scores[k]
-            count, res, _ = _score(query.side, targets[j].side, r.path_of(k), lib)
-            n_aligned[j] = count
-            if res is not None:
-                qtm[j], ttm[j] = res.qtm, res.ttm
-    return ChainScores(qtm, ttm, n_aligned, sw, skipped)
+            scored(j, r, k)
+    return ChainScores(qtm, ttm, n_aligned, sw, status, tuple(reason))
 
 
 def align_chains(query: ChainQuery, target: ChainTarget, system, *, kernel=None,
-                 library: Optional[native.Library] = None) -> ChainAlignment:
+                 library: Optional[native.Library] = None, on_error: str = "raise") -> ChainAlignment:
     """One pair's chain-path alignment, with the aligned residue pairs and the superposition (D8: the library API;
-    the scores equal :func:`score_chains`'s)."""
+    the scores equal :func:`score_chains`'s). ``on_error`` as :func:`score_chains`'s (a failed pair under ``"warn"``:
+    status ``error``, scores 0, no pairs). Runs with BLAS at one thread, process-wide, for the call."""
+    from foldmatch.search import code_alignment
+    from foldmatch.structural.failures import check_on_error
+    mode = check_on_error(on_error)
+    with code_alignment._in_process_regime():
+        return _align_chains(query, target, system, kernel, library, mode)
+
+
+def _align_chains(query, target, system, kernel, library, on_error) -> ChainAlignment:
     from foldmatch.search import swkern
+    from foldmatch.structural.failures import pair_failed
     kern = kernel or swkern.load()
     lib = library or native.load()
-    qp = swkern.query_prep(np.ascontiguousarray(query.q16), kern)
-    codes, starts, lens = _layout([target])
-    r = swkern.align(qp, codes, starts, system.setting_chain.params(), lengths=lens, kernel=kern)
+    qp = _query_prep(query, kern)
     empty = np.zeros(0, np.int64)
-    if r.skipped[0]:
-        return ChainAlignment(np.nan, np.nan, 0, float("nan"), True, empty, empty, (), (), None,
-                              np.zeros((0, 2), np.int32))
-    path = np.asarray(r.path_of(0)).reshape(-1, 2).copy()
-    count, res, (qr, tr) = _score(query.side, target.side, path, lib)
+    stage = "code alignment"
+    try:
+        codes, starts, lens = _layout([target])
+        r = swkern.align(qp, codes, starts, system.setting_chain.params(), lengths=lens, kernel=kern)
+        if r.skipped[0]:
+            return ChainAlignment(np.nan, np.nan, 0, float("nan"), "skipped", empty, empty, (), (), None,
+                                  np.zeros((0, 2), np.int32), SKIPPED_REASON)
+        sw = float(r.scores[0])
+        path = np.asarray(r.path_of(0)).reshape(-1, 2).copy()
+        stage = "TM-score"
+        count, res, (qr, tr) = _score(query.side, target.side, path, lib)
+    except Exception as e:  # noqa: BLE001 -- the pair's failure; not BaseException
+        reason = pair_failed(e, on_error, query=query.id, target=target.id, stage=stage,
+                             chains=_chains_label(query.side, target.side))
+        return ChainAlignment(0.0, 0.0, 0, float("nan"), "error", empty, empty, (), (), None,
+                              np.zeros((0, 2), np.int32), reason)
     qtm = ttm = 0.0
     transform = None
     if res is not None:
         qtm, ttm = res.qtm, res.ttm
         transform = res.transform_q if qtm >= ttm else res.transform_t
-    return ChainAlignment(qtm=qtm, ttm=ttm, n_aligned=count, sw_score=float(r.scores[0]), skipped=False,
+    return ChainAlignment(qtm=qtm, ttm=ttm, n_aligned=count, sw_score=sw, status="ok",
                           query_rows=qr.astype(np.int64), target_rows=tr.astype(np.int64),
                           query_keys=tuple(query.side.keys[i] for i in qr.tolist()),
                           target_keys=tuple(target.side.keys[i] for i in tr.tolist()),
                           transform=transform, path=path)
 
 
+def query_encodings(rows, head) -> np.ndarray:
+    """A chain's S8 query encodings from its ESM3 rows ``[L + 2, 1536]`` (BOS and EOS included) and the system's head
+    (:class:`foldmatch.model.residue_code_encoder.ResidueCodeHead`): ``encode_query`` of rows ``1..L``, as the build's
+    structure records encode rows ``1..L`` (``modules/residue_payloads.py``), float16 C-contiguous ``[L, 64]``."""
+    return np.ascontiguousarray(head.encode_query(rows[1:-1]).cpu().numpy(), dtype=np.float16)
+
+
 def query_from_rows(id: str, rows, geometry: ChainGeometry, head) -> ChainQuery:
     """A chain's query from its ESM3 rows with coordinates (``[L + 2, 1536]``, BOS and EOS included), its parse and
-    the system's head (:class:`foldmatch.model.residue_code_encoder.ResidueCodeHead`): ``encode_query`` of rows
-    ``1..L``, as the build's structure records encode rows ``1..L`` (``modules/residue_payloads.py``)."""
+    the system's head: :func:`query_encodings`."""
     if rows.dim() != 2 or rows.shape[0] != len(geometry) + 2:
         raise ValueError(f"{id}: ESM3 gave {tuple(rows.shape)} rows for {len(geometry)} residues "
                          f"(expected {len(geometry) + 2} with BOS and EOS)")
-    q16 = np.ascontiguousarray(head.encode_query(rows[1:-1]).cpu().numpy(), dtype=np.float16)
-    return ChainQuery(id=id, q16=q16, side=ChainSide.from_geometry(geometry))
+    return ChainQuery(id=id, q16=query_encodings(rows, head), side=ChainSide.from_geometry(geometry))
 
 
 def targets_from_store(store, ids: Sequence[str]) -> List[ChainTarget]:

@@ -9,12 +9,14 @@ Every result file has the same shape — delimited rows, one record per line, no
 header — so downstream parsing never has to branch on which command produced a
 file, and a column name means the same thing everywhere.
 
-Four column sets are defined here:
+Five column sets are defined here:
 
 * :data:`EMBEDDING_OUTPUT_FIELDS` — an embedding-only search.
 * :data:`OUTPUT_FIELD_DESCRIPTIONS` — the selectable Stage-2 alignment columns
   (``--format-output``), of which :data:`DEFAULT_OUTPUT_FIELDS` is the default.
-* :data:`STRUCTURE_OUTPUT_FIELDS` — a structural search (``--scoring structure``).
+* :data:`STRUCTURE_OUTPUT_FIELDS` — a structural search of chains (``--scoring structure``).
+* :data:`ASSEMBLY_STRUCTURE_OUTPUT_FIELDS` — a structural search of assemblies
+  (``--granularity assembly --scoring structure``).
 * :data:`CLUSTER_OUTPUT_FIELDS` — ``fm-search cluster``.
 
 --------------------------------------------------------------------------- #
@@ -173,8 +175,14 @@ def write_embedding_results(
 # --------------------------------------------------------------------------- #
 
 # Columns of a structural search: the embedding score of Stage 1, then the TM-scores of the structural alignment
-# (``tm`` = max(qtm, ttm); qtm / ttm normalised by the query's / the target's CA count) and the CA pairs aligned.
-STRUCTURE_OUTPUT_FIELDS: Tuple[str, ...] = ("query", "target", "embscore", "tm", "qtm", "ttm", "n_aligned")
+# (``tm`` = max(qtm, ttm); qtm / ttm normalised by the query's / the target's CA count), the CA pairs aligned and the
+# pair's status (ok; skipped: too large for the code alignment kernel, no score; error: failed, scored 0).
+STRUCTURE_OUTPUT_FIELDS: Tuple[str, ...] = ("query", "target", "embscore", "tm", "qtm", "ttm", "n_aligned", "status")
+# Columns of a structural search of assemblies: as STRUCTURE_OUTPUT_FIELDS, n_aligned being the residue pairs of the
+# final superposition, plus the chain pairs of the final chain mapping; statuses ok, empty (no chain pair to align),
+# timeout (the per-pair time limit) and error, every one but ok scored 0.
+ASSEMBLY_STRUCTURE_OUTPUT_FIELDS: Tuple[str, ...] = ("query", "target", "embscore", "tm", "qtm", "ttm", "n_aligned",
+                                                     "n_chain_pairs", "status")
 
 
 def format_tm_score(score: float) -> str:
@@ -183,20 +191,45 @@ def format_tm_score(score: float) -> str:
 
 
 def write_structure_results(results, output_file: str, format_mode: FormatMode = FormatMode.headless_tsv) -> None:
-    """Write structural Stage-2 hits (``{query id: [StructureHit, ...]}``, each list in its output order) as
-    :data:`STRUCTURE_OUTPUT_FIELDS` rows; a pair the kernel skipped has empty ``tm``, ``qtm``, ``ttm`` and
-    ``n_aligned``."""
+    """Write structural Stage-2 hits of chains (``{query id: [StructureHit, ...]}``, each list in its output order)
+    as :data:`STRUCTURE_OUTPUT_FIELDS` rows; a pair the kernel skipped (status ``skipped``) has empty ``tm``,
+    ``qtm``, ``ttm`` and ``n_aligned``, a failed one (``error``) scores ``0.0000`` and 0."""
     delimiter = format_spec(format_mode).delimiter
 
     def _rows():
         for query_id, hits in results.items():
             for h in hits:
-                skipped = h.qtm != h.qtm
-                yield delimiter.join((query_id, h.target, format_embedding_score(h.embscore),
-                                      format_tm_score(h.tm), format_tm_score(h.qtm), format_tm_score(h.ttm),
-                                      "" if skipped else str(int(h.n_aligned))))
+                if h.status == "skipped":
+                    scores = ("", "", "", "")
+                elif h.status == "ok":
+                    scores = (format_tm_score(h.tm), format_tm_score(h.qtm), format_tm_score(h.ttm),
+                              str(int(h.n_aligned)))
+                else:
+                    scores = (format_tm_score(0.0),) * 3 + ("0",)
+                yield delimiter.join((query_id, h.target, format_embedding_score(h.embscore), *scores, h.status))
 
     n = _emit(STRUCTURE_OUTPUT_FIELDS, _rows(), output_file, format_mode)
+    logger.info(f"Wrote {n} result row(s) to {output_file}")
+
+
+def write_assembly_structure_results(results, output_file: str,
+                                     format_mode: FormatMode = FormatMode.headless_tsv) -> None:
+    """Write structural Stage-2 hits of assemblies (``{query id: [AssemblyStructureHit, ...]}``, each list in its
+    output order) as :data:`ASSEMBLY_STRUCTURE_OUTPUT_FIELDS` rows; a pair that is not ``ok`` scores ``0.0000``
+    (``tm``, ``qtm``, ``ttm``) and 0 (``n_aligned``, ``n_chain_pairs``)."""
+    delimiter = format_spec(format_mode).delimiter
+
+    def _rows():
+        for query_id, hits in results.items():
+            for h in hits:
+                if h.status == "ok":
+                    scores = (format_tm_score(h.tm), format_tm_score(h.qtm), format_tm_score(h.ttm),
+                              str(int(h.n_aligned)), str(int(h.n_chain_pairs)))
+                else:
+                    scores = (format_tm_score(0.0),) * 3 + ("0", "0")
+                yield delimiter.join((query_id, h.target, format_embedding_score(h.embscore), *scores, h.status))
+
+    n = _emit(ASSEMBLY_STRUCTURE_OUTPUT_FIELDS, _rows(), output_file, format_mode)
     logger.info(f"Wrote {n} result row(s) to {output_file}")
 
 

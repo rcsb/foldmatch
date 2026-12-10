@@ -1,36 +1,44 @@
 """P11 step 4: the chain path of the structural Stage 2 and ``fm-search query structure(s) --scoring structure``.
 
-The scorer tests use the real esm-codes-s8 head on fake ESM3 rows (one fixed table per sequence) and the parse of the
-test structures, and compare :func:`score_chains` with a per-pair computation written from the research scorer
-(``single_allvsall/code/sw_score.py``). The CLI tests build a small database with the same fake rows (fake aggregator),
-so every chain of the database is a Stage-1 candidate; one test runs ESM3 on CPU end to end.
+The scorer tests use the real esm-codes-s8 head on fake ESM3 rows (one fixed table per sequence,
+tests/structure_fakes.py) and the parse of the test structures, and compare :func:`score_chains` with a per-pair
+computation written from the research scorer (``single_allvsall/code/sw_score.py``). The CLI tests build a small
+database with the same fake rows (the masked-mean fake aggregator), so every chain of the database is a Stage-1
+candidate; one test runs ESM3 on CPU end to end.
+
+P11 step 5 (A3, U1): every pair has a status (ok, skipped: too large for the kernel, error: failed under
+``on_error="warn"``); a failure raises :class:`PairScoringError` (``on_error="raise"``) or scores the pair 0 with a
+WARNING; a failed code-alignment chunk is aligned again one target per call; the scorers run with BLAS at one thread.
 """
 import ctypes as C
-import hashlib
+import logging
 import math
+from contextlib import ExitStack
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
-import torch
 from huggingface_hub import constants as hf_constants
 from typer.testing import CliRunner
 
-from foldmatch.search import swkern
+from foldmatch.errors import InternalError, PairScoringError
+from foldmatch.search import code_alignment, swkern
 from foldmatch.search.scoring_system import BundleUnavailableError
 from foldmatch.structural import native
 from foldmatch.structural import system as S
-from foldmatch.structural.chain import (ChainQuery, ChainSide, ChainTarget, align_chains, query_from_rows,
-                                        score_chains)
+from foldmatch.structural import chain as chain_module
+from foldmatch.structural.chain import (ChainQuery, ChainSide, ChainTarget, align_chains, query_encodings,
+                                        query_from_rows, score_chains)
 from foldmatch.structural.records import ChainRecord, chain_geometry, pack, unpack
 from foldmatch.structural.search import StructureHit, rerank_chains
 from foldmatch.structural.tmscore import tm_score_bounded
+from structure_fakes import chain_build_patches, fake_rows, query_patches
 
 _PDB = Path(__file__).parent / "resources" / "pdb"
 SYSTEM = S.get(S.DEFAULT_STRUCTURE_CODES)
-FIELDS = ["query", "target", "embscore", "tm", "qtm", "ttm", "n_aligned"]
+FIELDS = ["query", "target", "embscore", "tm", "qtm", "ttm", "n_aligned", "status"]
 
 
 def _bundle_files():
@@ -40,11 +48,6 @@ def _bundle_files():
         if hf_constants.HF_HUB_OFFLINE:
             raise unittest.SkipTest(f"offline and the esm-codes-s8 bundle is not cached: {e}")
         raise
-
-
-def _fake_rows(sequence):
-    seed = int.from_bytes(hashlib.sha256(sequence.encode()).digest()[:4], "little")
-    return torch.randn(len(sequence) + 2, 1536, generator=torch.Generator().manual_seed(seed))
 
 
 def _parsed_chains():
@@ -129,7 +132,7 @@ class ChainPathTest(unittest.TestCase):
         cls.lib = native.load()
         cls.queries, cls.targets = [], []
         for cid, pc, geo in _parsed_chains():
-            rows = _fake_rows(pc.sequence)
+            rows = fake_rows(pc.sequence)
             cls.queries.append(query_from_rows(cid, rows, geo, cls.head))
             rec = unpack(pack(cls.head.encode_target(rows[1:-1]).numpy(), geo, pc.sequence), SYSTEM.code_bytes)
             cls.targets.append(ChainTarget.from_records(cid, [rec]))
@@ -186,55 +189,264 @@ class ChainPathTest(unittest.TestCase):
         self.assertEqual(side.keys, (("A", 1, ""), ("A", 2, ""), ("A", 3, ""), ("B", 1, ""), ("B", 2, "")))
 
 
+class _BlasSpy:
+    """``code_alignment._limit_blas_threads`` stand-in: a BLAS of 8 threads that the limiter sets to 1 until its
+    restore (threadpoolctl cannot see macOS's Accelerate, so the real pools cannot show it everywhere)."""
+
+    def __init__(self):
+        self.threads = 8
+        self.seen = []
+
+    def limit(self):
+        spy = self
+        spy.threads = 1
+
+        class _Limiter:
+            def restore_original_limits(self):
+                spy.threads = 8
+        return _Limiter()
+
+    def patches(self):
+        return [patch.object(code_alignment, "_limit_blas_threads", side_effect=self.limit),
+                patch.object(code_alignment, "_note_uncontrolled_blas")]
+
+
+def _entered(patches):
+    stack = ExitStack()
+    for p in patches:
+        stack.enter_context(p)
+    return stack
+
+
 class RerankTest(unittest.TestCase):
+
+    def _rerank(self, hits, **kwargs):
+        def from_records(i, records):
+            if records == "bad":
+                raise ValueError(f"{i}: 3 code rows for 4 residues")
+            return i
+        records = kwargs.pop("records", {})
+        store = Mock()
+        store.get.side_effect = lambda ids: {i: records.get(i, "rec") for i in ids}
+        statuses = {"skipped": "skipped", "error": "error"}
+
+        def score(q, targets, system, **kw):
+            by = {h.target: h for h in hits}
+            rows = [by[t] for t in targets]
+            return Mock(qtm=np.array([h.qtm for h in rows]), ttm=np.array([h.ttm for h in rows]),
+                        n_aligned=np.array([h.n_aligned for h in rows]),
+                        status=np.array([statuses.get(h.status, "ok") for h in rows]),
+                        reason=tuple(h.reason for h in rows))
+        with patch("foldmatch.structural.search.ChainTarget") as ct, \
+                patch("foldmatch.structural.search.score_chains", side_effect=score) as sc:
+            ct.from_records.side_effect = from_records
+            results = {"q": ([h.target for h in hits], [h.embscore for h in hits])}
+            out = rerank_chains({"q": None}, results, store, SYSTEM, **kwargs)
+        return out, sc, store
 
     def test_order_filter_and_output_rows(self):
         from foldmatch.search.output import write_structure_results
-        hits = {"q": [StructureHit("b", 0.9, 0.5, 0.6, 50), StructureHit("a", 0.7, math.nan, math.nan, 0),
-                      StructureHit("c", 0.95, 0.6, 0.5, 40), StructureHit("d", 0.8, 0.2, 0.1, 10)]}
-        store = Mock()
-        with patch("foldmatch.structural.search.targets_from_store", lambda st, ids: ids), \
-                patch("foldmatch.structural.search.score_chains") as sc:
-            sc.side_effect = lambda q, targets, system, **kw: Mock(
-                qtm=np.array([h.qtm for h in hits["q"]]), ttm=np.array([h.ttm for h in hits["q"]]),
-                n_aligned=np.array([h.n_aligned for h in hits["q"]]), skipped=np.array([h.skipped for h in hits["q"]]))
-            results = {"q": ([h.target for h in hits["q"]], [h.embscore for h in hits["q"]])}
-            ranked = rerank_chains({"q": None}, results, store, SYSTEM)
-            filtered = rerank_chains({"q": None}, results, store, SYSTEM, min_tm=0.55)
-        # tm desc (c and b tie at 0.6: embscore desc), then d, the skipped pair last
-        self.assertEqual([h.target for h in ranked["q"]], ["c", "b", "d", "a"])
+        hits = [StructureHit("b", 0.9, 0.5, 0.6, 50), StructureHit("a", 0.7, math.nan, math.nan, 0, "skipped"),
+                StructureHit("c", 0.95, 0.6, 0.5, 40), StructureHit("d", 0.8, 0.2, 0.1, 10),
+                StructureHit("e", 0.99, 0.0, 0.0, 0, "error", "RuntimeError: boom")]
+        ranked, sc, store = self._rerank(hits, on_error="warn")
+        filtered, _, _ = self._rerank(hits, min_tm=0.55)
+        zero, _, _ = self._rerank(hits, min_tm=0.0)
+        store.get.assert_called_once_with(["b", "a", "c", "d", "e"])        # one store read per query
+        self.assertEqual(sc.call_args.kwargs["on_error"], "warn")
+        # tm desc (c and b tie at 0.6: embscore desc), then d, the error row at tm 0, the skipped pair last
+        self.assertEqual([h.target for h in ranked["q"]], ["c", "b", "d", "e", "a"])
+        self.assertEqual([h.status for h in ranked["q"]], ["ok", "ok", "ok", "error", "skipped"])
+        self.assertEqual(ranked["q"][3].reason, "RuntimeError: boom")
         self.assertEqual([h.target for h in filtered["q"]], ["c", "b"])
+        self.assertEqual([h.target for h in zero["q"]], ["c", "b", "d", "e"])  # min_tm 0 keeps the error row
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "hits.tsv"
             write_structure_results(ranked, str(out), "tsv")
             lines = out.read_text().splitlines()
         self.assertEqual(lines[0].split("\t"), FIELDS)
-        self.assertEqual(lines[1].split("\t"), ["q", "c", "0.950000", "0.6000", "0.6000", "0.5000", "40"])
-        self.assertEqual(lines[4].split("\t"), ["q", "a", "0.700000", "", "", "", ""])
+        self.assertEqual(lines[1].split("\t"), ["q", "c", "0.950000", "0.6000", "0.6000", "0.5000", "40", "ok"])
+        self.assertEqual(lines[4].split("\t"), ["q", "e", "0.990000", "0.0000", "0.0000", "0.0000", "0", "error"])
+        self.assertEqual(lines[5].split("\t"), ["q", "a", "0.700000", "", "", "", "", "skipped"])
+
+    def test_summaries_are_counted_before_min_tm(self):
+        hits = [StructureHit(f"t{k}", 0.5, 0.0, 0.0, 0, "error", "E: x") for k in range(12)]
+        hits.append(StructureHit("s", 0.5, math.nan, math.nan, 0, "skipped"))
+        with self.assertLogs("foldmatch.structural.search", logging.WARNING) as logs:
+            out, _, _ = self._rerank(hits, on_error="warn", min_tm=0.5)
+        self.assertEqual(out["q"], [])
+        text = "\n".join(logs.output)
+        self.assertIn("12 of 13 pair(s) failed and were scored 0 (status error): "
+                      + ", ".join(f"q / t{k}" for k in range(10)) + ", ...", text)
+        self.assertIn("1 pair(s) were too large for the code alignment kernel and have no structural score (empty "
+                      "tm, qtm, ttm and n_aligned; listed after the scored hits)", text)   # today's text (DESIGN §2.6)
+
+    def test_a_target_record_failure(self):
+        hits = [StructureHit("b", 0.9, 0.5, 0.6, 50), StructureHit("x", 0.8, 0.0, 0.0, 0)]
+        with self.assertLogs("foldmatch.structural", logging.WARNING) as logs:
+            out, sc, _ = self._rerank(hits, on_error="warn", records={"x": "bad"})
+        self.assertEqual(sc.call_args.args[1], ["b"])                     # x is never scored
+        x = next(h for h in out["q"] if h.target == "x")
+        self.assertEqual((x.status, x.qtm, x.ttm, x.n_aligned), ("error", 0.0, 0.0, 0))
+        self.assertEqual(x.reason, "ValueError: x: 3 code rows for 4 residues")
+        self.assertIn("pair q / x failed in target record: ValueError", "\n".join(logs.output))
+        with self.assertRaises(PairScoringError) as cm:
+            self._rerank(hits, records={"x": "bad"})
+        self.assertNotIsInstance(cm.exception, ValueError)
+        self.assertEqual((cm.exception.query, cm.exception.target, cm.exception.stage), ("q", "x", "target record"))
+        self.assertIsInstance(cm.exception.__cause__, ValueError)
+
+    def test_a_store_fault_is_not_a_pair_failure(self):
+        store = Mock()
+        store.get.side_effect = KeyError("x")
+        with self.assertRaises(KeyError):
+            rerank_chains({"q": None}, {"q": (["x"], [0.5])}, store, SYSTEM, on_error="warn")
+
+    def test_on_error_is_checked(self):
+        with self.assertRaisesRegex(ValueError, "on_error"):
+            rerank_chains({}, {}, Mock(), SYSTEM, on_error="ignore")
 
 
-class _FakeAggregator:
-    def to(self, device):
-        return self
+class ChainFailureTest(unittest.TestCase):
+    """A3 on the chain scorers: statuses, raise and warn, chunk isolation, the BLAS scope."""
 
-    def eval(self):
-        return self
+    @classmethod
+    def setUpClass(cls):
+        cls.head = S.load_head(SYSTEM, files=_bundle_files())
+        cls.queries, cls.targets = [], []
+        for cid, pc, geo in _parsed_chains():
+            rows = fake_rows(pc.sequence)
+            cls.queries.append(query_from_rows(cid, rows, geo, cls.head))
+            rec = unpack(pack(cls.head.encode_target(rows[1:-1]).numpy(), geo, pc.sequence), SYSTEM.code_bytes)
+            cls.targets.append(ChainTarget.from_records(cid, [rec]))
+        cls.query, cls.three = cls.queries[0], cls.targets[:3]
 
-    def __call__(self, rows):
-        return rows[1:-1].mean(0)
+    def _failing_align(self, bad: int):
+        """``swkern.align`` failing on any call that includes target ``bad`` of :attr:`three`."""
+        real = swkern.align
+        starts = np.cumsum([0] + [len(t.codes) for t in self.three])[:-1]
+
+        def align(qp, codes, st, params, **kw):
+            if starts[bad] in np.asarray(st).tolist():
+                raise RuntimeError("kernel failure")
+            return real(qp, codes, st, params, **kw)
+        return patch("foldmatch.search.swkern.align", side_effect=align)
+
+    def test_statuses(self):
+        s = score_chains(self.query, self.three, SYSTEM)
+        self.assertEqual(s.status.tolist(), ["ok"] * 3)
+        self.assertEqual(s.reason, ("", "", ""))
+        self.assertFalse(s.skipped.any())
+        real = swkern.align
+        with patch("foldmatch.search.swkern.align", lambda *a, **k: real(*a, **{**k, "max_pair_cells": 1})):
+            s = score_chains(self.query, self.three, SYSTEM)
+            a = align_chains(self.query, self.three[0], SYSTEM)
+        self.assertEqual(s.status.tolist(), ["skipped"] * 3)
+        self.assertTrue(s.skipped.all())
+        self.assertTrue(all(s.reason))
+        self.assertEqual((a.status, a.skipped), ("skipped", True))
+        self.assertTrue(math.isnan(a.tm))
+
+    def test_chunk_isolation(self):
+        want = score_chains(self.query, self.three, SYSTEM)
+        for chunk in (3, 2):
+            with self.subTest(chunk=chunk), self._failing_align(1), self.assertLogs("foldmatch.structural",
+                                                                                     logging.WARNING) as logs:
+                got = score_chains(self.query, self.three, SYSTEM, chunk=chunk, on_error="warn")
+            self.assertEqual(got.status.tolist(), ["ok", "error", "ok"])
+            for k in (0, 2):                                          # the other rows: bit for bit
+                for field in ("qtm", "ttm", "n_aligned", "sw_score"):
+                    self.assertEqual(getattr(got, field)[k].tobytes(), getattr(want, field)[k].tobytes(), field)
+            self.assertEqual((got.qtm[1], got.ttm[1], got.n_aligned[1]), (0.0, 0.0, 0))
+            self.assertTrue(np.isnan(got.sw_score[1]))
+            self.assertEqual(got.reason[1], "RuntimeError: kernel failure")
+            q, t = self.query.id, self.three[1].id
+            qc, tc = q.split(".")[-1], t.split(".")[-1]
+            self.assertEqual(len(logs.output), 1)
+            self.assertIn(f"pair {q} / {t} failed in code alignment (chains {qc} vs {tc}): RuntimeError: kernel "
+                          f"failure; scored 0 (status error)", logs.output[0])
+
+    def test_raise_is_an_internal_error_not_a_refusal(self):
+        with self._failing_align(2), self.assertRaises(PairScoringError) as cm:
+            score_chains(self.query, self.three, SYSTEM)
+        e = cm.exception
+        self.assertIsInstance(e, InternalError)
+        self.assertNotIsInstance(e, ValueError)
+        self.assertEqual((e.query, e.target, e.stage), (self.query.id, self.three[2].id, "code alignment"))
+        self.assertIsInstance(e.__cause__, RuntimeError)
+
+    def test_a_tm_score_failure(self):
+        real = chain_module._score
+        bad = self.three[0].side
+
+        def score(query, target, path, library):
+            if target is bad:
+                raise FloatingPointError("bad pair")
+            return real(query, target, path, library)
+        with patch.object(chain_module, "_score", side_effect=score):
+            with self.assertRaises(PairScoringError) as cm:
+                score_chains(self.query, self.three, SYSTEM)
+            self.assertEqual(cm.exception.stage, "TM-score")
+            with self.assertLogs("foldmatch.structural", logging.WARNING) as logs:
+                s = score_chains(self.query, self.three, SYSTEM, on_error="warn")
+                a = align_chains(self.query, self.three[0], SYSTEM, on_error="warn")
+        self.assertEqual(s.status.tolist(), ["error", "ok", "ok"])
+        self.assertEqual(s.reason[0], "FloatingPointError: bad pair")
+        self.assertEqual((a.status, a.tm, a.n_aligned, a.transform, len(a.path)), ("error", 0.0, 0, None, 0))
+        self.assertTrue(all("in TM-score" in line for line in logs.output))
+
+    def test_keyboard_interrupt_propagates(self):
+        with patch.object(chain_module, "_score", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                score_chains(self.query, self.three, SYSTEM, on_error="warn")
+
+    def test_non_finite_query_encodings_are_an_internal_error(self):
+        q16 = self.query.q16.copy()
+        q16[0, 0] = np.nan
+        bad = ChainQuery(self.query.id, q16, self.query.side)
+        with self.assertRaises(InternalError) as cm:
+            score_chains(bad, self.three, SYSTEM, on_error="warn")
+        self.assertNotIsInstance(cm.exception, ValueError)
+
+    def test_on_error_values(self):
+        for value in ("ignore", None, 1):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "on_error"):
+                score_chains(self.query, self.three, SYSTEM, on_error=value)
+        from foldmatch.types.api_types import OnPairError
+        s = score_chains(self.query, self.three, SYSTEM, on_error=OnPairError.warn)
+        self.assertEqual(s.status.tolist(), ["ok"] * 3)
+
+    def test_blas_one_thread_inside_the_scorers_and_restored(self):
+        spy = _BlasSpy()
+        real = chain_module._score
+
+        def score(*args):
+            spy.seen.append(spy.threads)
+            return real(*args)
+        with _entered(spy.patches()), patch.object(chain_module, "_score", side_effect=score):
+            score_chains(self.query, self.three, SYSTEM)
+            align_chains(self.query, self.three[0], SYSTEM)
+            self.assertEqual(spy.threads, 8)
+            store = Mock()
+            store.get.side_effect = lambda ids: {i: None for i in ids}
+            with patch("foldmatch.structural.search.ChainTarget") as ct:
+                ct.from_records.side_effect = lambda i, r: next(t for t in self.three if t.id == i)
+                rerank_chains({"q": self.query}, {"q": ([t.id for t in self.three], [0.1] * 3)}, store, SYSTEM)
+        self.assertEqual(spy.seen, [1] * 7)
+        self.assertEqual(spy.threads, 8)
+        self.assertEqual(code_alignment._REGIME_USERS, 0)
+
+    def test_query_encodings(self):
+        pc, geo = next((pc, geo) for cid, pc, geo in _parsed_chains())
+        rows = fake_rows(pc.sequence)
+        q16 = query_encodings(rows, self.head)
+        self.assertEqual((q16.dtype, q16.shape, q16.flags.c_contiguous), (np.float16, (len(geo), 64), True))
+        np.testing.assert_array_equal(q16, query_from_rows("x", rows, geo, self.head).q16)
 
 
 def _fake_models():
-    """Patches making build and query runs use the fake ESM3 rows and a mean aggregator (no model loaded)."""
-    def rows(_model, prot):
-        return _fake_rows(prot.sequence)
-    return [patch("foldmatch.inference.chain_complete_inference.get_residue_model", Mock()),
-            patch("foldmatch.inference.chain_complete_inference.get_aggregator_model",
-                  Mock(return_value=lambda x, m: x.mean(1))),
-            patch("foldmatch.modules.chain_complete_module.per_residue_embedding", side_effect=rows),
-            patch("foldmatch.foldmatch.get_residue_model", Mock()),
-            patch("foldmatch.foldmatch.get_aggregator_model", Mock(return_value=_FakeAggregator())),
-            patch("foldmatch.foldmatch.per_residue_embedding", side_effect=rows)]
+    """Patches making chain build and query runs use the fake ESM3 rows and the masked-mean fake aggregator."""
+    return chain_build_patches() + query_patches()
 
 
 def _app():
@@ -284,7 +496,7 @@ class CliTest(unittest.TestCase):
         """The chain path's scores of query ``qid`` against every database chain, from the records directly."""
         from foldmatch.structural.store import StructureStore
         pc, geo = self.chains[qid]
-        q = query_from_rows(qid, _fake_rows(pc.sequence), geo, self.head)
+        q = query_from_rows(qid, fake_rows(pc.sequence), geo, self.head)
         ids = sorted(self.chains)
         with StructureStore.from_db_path(self.db) as store:
             targets = [ChainTarget.from_records(i, store.get([i])[i]) for i in ids]
@@ -308,7 +520,7 @@ class CliTest(unittest.TestCase):
             want = self._direct(qid)
             for row in qrows:
                 qtm, ttm, n = want[row[1]]
-                self.assertEqual(row[3:], [f"{max(qtm, ttm):.4f}", f"{qtm:.4f}", f"{ttm:.4f}", str(n)])
+                self.assertEqual(row[3:], [f"{max(qtm, ttm):.4f}", f"{qtm:.4f}", f"{ttm:.4f}", str(n), "ok"])
 
     def test_chain_id_and_min_tm(self):
         want = self._direct("1acb.B")
@@ -341,7 +553,6 @@ class CliTest(unittest.TestCase):
         with patch("foldmatch.foldmatch.get_residue_model", Mock(side_effect=AssertionError("ESM3 was loaded"))):
             for args, code, text in (
                     (["--scoring", "structure", "--threshold", "0.5"], 2, "--min-tm"),
-                    (["--scoring", "structure", "--granularity", "assembly"], 2, "chains only"),
                     (["--min-tm", "0.5"], 2, "--scoring"),
                     (["--scoring", "structure", "--min-tm", "1.5"], 2, "between 0 and 1"),
                     (["--scoring", "structure", "--top-k", "0"], 2, "at least 1")):
