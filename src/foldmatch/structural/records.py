@@ -57,8 +57,10 @@ class ChainGeometry:
 
 @dataclass(frozen=True)
 class ChainRecord:
-    """A chain's structure record (module docstring). ``entity_seq_id`` and ``vector`` (the chain vector) are only
-    recorded for assembly entries (``None`` otherwise)."""
+    """A chain's structure record (module docstring). ``entity_seq_id``, ``vector`` (the chain vector) and ``entity``
+    (the chain's entity, which groups the copies of a molecule: ``label_entity_id`` for mmCIF and BinaryCIF input,
+    ``entity_seq_id`` for PDB input) are only recorded for assembly entries (``None`` otherwise); ``copy`` is the
+    chain's copy in its assembly (biotite's ``sym_id``, 0 when absent). A chain is named by ``(name, copy)``."""
     name: str
     codes: np.ndarray
     row_ca: np.ndarray
@@ -68,6 +70,8 @@ class ChainRecord:
     sequence: str
     entity_seq_id: Optional[str] = None
     vector: Optional[np.ndarray] = None
+    entity: Optional[str] = None
+    copy: int = 0
 
     @property
     def n_rows(self) -> int:
