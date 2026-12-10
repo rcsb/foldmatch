@@ -9,6 +9,8 @@ The command-line exit codes follow one rule:
 Dependency-free, so any module (and Stage-2 workers) can import it.
 """
 
+from typing import Optional
+
 
 class RefusalError(ValueError):
     """A read-only check refused the run: the input, the database or the installation cannot serve the request.
@@ -68,7 +70,8 @@ class PairScoringError(InternalError):
     names it instead.
     """
 
-    def __init__(self, message: str, *, query=None, target=None, stage=None, chains=None):
+    def __init__(self, message: str, *, query: Optional[str] = None, target: Optional[str] = None,
+                 stage: Optional[str] = None, chains: Optional[str] = None):
         super().__init__(message)
         self.query = query
         self.target = target
