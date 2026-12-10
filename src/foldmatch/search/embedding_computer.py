@@ -17,8 +17,8 @@ from foldmatch.types.api_types import (
 from foldmatch.search.query_encodings import QueryEncodingIndex
 # run_shard_files and shard_run_ids live with the shard schema (torch-free); they are imported from here too.
 from foldmatch.search.residue_shards import (
-    _SHARD_PREFIX, ASSEMBLY_STRUCTURE_RECORD, STRUCTURE_RECORD, ResidueCodeBatch, check_residue_output, iter_residue_codes, run_shard_files,
-    shard_run_ids,
+    _SHARD_PREFIX, ASSEMBLY_STRUCTURE_RECORD, STRUCTURE_RECORD, ResidueCodeBatch, check_residue_output,
+    iter_residue_codes, run_shard_files, shard_run_ids,
 )
 from foldmatch.utils.dist import RUN_ID_ENV, exported_run_id, is_run_id, run_id
 from foldmatch.utils.fasta import read_id_at, read_record_at

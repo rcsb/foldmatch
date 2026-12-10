@@ -42,13 +42,15 @@ class EntityInfo:
     the same read as the structure (get_structure_from_src(..., entities=True)):
 
     * asym_entity: label_asym_id -> entity id, from struct_asym (a repeated id keeps its last row), then, for the
-      label_asym_ids it does not name, atom_site's first label_entity_id over all its rows;
+      label_asym_ids it does not name, atom_site's first named label_entity_id over all its rows;
     * entity_sequence: entity id -> entity_poly's canonical one-letter sequence (pdbx_seq_one_letter_code_can, else
       pdbx_seq_one_letter_code), whitespace removed;
     * from_file: False for PDB input, which has no entity categories (both maps empty).
 
     A masked value ('.', '?') or an empty one names no entity and no sequence: it is left out of both maps (DESIGN
-    X41; research read them as names). Plain dicts: picklable."""
+    X41; research read them as names). This covers entity ids too (a W1 extension of X41's sequence rule): a masked
+    struct_asym entity_id leaves the chain to atom_site, and masked atom_site label_entity_id rows are skipped, so the
+    first named one wins; a chain only masked values name is unnamed (entity = entity_seq_id). Plain dicts: picklable."""
     asym_entity: Mapping[str, str]
     entity_sequence: Mapping[str, str]
     from_file: bool

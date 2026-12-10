@@ -137,10 +137,17 @@ class AssemblyStoreTest(unittest.TestCase):
             columns = [r[1] for r in conn.execute("PRAGMA table_info(chains)")]
             ords = conn.execute("SELECT ord FROM chains WHERE entry = 'e1-1' ORDER BY ord").fetchall()
             meta = dict(conn.execute("SELECT key, value FROM meta"))
+            unique = [[c[2] for c in conn.execute(f"PRAGMA index_info('{index[1]}')")]
+                      for index in conn.execute("PRAGMA index_list(chains)") if index[2]]
+            # a second row for an entry's (name, copy), at a new ord: the UNIQUE constraint refuses it
+            row = conn.execute("SELECT * FROM chains WHERE entry = 'e1-1' AND ord = 0").fetchone()
+            with self.assertRaises(sqlite3.IntegrityError):
+                conn.execute(f"INSERT INTO chains VALUES ({', '.join('?' * len(row))})", (row[0], 99) + row[2:])
         finally:
             conn.close()
         self.assertEqual(columns, ["entry", "ord", "name", "copy", "entity", "entity_seq_id", "offset", "n_rows",
                                    "n_ca", "sequence", "ins_code", "seq_sha1", "vector"])
+        self.assertIn(["entry", "name", "copy"], unique)
         self.assertEqual([o for (o,) in ords], [0, 1, 2, 3])
         self.assertEqual(meta["store_format"], IDX_FORMAT)
         self.assertEqual(IDX_FORMAT, "foldmatch-structure-store-idx/2")
@@ -153,7 +160,8 @@ class AssemblyStoreTest(unittest.TestCase):
         dup = dup[:8] + (4).to_bytes(4, "little") + dup[12:]  # n_chains 4, then the two chains twice
         dup = dup + dup[16:]
         cases = (
-            ("empty", {**self.entries, "bad-1": (b"", None, digest)}, "1 entry\\(ies\\) have no structure record.*bad-1"),
+            ("empty", {**self.entries, "bad-1": (b"", None, digest)},
+             "1 entry\\(ies\\) have no structure record.*bad-1"),
             ("digest", {**self.entries, "x-1": (payload, chains, b"\0" * 20)}, "x-1: its seq_sha1"),
             ("dimension", {**self.entries, "x-1": other_dim}, f"x-1: chain vectors of dimension {DIM + 1}"),
             ("chain payload", {"x-1": (chain_payload, None, digest)}, "x-1: not a version-1 assembly"),

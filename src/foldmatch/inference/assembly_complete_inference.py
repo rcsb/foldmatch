@@ -57,7 +57,8 @@ def predict(
     ``scoring_system`` a structure-code system (:mod:`foldmatch.structural.system`; ``None`` = ``esm-codes-s8``), and
     each payload the entry's assembly structure record (:func:`foldmatch.structural.records.pack_assembly`: per chain
     the system's target codes of the ESM3 rows computed with coordinates, the geometry, entity, entity_seq_id, copy
-    and chain vector). Parquet shards only (:func:`~foldmatch.inference.chain_complete_inference.check_structure_record_pass`).
+    and chain vector). Parquet shards only
+    (:func:`~foldmatch.inference.chain_complete_inference.check_structure_record_pass`).
     Each prediction is then ``(assembly_embeddings, ids, payloads, seq_sha1s)``.
 
     ``out_codes_folder`` (fm-embedding ``from-structures assembly --output-codes-folder``) writes each assembly's

@@ -133,8 +133,8 @@ def pt_kind(path) -> Optional[str]:
 def csv_kind(path) -> Optional[str]:
     """A ``.csv`` file by its first line (in its first :data:`CSV_HEAD` bytes; no header, as the writers write it):
     residue codes when it is a whole line of 8 integers 0-255 or the header of structure codes
-    (``chain,res_id,ins_code,code_0,...``, or ``chain,copy,res_id,ins_code,code_0,...`` for an assembly's); embeddings when its values are numbers, at least one
-    of them written as a float ('0.5', '1e-05'), as every float value is (a chain embedding is one value per line, a
+    (``chain,res_id,ins_code,code_0,...``, or ``chain,copy,res_id,ins_code,code_0,...`` for an assembly's);
+    embeddings when its values are numbers, at least one of them written as a float ('0.5', '1e-05'), as every float value is (a chain embedding is one value per line, a
     residue embedding one residue per line). A line not ended in the bytes read (cut short, or long) is judged on its
     values but the last, which may be cut; 8 integers are never codes then. An empty file (an empty code table, say)
     is of no kind."""
