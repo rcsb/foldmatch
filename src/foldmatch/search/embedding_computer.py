@@ -17,7 +17,7 @@ from foldmatch.types.api_types import (
 from foldmatch.search.query_encodings import QueryEncodingIndex
 # run_shard_files and shard_run_ids live with the shard schema (torch-free); they are imported from here too.
 from foldmatch.search.residue_shards import (
-    _SHARD_PREFIX, STRUCTURE_RECORD, ResidueCodeBatch, check_residue_output, iter_residue_codes, run_shard_files,
+    _SHARD_PREFIX, ASSEMBLY_STRUCTURE_RECORD, STRUCTURE_RECORD, ResidueCodeBatch, check_residue_output, iter_residue_codes, run_shard_files,
     shard_run_ids,
 )
 from foldmatch.utils.dist import RUN_ID_ENV, exported_run_id, is_run_id, run_id
@@ -83,11 +83,11 @@ class EmbeddingComputer:
     ):
         """Compute chain or assembly embeddings from a directory of structure files.
 
-        ``structure_system`` (a structure-code system or its name; chain granularity only) also writes each chain's
-        structure record to the shards (residue output ``structure_record``), read back with
-        :meth:`iter_structure_records`. Returns once every rank has left the pass, so rank 0 may read the shards."""
-        if structure_system is not None and granularity != Granularity.chain:
-            raise ValueError("structure records are written for chain databases only (granularity chain)")
+        ``structure_system`` (a structure-code system or its name) also writes the structure records to the shards:
+        each chain's (residue output ``structure_record``) at chain granularity, each assembly entry's, every protein
+        chain of it whatever ``min_res`` (``assembly_structure_record``), at assembly granularity; read back with
+        :func:`foldmatch.structural.store.iter_structure_records`. Returns once every rank has left the pass, so rank 0
+        may read the shards."""
         if file_extension is None:
             file_extension = '.cif' if structure_format == StructureFormat.mmcif else '.pdb'
 
@@ -146,6 +146,8 @@ class EmbeddingComputer:
                     strategy=strategy,
                     out_format=OutFormat.parquet,
                     return_predictions=False,
+                    **({} if structure_system is None else {"residue_output": ASSEMBLY_STRUCTURE_RECORD,
+                                                            "scoring_system": structure_system}),
                 )
         # A rank's shard is complete only once that rank has left the pass: wait for every rank, so rank 0 may read
         # the shards as soon as this returns.

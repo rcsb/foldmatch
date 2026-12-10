@@ -22,7 +22,8 @@ from foldmatch.inference.utils import is_distributed, list_inputs
 from foldmatch.modules.chain_complete_module import ChainCompleteModule
 from foldmatch.search import scoring_system as _ss
 from foldmatch.structural import system as _structure_system
-from foldmatch.search.residue_shards import QUERY_ENCODING, RESIDUE_CODES, STRUCTURE_RECORD, check_residue_output
+from foldmatch.search.residue_shards import ASSEMBLY_STRUCTURE_RECORD, QUERY_ENCODING, RESIDUE_CODES, \
+    STRUCTURE_RECORD, STRUCTURE_RECORDS, check_residue_output
 from foldmatch.types.api_types import StructureFormat, Accelerator, Devices, Strategy, \
     SrcEsmFrom, FileOrStreamTuple, SrcLocation, OutFormat
 from foldmatch.utils.data import identity_collate
@@ -307,8 +308,8 @@ def prepare_scoring_system(scoring_system=None, *, residue_output: str = "residu
     cached already, and the check reads and writes nothing else.
     """
     residue_output = check_residue_output(residue_output)
-    if residue_output == STRUCTURE_RECORD:
-        raise ValueError(f"{STRUCTURE_RECORD} uses a structure-code system (check_structure_record_pass), not an "
+    if residue_output in STRUCTURE_RECORDS:
+        raise ValueError(f"{residue_output} uses a structure-code system (check_structure_record_pass), not an "
                          f"esm-codes scoring system")
     if isinstance(scoring_system, _ss.PreparedSystem):
         return _ss.resolve(scoring_system)
@@ -336,16 +337,21 @@ def check_residue_pass(residue_output, scoring_system=None, *, src_from=SrcEsmFr
     return prepare_scoring_system(scoring_system, residue_output=residue_output, num_nodes=num_nodes)
 
 
-def check_structure_record_pass(scoring_system=None, *, src_from=SrcEsmFrom.structure, out_folder=None,
-                                out_format=OutFormat.parquet):
+def check_structure_record_pass(scoring_system=None, *, kind=STRUCTURE_RECORD, src_from=SrcEsmFrom.structure,
+                                out_folder=None, out_format=OutFormat.parquet):
     """The refusals of a structure-record pass (``build structures --structure-store``) that do not need the input,
     then its structure-code system (:mod:`foldmatch.structural.system`; ``None`` = ``DEFAULT_STRUCTURE_CODES``; a
-    system must be exactly the registry entry of its name): structure input only, written to Parquet shards."""
+    system must be exactly the registry entry of its name): structure input only, written to Parquet shards.
+    ``kind`` is the record kind, ``structure_record`` (chain databases) or ``assembly_structure_record`` (assembly
+    databases), which the refusals name."""
+    kind = check_residue_output(kind)
+    if kind not in STRUCTURE_RECORDS:
+        raise ValueError(f"unknown structure record kind {kind!r}; expected one of {list(STRUCTURE_RECORDS)}")
     if src_from != SrcEsmFrom.structure:
-        raise ValueError(f"{STRUCTURE_RECORD} needs structure input: the structure codes are computed from ESM3 "
+        raise ValueError(f"{kind} needs structure input: the structure codes are computed from ESM3 "
                          f"embeddings with coordinates, and FASTA input has none")
     if out_folder is None or out_format != OutFormat.parquet:
-        raise ValueError(f"{STRUCTURE_RECORD} is written to Parquet shards only")
+        raise ValueError(f"{kind} is written to Parquet shards only")
     if scoring_system is None:
         scoring_system = _structure_system.DEFAULT_STRUCTURE_CODES
     if isinstance(scoring_system, str):
@@ -372,6 +378,9 @@ class ResidueCodesPass:
     #: the tables get the CA coordinates. None for a sequence pass.
     structure_system: Any = None
     include_ca: bool = False
+    #: The record kind of a structure-code pass: ``structure_record`` (one table per chain, ``from-structures chain``)
+    #: or ``assembly_structure_record`` (one table per assembly, ``from-structures assembly``).
+    structure_kind: str = STRUCTURE_RECORD
 
     @property
     def system(self):
@@ -379,11 +388,13 @@ class ResidueCodesPass:
 
     @property
     def residue_output(self) -> str:
-        return RESIDUE_CODES if self.structure_system is None else STRUCTURE_RECORD
+        return RESIDUE_CODES if self.structure_system is None else self.structure_kind
 
     @property
     def _items(self) -> str:
-        return "sequence" if self.structure_system is None else "chain"
+        if self.structure_system is None:
+            return "sequence"
+        return "assembly" if self.structure_kind == ASSEMBLY_STRUCTURE_RECORD else "chain"
 
     def writer(self, out_format):
         """The writer of the codes in ``out_format`` to the codes folder
@@ -395,7 +406,7 @@ class ResidueCodesPass:
             from foldmatch.writer.structure_code_writer import structure_code_writer
             return structure_code_writer(out_format, self.out_codes_folder, self.out_codes_name, self.system,
                                          include_ca=self.include_ca, min_res_n=self.min_res_n,
-                                         esm_revision=ESM_REVISION)
+                                         esm_revision=ESM_REVISION, kind=self.structure_kind)
         return residue_code_writer(out_format, self.out_codes_folder, self.out_codes_name, self.prepared.system,
                                    min_res_n=self.min_res_n, esm_revision=ESM_REVISION)
 
@@ -408,7 +419,8 @@ class ResidueCodesPass:
         try:
             predictions = trainer.predict(module, dataloader, return_predictions=return_predictions)
             predictions = code_predictions(predictions, self.system.code_bytes) if self.structure_system is None \
-                else structure_code_predictions(predictions, self.system.code_bytes, self.include_ca)
+                else structure_code_predictions(predictions, self.system.code_bytes, self.include_ca,
+                                                self.structure_kind)
         except BaseException as exc:
             _post_report(trainer, pass_id, {"error": type(exc).__name__})
             raise
@@ -471,7 +483,8 @@ class ResidueCodesPass:
             f"{', by its rank' if world_size > 1 else ''}). Their codes are written as empty [0, 8] tables "
             f"({self._empty_tables(out_format, on)}); their embeddings and every other file of the run are written. "
             + ("Check those sequences, or leave them out of the FASTA file." if self.structure_system is None else
-               "Check those chains in their structure files.") + (f" Also, {failed}" if failed else ""),
+               f"Check those {'assemblies' if self._items == 'assembly' else 'chains'} in their structure files.")
+            + (f" Also, {failed}" if failed else ""),
             count=total, ids=run_ids, rank=rank, world_size=world_size, rank_counts=counts, predictions=predictions)
 
     def _empty_tables(self, out_format, ranks) -> str:
@@ -487,9 +500,11 @@ class ResidueCodesPass:
                                                                      "a uint8 tensor [0, 8]")
 
 
-def structure_code_predictions(predictions, code_bytes: int = 8, include_ca: bool = False):
+def structure_code_predictions(predictions, code_bytes: int = 8, include_ca: bool = False,
+                               kind: str = STRUCTURE_RECORD):
     """What ``predict`` returns from a pass with structure codes in files of their own: each prediction as
-    ``(embeddings, ids, tables, seq_sha1s)``, ``tables`` one dict per id, the object its ``.pt`` code file holds
+    ``(embeddings, ids, tables, seq_sha1s)``, ``tables`` one dict per id (a chain, or with ``kind``
+    ``assembly_structure_record`` an assembly), the object its ``.pt`` code file holds
     (:mod:`foldmatch.writer.structure_code_writer`). None stays None."""
     if predictions is None:
         return None
@@ -499,7 +514,7 @@ def structure_code_predictions(predictions, code_bytes: int = 8, include_ca: boo
         if prediction is None:
             converted.append(None)
             continue
-        _, tables, _ = structure_code_tables(prediction, code_bytes, include_ca)
+        _, tables, _ = structure_code_tables(prediction, code_bytes, include_ca, kind)
         tables = tuple({k: (torch.from_numpy(v) if isinstance(v, np.ndarray) else v) for k, v in t.items()}
                        for t in tables)
         converted.append((prediction[0], prediction[1], tables, prediction[3]))
@@ -676,11 +691,15 @@ def residue_codes_pass(src_stream, out_codes_folder, *, min_res_n: int = 0, out_
 
 def structure_codes_pass(out_codes_folder, *, out_folder=None, out_name: str = "inference",
                          out_codes_name: Optional[str] = None, scoring_system=None, min_res_n: int = 0,
-                         include_ca: bool = False) -> ResidueCodesPass:
-    """The first checks of a pass with structure codes (``from-structures chain --output-codes-folder``), before the
-    structures are read: the codes folder is not ``out_folder`` (a ValueError) and is an existing folder; the
-    structure-code system (``None`` = ``DEFAULT_STRUCTURE_CODES``; exactly a registry entry). The code files are
-    checked once the structure list is read and the head loaded after that (:func:`predict`)."""
+                         include_ca: bool = False, kind: str = STRUCTURE_RECORD) -> ResidueCodesPass:
+    """The first checks of a pass with structure codes (``from-structures chain|assembly --output-codes-folder``,
+    ``kind`` ``structure_record`` or ``assembly_structure_record``), before the structures are read: the codes folder
+    is not ``out_folder`` (a ValueError) and is an existing folder; the structure-code system (``None`` =
+    ``DEFAULT_STRUCTURE_CODES``; exactly a registry entry). The code files are checked once the structure list is read
+    and the head loaded after that (:func:`predict`)."""
+    kind = check_residue_output(kind)
+    if kind not in STRUCTURE_RECORDS:
+        raise ValueError(f"unknown structure record kind {kind!r}; expected one of {list(STRUCTURE_RECORDS)}")
     from foldmatch.utils.output_files import refuse_same_folder
     refuse_same_folder(out_folder, out_codes_folder, ("out_folder", "out_codes_folder"))
     if not os.path.isdir(out_codes_folder):
@@ -691,7 +710,7 @@ def structure_codes_pass(out_codes_folder, *, out_folder=None, out_name: str = "
         else _structure_system.registered(scoring_system)
     return ResidueCodesPass(None, None, None, out_codes_folder,
                             default_codes_name(out_name) if out_codes_name is None else out_codes_name, min_res_n,
-                            structure_system=system, include_ca=bool(include_ca))
+                            structure_system=system, include_ca=bool(include_ca), structure_kind=kind)
 
 
 def fasta_item_ids(fasta, min_res_n: int, out_format, *folders) -> Optional[List[str]]:

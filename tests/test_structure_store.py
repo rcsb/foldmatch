@@ -1,5 +1,8 @@
 """P11 step 3: structure records, the structure store and ``fm-search build structures --structure-store``.
 
+Chain stores of the store's version 2 (P11 step 5: ``copy`` 0, no entity, entity_seq_id or vector; assembly stores are
+tested in test_structure_assembly_store.py).
+
 Records and the store use synthetic payloads; the module test runs the real esm-codes-s8 head on fake ESM3 rows; the
 end-to-end test runs ESM3 on CPU on tests/resources/pdb (as test_cli_search does) and recomputes every chain's codes
 directly. The bundle tests skip only offline without a cached bundle.
@@ -17,7 +20,6 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 from huggingface_hub import constants as hf_constants
-from typer.testing import CliRunner
 
 from foldmatch import aggregator_identity
 from foldmatch.search.residue_shards import (RESIDUE_CODES, STRUCTURE_RECORD, ResidueShardError, check_shards,
@@ -137,6 +139,11 @@ class StoreTest(unittest.TestCase):
         manifest = self.store.validate(list(self.entries)[::-1])
         self.assertEqual(self._files(), ["db.structures.bin", "db.structures.idx", "db.structures.json"])
         self.assertEqual(manifest["kind"], "foldmatch-structure-store")
+        self.assertEqual(manifest["manifest_version"], 2)
+        self.assertEqual(manifest["granularity"], "chain")
+        self.assertEqual((manifest["entries"], manifest["chains"]), (5, 5))
+        self.assertIsNone(manifest["vector_dim"])
+        self.assertEqual((self.store.granularity, self.store.vector_dim), ("chain", None))
         self.assertEqual(manifest["system_name"], "esm-codes-s8")
         self.assertEqual(manifest["system_digest"], SYSTEM.digest())
         self.assertEqual(manifest["aggregator_sha256"], aggregator_identity.current())
@@ -154,6 +161,7 @@ class StoreTest(unittest.TestCase):
             for field in ("codes", "row_ca", "ca", "res_id"):
                 np.testing.assert_array_equal(getattr(rec, field), getattr(want, field))
             self.assertEqual((rec.name, rec.sequence, rec.ins_code), (want.name, want.sequence, want.ins_code))
+            self.assertEqual((rec.copy, rec.entity, rec.entity_seq_id, rec.vector), (0, None, None, None))
         with self.assertRaises(KeyError):
             self.store.get(["nope"])
         self.store.close()
@@ -192,14 +200,22 @@ class StoreTest(unittest.TestCase):
         original = self.store.manifest_path.read_text()
         for key, value, error in (("system_digest", "0" * 16, IncompatibleStructureStoreError),
                                   ("system_name", "esm-codes-zz", IncompatibleStructureStoreError),
-                                  ("manifest_version", 2, IncompatibleStructureStoreError),
+                                  ("manifest_version", 1, IncompatibleStructureStoreError),
+                                  ("manifest_version", 3, IncompatibleStructureStoreError),
+                                  ("granularity", "domain", IncompatibleStructureStoreError),
                                   ("aggregator_sha256", "0" * 64, aggregator_identity.AggregatorMismatchError)):
-            with self.subTest(key=key):
+            with self.subTest(key=key, value=value):
                 m = json.loads(original)
                 m[key] = value
                 self.store.manifest_path.write_text(json.dumps(m))
                 with self.assertRaises(error):
                     StructureStore(self.tmp, "db").check_compatible()
+        m = json.loads(original)
+        m["manifest_version"] = 1
+        self.store.manifest_path.write_text(json.dumps(m))
+        with self.assertRaisesRegex(IncompatibleStructureStoreError, "earlier FoldMatch development version: "
+                                                                     "rebuild the database"):
+            StructureStore(self.tmp, "db").check_compatible()
         self.store.manifest_path.unlink()
         with self.assertRaisesRegex(StructureStoreError, "--structure-store"):
             StructureStore(self.tmp, "db").check_compatible()
@@ -272,18 +288,6 @@ class CliRefusalTest(unittest.TestCase):
 
     def setUp(self):
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
-
-    def _args(self, *extra):
-        return ["build", "structures", "--structure-folder", str(_PDB), "--output-db", str(self.tmp / "db"),
-                "--tmp-embedding-folder", str(self.tmp), "--accelerator", "cpu", "--structure-store", *extra]
-
-    def test_assembly_granularity_is_refused_before_esm3(self):
-        from foldmatch.cli.search import app
-        with _esm3_spy() as esm3:
-            r = CliRunner().invoke(app, self._args("--granularity", "assembly"))
-        self.assertEqual(r.exit_code, 2, r.output)
-        self.assertIn("chain databases", " ".join(r.output.replace("│", " ").split()))
-        esm3.assert_not_called()
 
     def test_existing_structure_store_files_are_refused_before_esm3(self):
         from foldmatch.cli.search import build_database_from_structures

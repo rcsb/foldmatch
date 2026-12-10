@@ -282,6 +282,9 @@ class OptionTest(unittest.TestCase):
             if command == "chain":   # P11: the structure codes (tests/test_structure_code_files.py)
                 self.assertIn("Also compute each chain's structure codes", texts[command])
                 continue
+            if command == "assembly":   # P11 step 5: each assembly's structure codes (test_structure_code_files.py)
+                self.assertIn("Also compute the structure codes of each assembly's chains", texts[command])
+                continue
             self.assertNotIn("--output-codes-folder PATH", texts[command], command)
             self.assertNotIn("--output-codes-name", texts[command], command)
         for command, text in texts.items():

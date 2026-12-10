@@ -5,11 +5,15 @@ Three files sit next to a FAISS database ``P`` = ``{db_folder}/{index_name}``:
 * ``P.structures.bin``: per chain, back to back in the order :meth:`StructureStore.create` received them, one block
   ``codes uint8 [L, code_bytes] | row_ca int32 [L] | ca float32 [n_ca, 3] | res_id int32 [L]`` (little-endian),
   padded to a multiple of 8 bytes (:mod:`foldmatch.structural.records` says what each array is).
-* ``P.structures.idx``: SQLite, ``chains(entry, ord, name, offset, n_rows, n_ca, sequence, ins_code, seq_sha1,
-  entity_seq_id, vector)`` keyed by ``(entry, ord)`` (``WITHOUT ROWID``): ``entry`` is the FAISS id, ``ord`` the
-  chain's place in the entry (a chain database has one chain per entry, ``ord`` 0), ``offset`` the block's byte
-  offset in the ``.bin``. ``entity_seq_id`` and ``vector`` are for assembly entries (NULL here). A ``meta`` table
-  holds the build's totals; create() writes it last.
+* ``P.structures.idx``: SQLite, ``chains(entry, ord, name, copy, entity, entity_seq_id, offset, n_rows, n_ca,
+  sequence, ins_code, seq_sha1, vector)`` keyed by ``(entry, ord)`` (``WITHOUT ROWID``), ``(entry, name, copy)``
+  unique: ``entry`` is the FAISS id, ``ord`` the chain's place in the entry, ``offset`` the block's byte offset in
+  the ``.bin``. A chain database (granularity ``chain``) has one chain per entry, ``ord`` 0, ``copy`` 0, and
+  ``entity``, ``entity_seq_id`` and ``vector`` NULL. An assembly database (granularity ``assembly``, from
+  ``assembly_structure_record`` shards) has every protein chain of each assembly entry, in entry order, whatever the
+  build's ``min_res_n`` (which only chooses the chains of the entry's embedding; chains without a CA atom included),
+  each with its copy, entity, entity_seq_id and chain vector (``vector_dim`` float32, little-endian). A ``meta``
+  table holds the build's totals; create() writes it last.
 * ``P.structures.json``: the manifest, the commit point, written last by :meth:`StructureStore.validate` once every
   check passed (temporary file, fsync, rename). Without it the store is partial and nothing reads it.
 
@@ -19,9 +23,10 @@ Lifecycle (rank 0, after the ESM3 pass and the FAISS build)::
     store.validate(faiss_ids)                  # one entry per FAISS id and nothing else; then the swap, manifest last
 
 A query calls :meth:`StructureStore.check_compatible` (read-only) before ESM3, then reads records with
-:meth:`StructureStore.get`. The manifest records the structure-code system (its registry entry and digests), the
-bundle, the ESM3 pin and the aggregator of the database's embeddings; a store of another system or aggregator is
-refused.
+:meth:`StructureStore.get`. The manifest records the granularity, the structure-code system (its registry entry and
+digests), the bundle, the ESM3 pin, the aggregator of the database's embeddings (which also made the chain vectors),
+``entries`` (FAISS ids) and ``chains`` (rows), and ``vector_dim`` (None for a chain store); a store of another
+system or aggregator is refused, and so is a store of an earlier format (manifest version 1: rebuild it).
 
 No torch: workers can open it.
 """
@@ -40,10 +45,11 @@ import numpy as np
 from foldmatch import aggregator_identity
 from foldmatch.search.db_path import parse_db_path
 from foldmatch.search.residue_code_store import _build_info, _connect_ro, _fsync_dir, _fsync_file, _write_synced
-from foldmatch.search.residue_shards import STRUCTURE_RECORD, check_shards, iter_payload_batches
+from foldmatch.search.residue_shards import ASSEMBLY_STRUCTURE_RECORD, STRUCTURE_RECORD, check_shards, \
+    iter_payload_batches
 from foldmatch.search.sequence_store import _INSERT_BATCH, _SQLITE_VAR_CHUNK
 from foldmatch.structural import system as _system
-from foldmatch.structural.records import ChainRecord, StructureRecordError, unpack
+from foldmatch.structural.records import ChainRecord, StructureRecordError, unpack, unpack_assembly
 
 logger = logging.getLogger(__name__)
 
@@ -55,15 +61,21 @@ STRUCTURE_STORE_GLOB = ".structures.*"
 _TMP_SUFFIX = ".tmp"
 _SQLITE_SIDECARS = ("-journal", "-wal", "-shm")
 
-MANIFEST_VERSION = 1
+MANIFEST_VERSION = 2
 MANIFEST_KIND = "foldmatch-structure-store"
-IDX_FORMAT = "foldmatch-structure-store-idx/1"
+IDX_FORMAT = "foldmatch-structure-store-idx/2"
 ENTRIES_DIGEST_TAG = b"foldmatch-structure-store-entries/1\n"
 GRANULARITY_CHAIN = "chain"
+GRANULARITY_ASSEMBLY = "assembly"
+GRANULARITIES = (GRANULARITY_CHAIN, GRANULARITY_ASSEMBLY)
+#: The shard kind of each granularity's structure records.
+RECORD_KINDS = {GRANULARITY_CHAIN: STRUCTURE_RECORD, GRANULARITY_ASSEMBLY: ASSEMBLY_STRUCTURE_RECORD}
 _ALIGN = 8
 _EXAMPLE_IDS = 10
 _PENDING_KEYS = ("store_format", "system_name", "system_digest", "granularity", "build_json", "entries", "chains",
-                 "residues", "ca_residues", "bin_bytes", "bin_sha256", "entries_digest")
+                 "residues", "ca_residues", "bin_bytes", "bin_sha256", "entries_digest", "vector_dim")
+_COLUMNS = ("entry", "ord", "name", "copy", "entity", "entity_seq_id", "offset", "n_rows", "n_ca", "sequence",
+            "ins_code", "seq_sha1", "vector")
 
 
 class StructureStoreError(ValueError):
@@ -75,22 +87,26 @@ class IncompatibleStructureStoreError(StructureStoreError):
 
 
 class StructureRecordBatch(NamedTuple):
-    """Structure-record payloads of consecutive entries, in shard order (``payloads`` are bytes-like, empty for a
-    chain the pass could not record)."""
+    """Structure-record payloads of consecutive entries, in shard order (``payloads`` are bytes-like, empty for an
+    entry the pass could not record)."""
     ids: List[str]
     payloads: List[memoryview]
     seq_sha1s: List[bytes]
 
 
-def iter_structure_records(paths: Sequence, system, load_batch_size: int = 4096) -> Iterator[StructureRecordBatch]:
-    """Every shard's footer checked first (``structure_record`` of ``system``'s encoding, this FoldMatch's
-    aggregator; :func:`~foldmatch.search.residue_shards.check_shards`), then the records one shard at a time."""
+def iter_structure_records(paths: Sequence, system, kind: str = STRUCTURE_RECORD, load_batch_size: int = 4096
+                           ) -> Iterator[StructureRecordBatch]:
+    """Every shard's footer checked first (``kind``, ``structure_record`` or ``assembly_structure_record``, of
+    ``system``'s encoding, this FoldMatch's aggregator; :func:`~foldmatch.search.residue_shards.check_shards`, which
+    refuses shards of the other kind), then the records one shard at a time."""
+    if kind not in RECORD_KINDS.values():
+        raise ValueError(f"unknown structure record kind {kind!r}; expected one of {list(RECORD_KINDS.values())}")
     paths = [Path(p) for p in paths]
-    check_shards(paths, STRUCTURE_RECORD, system)
+    check_shards(paths, kind, system)
 
     def batches():
         for path in paths:
-            for batch in iter_payload_batches(path, STRUCTURE_RECORD, load_batch_size):
+            for batch in iter_payload_batches(path, kind, load_batch_size):
                 data = memoryview(batch.data)
                 offsets = batch.offsets.tolist()
                 yield StructureRecordBatch(batch.ids, [data[a:b] for a, b in zip(offsets[:-1], offsets[1:])],
@@ -170,13 +186,23 @@ class StructureStore:
     # -----------------------------------------------------------------------------------------------------------------
     # build
     # -----------------------------------------------------------------------------------------------------------------
-    def create(self, batches: Iterable, system, *, build: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
-        """Write the pending ``.bin`` and ``.idx`` from ``batches`` of ``(ids, payloads, seq_sha1s)`` (shard order;
-        one chain per entry); :meth:`validate` then checks them against the FAISS ids and writes the manifest.
+    def create(self, batches: Iterable, system, *, build: Optional[Mapping[str, Any]] = None,
+               granularity: str = GRANULARITY_CHAIN) -> Dict[str, Any]:
+        """Write the pending ``.bin`` and ``.idx`` from ``batches`` of ``(ids, payloads, seq_sha1s)`` (shard order);
+        :meth:`validate` then checks them against the FAISS ids and writes the manifest.
+
+        ``granularity`` ``"chain"``: one ``structure_record`` payload per entry, one chain. ``"assembly"``: one
+        ``assembly_structure_record`` payload per entry (:func:`~foldmatch.structural.records.unpack_assembly`), its
+        chains stored in payload order (``ord`` 0, 1, ...) with their copy, entity, entity_seq_id and chain vector;
+        the entry's ``seq_sha1`` must be the SHA-1 of its chains' ``seq_sha1`` concatenated, and every entry's chain
+        vectors of one dimension.
 
         Refuses an existing store, complete or partial (a build never replaces one; ``build structures`` refuses
-        existing outputs before ESM3), a malformed payload, a duplicate id, and chains the pass could not record
-        (empty payloads), naming them; any failure removes what was written."""
+        existing outputs before ESM3), a malformed payload, a duplicate id or chain ``(name, copy)`` of an entry, and
+        entries the pass could not record (empty payloads), naming them; any failure removes what was written."""
+        if granularity not in GRANULARITIES:
+            raise ValueError(f"unknown granularity {granularity!r}; expected one of {list(GRANULARITIES)}")
+        assembly = granularity == GRANULARITY_ASSEMBLY
         system = _system.registered(system)
         if any(path.exists() for path in self._all_paths()):
             raise FileExistsError(f"structure store files already exist at {self.base}{STRUCTURE_STORE_GLOB}: "
@@ -184,7 +210,8 @@ class StructureStore:
         build_json = json.dumps(_build_info(build), sort_keys=True, allow_nan=False)
         self.db_folder.mkdir(parents=True, exist_ok=True)
         bin_hash = hashlib.sha256()
-        totals = dict(entries=0, residues=0, ca_residues=0, bin_bytes=0)
+        totals = dict(entries=0, chains=0, residues=0, ca_residues=0, bin_bytes=0)
+        vector_dim: Optional[int] = None
         failed: List[str] = []
         conn = None
         try:
@@ -193,9 +220,10 @@ class StructureStore:
                 conn.execute("PRAGMA journal_mode = MEMORY")
                 conn.execute("PRAGMA synchronous = OFF")
                 conn.execute("CREATE TABLE chains (entry TEXT NOT NULL, ord INTEGER NOT NULL, name TEXT NOT NULL, "
-                             "offset INTEGER NOT NULL, n_rows INTEGER NOT NULL, n_ca INTEGER NOT NULL, "
-                             "sequence TEXT NOT NULL, ins_code TEXT, seq_sha1 BLOB NOT NULL, entity_seq_id TEXT, "
-                             "vector BLOB, PRIMARY KEY (entry, ord)) WITHOUT ROWID")
+                             "copy INTEGER NOT NULL, entity TEXT, entity_seq_id TEXT, offset INTEGER NOT NULL, "
+                             "n_rows INTEGER NOT NULL, n_ca INTEGER NOT NULL, sequence TEXT NOT NULL, ins_code TEXT, "
+                             "seq_sha1 BLOB NOT NULL, vector BLOB, PRIMARY KEY (entry, ord), "
+                             "UNIQUE (entry, name, copy)) WITHOUT ROWID")
                 conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value)")
                 rows: list = []
                 for ids, payloads, sha1s in batches:
@@ -207,37 +235,52 @@ class StructureStore:
                             failed.append(entry_id)
                             continue
                         try:
-                            record = unpack(payload, system.code_bytes, where=entry_id)
+                            if assembly:
+                                chains = unpack_assembly(payload, system.code_bytes, where=entry_id)
+                            else:
+                                chains = ((unpack(payload, system.code_bytes, where=entry_id), bytes(sha1)),)
                         except StructureRecordError as e:
                             raise StructureStoreError(str(e)) from e
-                        block = _block(record)
-                        ins = None if record.ins_code.strip() == "" else record.ins_code
-                        rows.append((entry_id, 0, record.name, totals["bin_bytes"], record.n_rows, record.n_ca,
-                                     record.sequence, ins, bytes(sha1)))
-                        chunks.append(block)
-                        totals["bin_bytes"] += len(block)
-                        totals["residues"] += record.n_rows
-                        totals["ca_residues"] += record.n_ca
+                        if assembly:
+                            if hashlib.sha1(b"".join(d for _, d in chains)).digest() != bytes(sha1):
+                                raise StructureStoreError(
+                                    f"{entry_id}: its seq_sha1 is not the SHA-1 of its chains' seq_sha1 (the shard "
+                                    f"row and its assembly structure record do not belong together)")
+                            dim = len(chains[0][0].vector)
+                            if vector_dim is None:
+                                vector_dim = dim
+                            elif dim != vector_dim:
+                                raise StructureStoreError(f"{entry_id}: chain vectors of dimension {dim}, the "
+                                                          f"earlier entries' have {vector_dim}")
+                        for ord_, (record, chain_sha1) in enumerate(chains):
+                            block = _block(record)
+                            rows.append(_row(entry_id, ord_, record, totals["bin_bytes"], chain_sha1, assembly))
+                            chunks.append(block)
+                            totals["bin_bytes"] += len(block)
+                            totals["residues"] += record.n_rows
+                            totals["ca_residues"] += record.n_ca
+                        totals["entries"] += 1
                         if len(rows) >= _INSERT_BATCH:
                             self._insert(conn, rows)
-                            totals["entries"] += len(rows)
+                            totals["chains"] += len(rows)
                             rows = []
                     data = b"".join(chunks)
                     out.write(data)
                     bin_hash.update(data)
                 if rows:
                     self._insert(conn, rows)
-                    totals["entries"] += len(rows)
+                    totals["chains"] += len(rows)
                 out.flush()
                 os.fsync(out.fileno())
             if failed:
                 raise StructureStoreError(
-                    f"{len(failed)} chain(s) have no structure record (the ESM3 pass could not record them; its log "
-                    f"names the reason): {', '.join(failed[:_EXAMPLE_IDS])}{' ...' if len(failed) > _EXAMPLE_IDS else ''}")
+                    f"{len(failed)} {'entry(ies)' if assembly else 'chain(s)'} have no structure record (the ESM3 "
+                    f"pass could not record them; its log names the reason): {', '.join(failed[:_EXAMPLE_IDS])}"
+                    f"{' ...' if len(failed) > _EXAMPLE_IDS else ''}")
             digest = entries_digest(conn.execute("SELECT entry, seq_sha1 FROM chains ORDER BY entry, ord"))
             pending = dict(store_format=IDX_FORMAT, system_name=system.name, system_digest=system.digest(),
-                           granularity=GRANULARITY_CHAIN, build_json=build_json, chains=totals["entries"],
-                           bin_sha256=bin_hash.hexdigest(), entries_digest=digest, **totals)
+                           granularity=granularity, build_json=build_json, bin_sha256=bin_hash.hexdigest(),
+                           entries_digest=digest, vector_dim=vector_dim, **totals)
             conn.executemany("INSERT INTO meta (key, value) VALUES (?, ?)", [(k, pending[k]) for k in _PENDING_KEYS])
             conn.commit()
             conn.close()
@@ -249,17 +292,18 @@ class StructureStore:
                 conn.close()
             self._discard_pending()
             raise
-        logger.info(f"Structure records written to {self.tmp_bin_path} ({totals['entries']} chains, "
-                    f"{totals['residues']} residues); validation pending")
+        logger.info(f"Structure records written to {self.tmp_bin_path} ({totals['entries']} entries, "
+                    f"{totals['chains']} chains, {totals['residues']} residues); validation pending")
         return {k: pending[k] for k in ("entries", "chains", "residues", "ca_residues", "bin_bytes", "bin_sha256")}
 
     @staticmethod
     def _insert(conn, rows) -> None:
         try:
-            conn.executemany("INSERT INTO chains (entry, ord, name, offset, n_rows, n_ca, sequence, ins_code, "
-                             "seq_sha1) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+            conn.executemany(f"INSERT INTO chains ({', '.join(_COLUMNS)}) VALUES ({', '.join('?' * len(_COLUMNS))})",
+                             rows)
         except sqlite3.IntegrityError as e:
-            raise StructureStoreError(f"duplicate entry id among the structure records ({e})") from e
+            raise StructureStoreError(f"duplicate entry id, or one chain (name, copy) twice in an entry, among the "
+                                      f"structure records ({e})") from e
         conn.commit()
 
     def _discard_pending(self) -> None:
@@ -285,8 +329,9 @@ class StructureStore:
         """Check the pending build against the database's FAISS ids, then swap it in and write the manifest (the
         commit point). Returns the manifest.
 
-        Checks: every FAISS id has a record, no record lacks a FAISS id, the counts agree, the ``.bin`` has the size
-        create() recorded. Any failure discards the pending build and raises :class:`StructureStoreError` (the FAISS
+        Checks: every FAISS id has a record, no record lacks a FAISS id, the counts agree (``entries`` is the number
+        of FAISS ids; an assembly store has at least one chain per entry), the ``.bin`` has the size create()
+        recorded. Any failure discards the pending build and raises :class:`StructureStoreError` (the FAISS
         database is untouched)."""
         try:
             pending = self._read_pending()
@@ -314,6 +359,8 @@ class StructureStore:
                                     f"{' ...' if len(ids) > _EXAMPLE_IDS else ''}")
             if int(pending["entries"]) != len(faiss) and not (missing or extra):
                 problems.append(f"{pending['entries']} entries, FAISS has {len(faiss)}")
+            if int(pending["chains"]) < int(pending["entries"]):
+                problems.append(f"{pending['chains']} chains for {pending['entries']} entries")
             size = self.tmp_bin_path.stat().st_size
             if size != int(pending["bin_bytes"]):
                 problems.append(f"{self.tmp_bin_path} has {size} bytes, the index records {pending['bin_bytes']}")
@@ -334,8 +381,9 @@ class StructureStore:
         except BaseException:
             self.remove()
             raise
-        logger.info(f"Structure store {self.manifest_path} validated ({manifest['entries']} entries, "
-                    f"{manifest['residues']} residues, {manifest['bin_bytes']} bytes)")
+        logger.info(f"Structure store {self.manifest_path} validated ({manifest['granularity']}: "
+                    f"{manifest['entries']} entries, {manifest['chains']} chains, {manifest['residues']} residues, "
+                    f"{manifest['bin_bytes']} bytes)")
         return manifest
 
     # -----------------------------------------------------------------------------------------------------------------
@@ -355,13 +403,24 @@ class StructureStore:
 
     def check_compatible(self, system=None) -> "_system.StructureCodesSystem":
         """The store's structure-code system (registry entry), refused (:class:`IncompatibleStructureStoreError`) if
-        the store is not a version-1 structure store, names a system this FoldMatch does not know or knows
-        differently, another system than ``system`` (when given), or embeddings of another aggregator.
-        Read-only."""
+        the store is not a version-2 structure store (a store of an earlier FoldMatch development version is refused
+        with "rebuild the database"), has an unknown granularity, names a system this FoldMatch does not know or
+        knows differently, another system than ``system`` (when given), or embeddings of another aggregator.
+        Whether its granularity is the query's is the caller's check (:attr:`granularity`). Read-only."""
         m = self.manifest()
         where = str(self.manifest_path)
-        if m.get("kind") != MANIFEST_KIND or m.get("manifest_version") != MANIFEST_VERSION:
-            raise IncompatibleStructureStoreError(f"{where}: not a version-{MANIFEST_VERSION} structure store")
+        version = m.get("manifest_version")
+        if m.get("kind") != MANIFEST_KIND:
+            raise IncompatibleStructureStoreError(f"{where}: not a structure store manifest")
+        if isinstance(version, int) and not isinstance(version, bool) and version < MANIFEST_VERSION:
+            raise IncompatibleStructureStoreError(
+                f"{where}: a version-{version} structure store, built by an earlier FoldMatch development version: "
+                f"rebuild the database with this FoldMatch ('fm-search build structures --structure-store')")
+        if version != MANIFEST_VERSION:
+            raise IncompatibleStructureStoreError(f"{where}: not a version-{MANIFEST_VERSION} structure store "
+                                                  f"(manifest version {version!r})")
+        if m.get("granularity") not in GRANULARITIES:
+            raise IncompatibleStructureStoreError(f"{where}: unknown granularity {m.get('granularity')!r}")
         try:
             store_system = _system.get(m.get("system_name"))
         except Exception as e:  # noqa: BLE001  (an unknown name)
@@ -374,6 +433,16 @@ class StructureStore:
             raise IncompatibleStructureStoreError(f"{where}: holds {store_system.name} codes, not {system.name}")
         aggregator_identity.check(m.get("aggregator_sha256"), f"The structure store {where}")
         return store_system
+
+    @property
+    def granularity(self) -> str:
+        """``"chain"`` or ``"assembly"`` (the manifest's)."""
+        return self.manifest()["granularity"]
+
+    @property
+    def vector_dim(self) -> Optional[int]:
+        """The dimension of the chain vectors of an assembly store; None for a chain store."""
+        return self.manifest().get("vector_dim")
 
     def _open(self):
         if self._conn is None:
@@ -393,7 +462,9 @@ class StructureStore:
         self._bin = None
 
     def get(self, ids: Iterable[str]) -> Dict[str, Tuple[ChainRecord, ...]]:
-        """``{id: (chain records in order)}`` for ``ids``; an id without a record is refused (KeyError naming it)."""
+        """``{id: (chain records in order)}`` for ``ids``; an id without a record is refused (KeyError naming it). A
+        chain entry has one record; an assembly entry every protein chain in entry order, chains without a CA atom
+        included, each with its ``copy``, ``entity``, ``entity_seq_id`` and ``vector`` (float32, as built)."""
         conn, data = self._open()
         code_bytes = int(self.manifest()["system"]["code_bytes"])
         unique = list(dict.fromkeys(ids))
@@ -401,10 +472,11 @@ class StructureStore:
         for start in range(0, len(unique), _SQLITE_VAR_CHUNK):
             chunk = unique[start:start + _SQLITE_VAR_CHUNK]
             marks = ",".join("?" * len(chunk))
-            for entry, _ord, name, offset, n, n_ca, seq, ins, ent, vec in conn.execute(
-                    f"SELECT entry, ord, name, offset, n_rows, n_ca, sequence, ins_code, entity_seq_id, vector "
-                    f"FROM chains WHERE entry IN ({marks}) ORDER BY entry, ord", chunk):
-                out.setdefault(entry, []).append(_record(data, offset, n, n_ca, code_bytes, name, seq, ins, ent, vec))
+            for entry, _ord, name, copy, entity, offset, n, n_ca, seq, ins, eid, vec in conn.execute(
+                    f"SELECT entry, ord, name, copy, entity, offset, n_rows, n_ca, sequence, ins_code, entity_seq_id, "
+                    f"vector FROM chains WHERE entry IN ({marks}) ORDER BY entry, ord", chunk):
+                out.setdefault(entry, []).append(_record(data, offset, n, n_ca, code_bytes, name, seq, ins, eid, vec,
+                                                         copy, entity))
         missing = [i for i in unique if i not in out]
         if missing:
             raise KeyError(f"{len(missing)} id(s) have no structure record in {self.base}: "
@@ -418,7 +490,16 @@ class StructureStore:
         self.close()
 
 
-def _record(data, offset, n, n_ca, code_bytes, name, seq, ins, entity, vector) -> ChainRecord:
+def _row(entry_id: str, ord_: int, record: ChainRecord, offset: int, sha1: bytes, assembly: bool) -> tuple:
+    """A ``chains`` row (``_COLUMNS``) of ``record``: chain entries leave entity, entity_seq_id and vector NULL."""
+    ins = None if record.ins_code.strip() == "" else record.ins_code
+    vector = np.ascontiguousarray(record.vector, "<f4").tobytes() if assembly else None
+    return (entry_id, ord_, record.name, int(record.copy), record.entity if assembly else None,
+            record.entity_seq_id if assembly else None, offset, record.n_rows, record.n_ca, record.sequence, ins,
+            bytes(sha1), vector)
+
+
+def _record(data, offset, n, n_ca, code_bytes, name, seq, ins, eid, vector, copy, entity) -> ChainRecord:
     at = int(offset)
 
     def take(size, dtype, shape):
@@ -432,8 +513,9 @@ def _record(data, offset, n, n_ca, code_bytes, name, seq, ins, entity, vector) -
     ca = take(12 * n_ca, "<f4", (n_ca, 3)).astype(np.float32)
     res_id = take(4 * n, "<i4", (n,)).astype(np.int32)
     return ChainRecord(name=name, codes=codes, row_ca=row_ca, ca=ca, res_id=res_id,
-                       ins_code=" " * n if ins is None else ins, sequence=seq, entity_seq_id=entity,
-                       vector=None if vector is None else np.frombuffer(vector, "<f4").astype(np.float32))
+                       ins_code=" " * n if ins is None else ins, sequence=seq, entity_seq_id=eid,
+                       vector=None if vector is None else np.frombuffer(vector, "<f4").astype(np.float32),
+                       entity=entity, copy=int(copy))
 
 
 def _manifest(system, pending: Mapping[str, Any], faiss_entries: int) -> Dict[str, Any]:
@@ -460,5 +542,6 @@ def _manifest(system, pending: Mapping[str, Any], faiss_entries: int) -> Dict[st
         "bin_sha256": pending["bin_sha256"],
         "entries_digest": pending["entries_digest"],
         "faiss_entries": int(faiss_entries),
+        "vector_dim": None if pending["vector_dim"] is None else int(pending["vector_dim"]),
         "build": build,
     }
