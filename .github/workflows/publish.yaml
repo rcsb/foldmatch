@@ -84,7 +84,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install test dependencies
-        run: pip install "numpy>=2,<3" pytest==9.0.2 threadpoolctl==3.6.0 importlib-metadata==8.7.1
+        run: pip install "numpy>=2,<3" scipy==1.18.1 pytest==9.0.2 threadpoolctl==3.6.0 importlib-metadata==8.7.1
 
       - name: Compiler version
         run: $CC --version
@@ -104,6 +104,15 @@ jobs:
       - name: Structural kernel tests
         run: python -m pytest tests/test_fmstruct.py -rs
 
+      # The assembly path's engine (P11 step 5) against the research engine's goldens in tolerance mode (the exact test,
+      # which needs the goldens' numpy, scipy, numpy BLAS and SIMD on Linux x86-64, is deselected here), with the
+      # cross-checks X1-X11. The module imports only numpy, scipy, threadpoolctl and the engine modules; the parse test
+      # skips without biotite and esm.
+      - name: Assembly engine tests (tolerance mode)
+        run: >-
+          python -m pytest tests/test_structure_assembly_engine.py -rs
+          -k "not test_engine_reproduces_the_research_engine_exactly"
+
       # The esm-codes registry golden digests (plan P4 acceptance: identical on Linux and macOS). The test module needs
       # only the standard library and foldmatch.search.scoring_system, so it runs on every kernel runner.
       - name: Scoring-system golden digests
@@ -117,6 +126,8 @@ jobs:
 
   # The kernel test modules against ASan + UBSan builds of the sse2, avx2 and generic libraries (undersized workspaces
   # and bad arguments included) and of the structural kernel library. The sanitizer runtime is preloaded because python itself is not instrumented.
+  # The assembly engine tests run under the sanitizers too: they are the first Python callers of the structural
+  # kernels the assembly path adds (d1x_extend in the mapper, e1p_* in the polish, e1b_tmc_batch in step 1).
   kernel-sanitize:
     name: kernel-sanitize (ASan + UBSan, gcc)
     runs-on: ubuntu-latest
@@ -135,7 +146,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install test dependencies
-        run: pip install "numpy>=2,<3" pytest==9.0.2 threadpoolctl==3.6.0 importlib-metadata==8.7.1
+        run: pip install "numpy>=2,<3" scipy==1.18.1 pytest==9.0.2 threadpoolctl==3.6.0 importlib-metadata==8.7.1
 
       - name: Build the libraries with ASan and UBSan
         run: |
@@ -152,6 +163,8 @@ jobs:
           export UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1
           python -m pytest tests/test_swkern.py -rs
           python -m pytest tests/test_fmstruct.py -rs
+          python -m pytest tests/test_structure_assembly_engine.py -rs \
+            -k "not test_engine_reproduces_the_research_engine_exactly"
 
   # Every PR: the sdist, a wheel built from it, the wheel and sdist content tests, selftest() from the wheel in a clean
   # venv, and the build-hook tests (pure-wheel fallback, FOLDMATCH_REQUIRE_NATIVE, editable build, platform tag).

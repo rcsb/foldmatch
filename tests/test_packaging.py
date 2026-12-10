@@ -343,6 +343,11 @@ def test_sdist_contents(sdist):
                     "tests/blosum62_reference.py", "tests/test_packaging.py", "src/foldmatch/structural/native.py",
                     "src/foldmatch/_native/fmstruct/VENDORED.md", "tests/test_fmstruct.py", "tests/fmstruct_cases.py",
                     "tests/data/fmstruct_goldens.npz"]
+        # the assembly path's engine (the structural kernels' Python callers) and its goldens test (kernel CI jobs)
+        required += [f"src/foldmatch/structural/{name}.py" for name in ("assembly", "outcome", "failures", "stepone",
+                                                                         "cells", "mapper", "polish", "tmscore")]
+        required += ["tests/test_structure_assembly_engine.py", "tests/structure_assembly_cases.py",
+                     "tests/data/structure_assembly_goldens.npz", "tests/structure_fakes.py"]
         required += [p.relative_to(ROOT).as_posix() for p in sorted((ROOT / "tests/resources/esm_codes").rglob("*"))
                      if p.is_file()]
         missing = [r for r in required if r not in files]

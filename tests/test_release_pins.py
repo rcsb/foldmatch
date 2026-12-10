@@ -212,6 +212,36 @@ class DependencyPinsTest(unittest.TestCase):
         from foldmatch.cli import search
         self.assertIn(f"faiss-cpu=={search._FAISS_CPU_PIN}", self.dependencies)
 
+    def test_scipy_is_pinned_alike_in_the_lock_and_the_ci_jobs(self):
+        """P11 step 5 (F4): scipy (the assembly path's Stage A, whose bits the exact goldens pin) is scipy==1.18.1 in
+        pyproject.toml, uv.lock (the locked package and foldmatch's own specifier) and every pip line of the CI
+        workflow that installs it, the two kernel jobs (which run the assembly engine tests) included."""
+        import tomllib
+        root = _PACKAGE.parent.parent
+        lock, workflow = root / "uv.lock", root / ".github" / "workflows" / "publish.yaml"
+        for path in (lock, workflow):
+            if not path.is_file():
+                self.skipTest(f"no {path.relative_to(root)} next to pyproject.toml: not a git checkout")
+        self.assertIn("scipy==1.18.1", self.dependencies)
+        self.assertFalse([r for r in self.dependencies if r.startswith("scipy") and r != "scipy==1.18.1"])
+
+        packages = tomllib.loads(lock.read_text())["package"]
+        self.assertEqual([p["version"] for p in packages if p["name"] == "scipy"], ["1.18.1"])
+        (foldmatch_entry,) = [p for p in packages if p["name"] == "foldmatch"]
+        self.assertEqual([d.get("specifier") for d in foldmatch_entry["metadata"]["requires-dist"]
+                          if d["name"] == "scipy"], ["==1.18.1"])
+
+        text = workflow.read_text()
+        code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+        self.assertEqual(sorted(set(re.findall(r"\bscipy\b[^\s\"']*", code))), ["scipy==1.18.1"])
+        starts = [(m.group(1), m.start()) for m in re.finditer(r"^  ([A-Za-z0-9_-]+):[ \t]*$", text, re.M)]
+        jobs = {name: text[at:end] for (name, at), (_n, end) in zip(starts, starts[1:] + [("", len(text))])}
+        for job in ("kernel", "kernel-sanitize"):
+            with self.subTest(job=job):
+                pip = [line for line in jobs[job].splitlines() if "pip install" in line]
+                self.assertTrue(pip and all("scipy==1.18.1" in line for line in pip), pip)
+                self.assertIn("tests/test_structure_assembly_engine.py", jobs[job])
+
 
 class _NotAWeight:
     pass
