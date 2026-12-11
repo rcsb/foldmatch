@@ -1124,7 +1124,8 @@ class PublicNamesTest(unittest.TestCase):
     def test_blas_limited_is_about_numpys_blas(self):
         """``blas_limited`` is True only when threadpoolctl lists numpy's own BLAS: another library's does not
         count (here: Accelerate for numpy, an OpenBLAS of FAISS's)."""
-        threadpoolctl = pytest.importorskip("threadpoolctl")
+        pytest.importorskip("threadpoolctl")
+        from foldmatch.utils import threadpools
         np_dir = os.path.dirname(os.path.realpath(np.__file__))
         foreign = dict(user_api="blas", internal_api="openblas", num_threads=8, version="0.3.27",
                        filepath="/opt/elsewhere/faiss/lib/libopenblas.so.0")
@@ -1143,7 +1144,7 @@ class PublicNamesTest(unittest.TestCase):
         for blas, infos, want in cases:
             with self.subTest(blas=blas, libs=[i["filepath"] for i in infos]), \
                     mock.patch.object(ca, "_numpy_blas", return_value=blas), \
-                    mock.patch.object(threadpoolctl, "threadpool_info", return_value=infos):
+                    mock.patch.object(threadpools, "info", return_value=infos):  # the listing, fork-safe
                 ca._numpy_blas_limited.cache_clear()
                 self.assertIs(ca._numpy_blas_limited(), want)
                 self.assertIs(ca._provenance(SYSTEM, swkern.load()).blas_limited, want)

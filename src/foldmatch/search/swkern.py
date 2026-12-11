@@ -1081,12 +1081,11 @@ def blas_info() -> Dict[str, object]:
         info["blas"] = {k: blas.get(k) for k in ("name", "version", "openblas configuration") if k in blas}
     except Exception as e:                                              # pragma: no cover - numpy < 1.26
         info["blas"] = f"unavailable ({e})"
-    try:
-        import threadpoolctl
+    from foldmatch.utils import threadpools
+    listing = threadpools.controller()          # safe in a forked child (foldmatch.utils.threadpools)
+    if listing is not None:
         info["threadpools"] = [{k: d.get(k) for k in ("internal_api", "version", "num_threads", "architecture")}
-                               for d in threadpoolctl.threadpool_info() if d.get("user_api") == "blas"]
-    except ImportError:
-        pass
+                               for d in listing.info() if d.get("user_api") == "blas"]
     return info
 
 
