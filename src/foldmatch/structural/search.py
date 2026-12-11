@@ -152,8 +152,9 @@ def rerank_chains(queries: Mapping[str, ChainQuery], results: Mapping[str, Tuple
             failed.extend((qid, h.target) for h in hits if h.status == "error")
             out[qid] = sorted(_filtered(hits, min_tm, skipped=True), key=_order)
     if n_skipped:
+        where = "listed after the scored hits" if min_tm is None else "dropped by min_tm"
         logger.warning(f"{n_skipped} pair(s) were too large for the code alignment kernel and have no structural "
-                       f"score (empty tm, qtm, ttm and n_aligned; listed after the scored hits)")
+                       f"score (empty tm, qtm, ttm and n_aligned; {where})")
     _warn_failed(failed, total)
     return out
 

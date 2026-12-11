@@ -13,6 +13,13 @@ class StructureFormat(str, Enum):
     mmcif = "mmcif"
     bciff = "binarycif"
 
+
+def default_structure_extension(structure_format) -> str:
+    """The file extension ``build structures`` and ``query structures`` look for when ``--file-extension`` is not
+    given: ``.pdb``, ``.cif`` or ``.bcif`` (uncompressed; a file's stem is its id)."""
+    return {StructureFormat.mmcif: ".cif", StructureFormat.bciff: ".bcif"}.get(StructureFormat(structure_format),
+                                                                                ".pdb")
+
 class Granularity(str, Enum):
     chain = "chain"
     assembly = "assembly"

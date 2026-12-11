@@ -9,6 +9,7 @@ from foldmatch.inference.assembly_complete_inference import predict as assembly_
 from foldmatch.inference.chain_complete_inference import predict as chain_predict
 from foldmatch.types.api_types import (
     StructureFormat,
+    default_structure_extension,
     SrcLocation,
     OutFormat,
     Accelerator,
@@ -89,7 +90,7 @@ class EmbeddingComputer:
         :func:`foldmatch.structural.store.iter_structure_records`. Returns once every rank has left the pass, so rank 0
         may read the shards."""
         if file_extension is None:
-            file_extension = '.cif' if structure_format == StructureFormat.mmcif else '.pdb'
+            file_extension = default_structure_extension(structure_format)
 
         structure_folder = Path(structure_folder)
         if not structure_folder.exists():

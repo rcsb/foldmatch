@@ -279,7 +279,12 @@ class RerankTest(unittest.TestCase):
         self.assertIn("12 of 13 pair(s) failed and were scored 0 (status error): "
                       + ", ".join(f"q / t{k}" for k in range(10)) + ", ...", text)
         self.assertIn("1 pair(s) were too large for the code alignment kernel and have no structural score (empty "
-                      "tm, qtm, ttm and n_aligned; listed after the scored hits)", text)   # today's text (DESIGN §2.6)
+                      "tm, qtm, ttm and n_aligned; dropped by min_tm)", text)      # min_tm drops the skipped rows
+        hits = [StructureHit("b", 0.9, 0.5, 0.6, 50), StructureHit("s", 0.5, math.nan, math.nan, 0, "skipped")]
+        with self.assertLogs("foldmatch.structural.search", logging.WARNING) as logs:
+            out, _, _ = self._rerank(hits)
+        self.assertEqual([h.target for h in out["q"]], ["b", "s"])
+        self.assertIn("(empty tm, qtm, ttm and n_aligned; listed after the scored hits)", "\n".join(logs.output))
 
     def test_a_target_record_failure(self):
         hits = [StructureHit("b", 0.9, 0.5, 0.6, 50), StructureHit("x", 0.8, 0.0, 0.0, 0)]
@@ -597,6 +602,31 @@ class CliTest(unittest.TestCase):
             self.assertEqual(r.exit_code, 1, r.output)
             self.assertIn("--structure-store", str(r.exception))
             self.assertFalse(out.exists())
+
+    def test_native_kernels_refused_before_esm3(self):
+        """A missing or stale native kernel (a pure-Python install) is refused before ESM3, with its message."""
+        from foldmatch.structural import native
+        with patch("foldmatch.foldmatch.get_residue_model", Mock(side_effect=AssertionError("ESM3 was loaded"))), \
+                patch("foldmatch.structural.native.load", Mock(side_effect=native.FmstructError("rebuild it"))):
+            for command in ("structure", "structures"):
+                with self.subTest(command=command):
+                    r, out = self._query(command, "--scoring", "structure")
+                    self.assertEqual(r.exit_code, 1, r.output)
+                    self.assertIn("native kernels", str(r.exception))
+                    self.assertIn("rebuild it", str(r.exception))
+                    self.assertFalse(out.exists())
+
+
+def test_default_structure_extension_by_format(tmp_path):
+    """--file-extension left out: .pdb, .cif or .bcif by --structure-format (binarycif looked for .pdb before)."""
+    from foldmatch.cli.search import _query_structure_files
+    from foldmatch.types.api_types import StructureFormat, default_structure_extension
+    assert [default_structure_extension(f) for f in ("pdb", "mmcif", "binarycif")] == [".pdb", ".cif", ".bcif"]
+    for name in ("a.bcif", "b.cif", "c.pdb"):
+        (tmp_path / name).write_bytes(b"")
+    for fmt, want in ((StructureFormat.bciff, "a.bcif"), (StructureFormat.mmcif, "b.cif"),
+                      (StructureFormat.pdb, "c.pdb")):
+        assert [p.name for p in _query_structure_files(tmp_path, fmt, None)] == [want]
 
 
 class RealEsm3Test(unittest.TestCase):

@@ -32,6 +32,7 @@ from foldmatch.search.output import (
 )
 from foldmatch.types.api_types import (
     StructureFormat,
+    default_structure_extension,
     Accelerator,
     ClusterMethod,
     EdgeRule,
@@ -1311,7 +1312,7 @@ def _no_query_message(granularity: Granularity, *, chain_id: Optional[str] = Non
 def _query_structure_files(folder: Path, structure_format: StructureFormat, file_extension: Optional[str]):
     """The query files of ``query structures``, sorted; none, or two with one stem (one query id), is refused."""
     if file_extension is None:
-        file_extension = '.cif' if structure_format == StructureFormat.mmcif else '.pdb'
+        file_extension = default_structure_extension(structure_format)
     files = sorted(p for p in Path(folder).glob(f"*{file_extension}") if p.is_file())
     if not files:
         raise RefusalError(f"No structure files found with extension {file_extension} in {folder}")
@@ -1338,10 +1339,27 @@ def _open_structure_store(db_path: str, granularity):
     return store
 
 
+def _check_structural_kernels() -> None:
+    """The native kernels of the structural Stage 2 (the Smith-Waterman kernel and ``_fmstruct``), loaded before ESM3
+    as under the BLOSUM62 Stage 2 (:func:`_check_blosum62_kernel`): a library that is missing (an install built
+    without a C compiler), stale or of another ABI is a :class:`RefusalError` (exit status 1) whose message gives the
+    rebuild command."""
+    from foldmatch.search import swkern
+    from foldmatch.structural import native
+    try:
+        swkern.load()
+        native.load()
+    except (swkern.KernelError, native.FmstructError) as exc:
+        raise RefusalError(f"the structural search (--scoring structure) needs FoldMatch's native kernels, which "
+                           f"cannot be used here: {exc}") from exc
+
+
 def _structure_query_computer(store, *, min_res: int, max_res: Optional[int], accelerator):
-    """The query side of the structural Stage 2 for ``store``'s system (its bundle refused before ESM3 is loaded)."""
+    """The query side of the structural Stage 2 for ``store``'s system (its bundle and the native kernels refused
+    before ESM3 is loaded)."""
     from foldmatch.structural.search import StructureQueryComputer
     with _refusals():
+        _check_structural_kernels()
         return StructureQueryComputer(store.check_compatible(), min_res=min_res, max_res=max_res,
                                       accelerator=accelerator)
 

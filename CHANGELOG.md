@@ -141,17 +141,17 @@ While the major version is `0`, breaking changes are released in a minor bump.
   `esm-codes-s8`, revision `9983625e`); it is downloaded once and its files'
   sha256 checked. On several nodes, or under srun or torchrun, run
   `download-models` first.
-- **A second native library, `_fmstruct`**: the structural kernels
-  (TM-score search, bounded TM-score and refinement, chain mapping), built
-  at install with the Smith-Waterman kernel by the same C compiler and
-  shipped in the wheels. In a source checkout, `python -m
-  foldmatch._native.build` builds both (`--no-fmstruct` skips it). If
-  either library fails to compile, the install falls back to the
-  pure-Python package, as before, where no Stage 2 runs (`--scoring
-  structure` included); `FOLDMATCH_REQUIRE_NATIVE=1` makes that an error.
-  A missing or stale `_fmstruct` stops a structural search when its scoring
-  starts, after the embedding search, with an error that gives the command
-  that rebuilds or reinstalls it.
+- **A second native library, `_fmstruct`**: the structural kernels (TM-score
+  search, bounded TM-score and refinement, chain mapping), built at install
+  with the Smith-Waterman kernel by the same C compiler and shipped in the
+  wheels. In a source checkout, `python -m foldmatch._native.build` builds
+  both (`--no-fmstruct` skips it). If either library fails to compile, the
+  install falls back to the pure-Python package, as before, where no Stage 2
+  runs; `FOLDMATCH_REQUIRE_NATIVE=1` makes that an error. A missing or stale
+  library refuses `--scoring structure` before ESM3 is loaded (exit status 1),
+  with the command that rebuilds or reinstalls it. Parts of the kernels are
+  ports of US-align code: its notice, references and license ship with them
+  (`LICENSE-USalign.txt`).
 - **Library API of the structural search**, in `foldmatch.structural` (the
   package imports nothing; import the module you need): `chain`
   (`ChainQuery`, `ChainTarget`, `ChainSide`, `query_encodings`,
@@ -235,6 +235,11 @@ While the major version is `0`, breaking changes are released in a minor bump.
 
 ### Fixed
 
+- **`fm-search build structures --structure-format binarycif` without
+  `--file-extension` reads `.bcif` files.** It looked for `.pdb` files before,
+  so a folder of BinaryCIF files was refused (or its `.pdb` files were read as
+  BinaryCIF). `query structures` uses the same defaults: `.pdb`, `.cif` or
+  `.bcif`.
 - **Forked workers no longer crash in FoldMatch's one-thread BLAS limit**
   (Linux with libffi 3.5 or later, such as conda-forge's 3.5.2 and 3.7.0).
   FoldMatch limits BLAS to one thread through threadpoolctl around an

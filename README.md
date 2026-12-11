@@ -57,10 +57,11 @@ pip install -e .
 - SciPy 1.18.1 (the structural Stage 2 of assemblies)
 - PyTorch with CUDA support (recommended for GPU acceleration)
 - A C compiler (GCC 12 or later, or Clang 14 or later) when FoldMatch is built from source (an install from the
-  sdist, `pip install -e .`): it compiles the native Smith-Waterman kernel of the sequence search's Stage 2. The
-  platform wheels (Linux x86_64 and aarch64, macOS arm64 and x86_64) include it. Without a compiler the install
-  still succeeds, with a warning, as a pure-Python package in which Stage 2 refuses to run and prints the reinstall
-  command; everything else works.
+  sdist, `pip install -e .`): it compiles two native libraries, the Smith-Waterman kernel of the sequence search's
+  Stage 2 and `_fmstruct`, the kernels of the structural search (`--scoring structure`). The platform wheels (Linux
+  x86_64 and aarch64, macOS arm64 and x86_64) include both. Without a compiler the install still succeeds, with a
+  warning, as a pure-Python package in which the sequence Stage 2 and the structural search refuse to run, before
+  ESM3 is loaded, and print the reinstall command; everything else works.
 
 **Optional Dependencies:**
 
@@ -852,3 +853,5 @@ Segura, J., et al. (2026). *Multi-scale structural similarity embedding search a
 ## License
 
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+
+The structural kernels in `src/foldmatch/_native/fmstruct` include ports of [US-align](https://github.com/pylelab/USalign) code; its notice, references and license are in [`LICENSE-USalign.txt`](src/foldmatch/_native/fmstruct/LICENSE-USalign.txt), which ships with them.
