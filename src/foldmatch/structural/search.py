@@ -179,7 +179,9 @@ def rerank_assemblies(queries: Mapping[str, "AssemblyRecord"],
     from foldmatch.structural import native
     from foldmatch.structural.assembly import AssemblyRecord, score_assemblies
     from foldmatch.structural.failures import check_on_error, pair_failed
+    from foldmatch.structural.outcome import check_time_limit
     mode = check_on_error(on_error)
+    time_limit = check_time_limit(time_limit)               # a ValueError before any store read or pair
     kern, lib = swkern.load(), native.load()
     out: Dict[str, List[AssemblyStructureHit]] = {}
     total = n_timeout = n_empty = n_sw_skipped = n_sw_skipped_pairs = 0

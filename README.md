@@ -803,7 +803,7 @@ After installation, run the test suite:
 pytest
 ```
 
-`tests/test_structure_assembly_engine.py` compares the assembly path with goldens scored by the research engine. It compares them bit for bit only on Linux x86-64 with the goldens' numpy, scipy and numpy BLAS build; elsewhere it compares the discrete fields exactly and the scores within a tolerance.
+`tests/test_structure_assembly_engine.py` compares the assembly path with goldens scored by the research engine. It compares them bit for bit only on Linux x86-64 with the goldens' numpy, scipy and numpy BLAS build and numpy SIMD extensions (AVX2 and FMA3, no AVX-512); elsewhere it compares the discrete fields exactly and the scores within a tolerance.
 
 ### macOS notes
 

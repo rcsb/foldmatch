@@ -407,6 +407,21 @@ class RerankAssembliesTest(_Fixture):
             with self.assertRaisesRegex(ValueError, "on_error"):
                 rerank_assemblies(self.queries, self.results("1acb-1"), self.store, SYSTEM, on_error="ignore")
 
+    def test_time_limit_is_checked_before_any_pair(self):
+        # DESIGN §2.9: a bad time_limit is a ValueError before any pair, the store read and record builds included
+        store = Mock(get=Mock(side_effect=AssertionError("store read")))
+        for mode in ("raise", "warn"):
+            for bad in (-1, float("nan"), "x"):
+                with self.subTest(mode=mode, time_limit=bad), \
+                        patch.object(stepone, "step_one", side_effect=AssertionError("scored")), \
+                        patch.object(AssemblyRecord, "from_records", side_effect=AssertionError("record built")), \
+                        self.assertRaisesRegex(ValueError, "time_limit"):
+                    rerank_assemblies(self.queries, self.results("1acb-1"), store, SYSTEM, on_error=mode,
+                                      time_limit=bad)
+        with self.assertRaisesRegex(ValueError, "time_limit"):
+            rerank_assemblies({}, {}, store, SYSTEM, time_limit=-1)
+        store.get.assert_not_called()
+
     def test_a_target_record_failure(self):
         import dataclasses
         real = self.store.get

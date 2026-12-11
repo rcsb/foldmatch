@@ -1227,11 +1227,16 @@ def query_database_from_structures(
             computer = _structure_query_computer(store, min_res=min_res, max_res=max_res, accelerator=accelerator)
             # assembly: each file's whole-file query <stem>-0
             compute = (computer.assembly_queries if granularity is Granularity.assembly else computer.chain_queries)
+
+            def compute_one(path):
+                ids, vectors, file_queries = compute(path, structure_format)
+                if not ids:                                 # no chain to embed: skipped with a warning by _each
+                    raise RefusalError(_no_query_message(granularity))
+                return ids, vectors, file_queries
             batches, queries = [], {}
-            for ids, vectors, file_queries in _each(lambda p: compute(p, structure_format)):
-                if ids:
-                    batches.append((ids, vectors))
-                    queries.update(file_queries)
+            for ids, vectors, file_queries in _each(compute_one):
+                batches.append((ids, vectors))
+                queries.update(file_queries)
             _structural_search(store, db_path, batches, queries, granularity=granularity, top_k=top_k,
                                min_tm=min_tm, on_error=on_error, use_gpu_index=use_gpu_index, nprobe=nprobe,
                                output_file=output_file, format_mode=format_mode)

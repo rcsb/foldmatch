@@ -373,6 +373,17 @@ class UnusableQueryCliTest(_Databases):
         self.assertIn(f"{self.no_ca.name}: skipped", _text(r))
 
 
+    def test_x21_file_without_a_chain_to_embed_is_skipped_with_a_warning(self):
+        # --min-res 200 keeps 1acb's chain A (241 residues) and no chain of 2uzi (104, 114, 166)
+        for granularity, run, kept in (("assembly", self._asm, {"1acb-0"}), ("chain", self._chain, {"1acb.A"})):
+            with self.subTest(granularity=granularity):
+                r, out = run("structures", "--min-res", "200")
+                self.assertEqual(r.exit_code, 0, r.output)
+                self.assertEqual({row[0] for row in _read(out)[1:]}, kept)
+                self.assertIn("2uzi.cif: skipped (No valid chains found in query structure)", _text(r))
+                self.assertIn("1 of 2 structure file(s) were skipped", _text(r))
+
+
 class OnPairErrorCliTest(_Databases):
     """--on-pair-error on both paths and both commands; the failing target is ``BAD[path]``."""
 
