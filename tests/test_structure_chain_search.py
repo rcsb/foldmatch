@@ -301,6 +301,9 @@ class RerankTest(unittest.TestCase):
         store.get.side_effect = KeyError("x")
         with self.assertRaises(KeyError):
             rerank_chains({"q": None}, {"q": (["x"], [0.5])}, store, SYSTEM, on_error="warn")
+        store.get.side_effect = lambda ids: {}                # a store that leaves out an id: not a pair's
+        with self.assertRaises(KeyError):
+            rerank_chains({"q": None}, {"q": (["x"], [0.5])}, store, SYSTEM, on_error="warn")
 
     def test_on_error_is_checked(self):
         with self.assertRaisesRegex(ValueError, "on_error"):
@@ -365,6 +368,26 @@ class ChainFailureTest(unittest.TestCase):
             self.assertEqual(len(logs.output), 1)
             self.assertIn(f"pair {q} / {t} failed in code alignment (chains {qc} vs {tc}): RuntimeError: kernel "
                           f"failure; scored 0 (status error)", logs.output[0])
+
+    def test_a_chunk_failure_no_pair_explains_is_logged(self):
+        """A chunked call that fails while every target aligns alone: rows as unchunked, one WARNING, any mode."""
+        want = score_chains(self.query, self.three, SYSTEM)
+        real = swkern.align
+
+        def align(qp, codes, st, params, **kw):
+            if len(np.asarray(st)) > 1:
+                raise MemoryError("batch too big")
+            return real(qp, codes, st, params, **kw)
+        for mode in ("raise", "warn"):
+            with self.subTest(on_error=mode), patch("foldmatch.search.swkern.align", side_effect=align), \
+                    self.assertLogs("foldmatch.structural", logging.WARNING) as logs:
+                got = score_chains(self.query, self.three, SYSTEM, on_error=mode)
+            self.assertEqual(got.status.tolist(), ["ok"] * 3)
+            for field in ("qtm", "ttm", "n_aligned", "sw_score"):
+                self.assertEqual(getattr(got, field).tobytes(), getattr(want, field).tobytes(), field)
+            self.assertEqual(len(logs.output), 1)
+            self.assertIn(f"code alignment of 3 target(s) of query {self.query.id} failed as one call (MemoryError: "
+                          f"batch too big); each aligned alone", logs.output[0])
 
     def test_raise_is_an_internal_error_not_a_refusal(self):
         with self._failing_align(2), self.assertRaises(PairScoringError) as cm:

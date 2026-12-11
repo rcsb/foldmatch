@@ -223,7 +223,8 @@ def score_chains(query: ChainQuery, targets: Sequence[ChainTarget], system, *, k
     raises :class:`~foldmatch.errors.PairScoringError` naming the pair and the stage (``"code alignment"``,
     ``"TM-score"``); ``"warn"`` logs one WARNING for the pair and scores it 0 with status ``error``. A chunk of
     targets whose code alignment fails is aligned again one target per call, so the failure is the pair's that fails
-    alone, and every other pair's bits are those of the chunked call. Only ``Exception`` is handled: KeyboardInterrupt
+    alone, and every other pair's bits are those of the chunked call (a chunk whose targets all align alone logs one
+    WARNING with the chunk's exception). Only ``Exception`` is handled: KeyboardInterrupt
     and SystemExit propagate. The query's kernel prep is not a pair's: query encodings it refuses (NaN or Inf) raise
     :class:`~foldmatch.errors.InternalError`. No summary is logged (the rerank's). Another ``on_error`` is a
     ``ValueError``.
@@ -239,7 +240,7 @@ def score_chains(query: ChainQuery, targets: Sequence[ChainTarget], system, *, k
 
 def _score_chains(query, targets, system, kernel, library, chunk, on_error) -> ChainScores:
     from foldmatch.search import swkern
-    from foldmatch.structural.failures import pair_failed
+    from foldmatch.structural.failures import logger, pair_failed
     kern = kernel or swkern.load()
     lib = library or native.load()
     params = system.setting_chain.params()
@@ -287,15 +288,21 @@ def _score_chains(query, targets, system, kernel, library, chunk, on_error) -> C
         js = np.arange(c0, min(n, c0 + chunk))
         try:
             r = swkern.align(qp, codes, starts[js], params, lengths=lens[js], kernel=kern)
-        except Exception:  # noqa: BLE001 -- a chunk's failure: each of its pairs alone says whose it is
+        except Exception as chunk_exc:  # noqa: BLE001 -- a chunk's failure: each of its pairs alone says whose it is
+            n_failed = 0
             for j in js.tolist():
                 one = np.array([j])
                 try:
                     r1 = swkern.align(qp, codes, starts[one], params, lengths=lens[one], kernel=kern)
                 except Exception as e:  # noqa: BLE001
+                    n_failed += 1
                     failed(j, e, "code alignment")
                     continue
                 scored(j, r1, 0)
+            if not n_failed:                                # no pair to blame: the chunk's failure is still said
+                logger.warning(f"structural Stage 2: code alignment of {len(js)} target(s) of query {query.id} "
+                               f"failed as one call ({type(chunk_exc).__name__}: {chunk_exc}); each aligned alone")
+                logger.debug("structural Stage 2: traceback of the failed chunk", exc_info=chunk_exc)
             continue
         for k, j in enumerate(js.tolist()):
             scored(j, r, k)

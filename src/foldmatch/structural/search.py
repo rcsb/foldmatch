@@ -137,8 +137,9 @@ def rerank_chains(queries: Mapping[str, ChainQuery], results: Mapping[str, Tuple
             rows: List[Optional[tuple]] = [None] * len(tids)
             built: List[Tuple[int, ChainTarget]] = []
             for k, t in enumerate(tids):
+                rec = records[t]                            # an id the store left out: a store fault, raised
                 try:
-                    built.append((k, ChainTarget.from_records(t, records[t])))
+                    built.append((k, ChainTarget.from_records(t, rec)))
                 except Exception as e:  # noqa: BLE001 -- the pair's failure; not BaseException
                     rows[k] = (0.0, 0.0, 0, "error", pair_failed(e, mode, query=qid, target=t,
                                                                   stage="target record"))
@@ -191,8 +192,9 @@ def rerank_assemblies(queries: Mapping[str, "AssemblyRecord"],
             rows: List[Optional[tuple]] = [None] * len(tids)
             built: List[Tuple[int, AssemblyRecord]] = []
             for k, t in enumerate(tids):
+                rec = records[t]                            # an id the store left out: a store fault, raised
                 try:
-                    built.append((k, AssemblyRecord.from_records(t, records[t], library=lib)))
+                    built.append((k, AssemblyRecord.from_records(t, rec, library=lib)))
                 except Exception as e:  # noqa: BLE001 -- the pair's failure; not BaseException
                     rows[k] = (0.0, 0.0, 0, 0, "error", pair_failed(e, mode, query=qid, target=t,
                                                                      stage="target record"))

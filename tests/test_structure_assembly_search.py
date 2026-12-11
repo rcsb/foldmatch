@@ -433,6 +433,10 @@ class RerankAssembliesTest(_Fixture):
         with self.assertRaises(KeyError):
             rerank_assemblies(self.queries, self.results("1acb-1", ["1acb-1", "nope-0"]), self.store, SYSTEM,
                               on_error="warn")
+        real = self.store.get
+        store = Mock(get=Mock(side_effect=lambda ids: {i: r for i, r in real(ids).items() if i != "1acb_noasm-0"}))
+        with self.assertRaises(KeyError):                       # a store that leaves out an id: not a pair's
+            rerank_assemblies(self.queries, self.results("1acb-1"), store, SYSTEM, on_error="warn")
 
     def test_time_limit_zero(self):
         with self.assertLogs("foldmatch.structural", logging.WARNING) as logs:

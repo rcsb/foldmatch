@@ -256,9 +256,19 @@ class AssemblyQueryCliTest(_Databases):
         self._check_rows(_read(out)[1:], qid, want)
 
     def test_q1_top_k_and_min_tm(self):
-        r, out = self._asm("structure", "--top-k", "2")
+        r, out = self._asm("structure")
         self.assertEqual(r.exit_code, 0, r.output)
-        self.assertEqual(len(_read(out)) - 1, 2)
+        emb = {row[1]: float(row[2]) for row in _read(out)[1:]}
+        top3 = sorted(emb, key=lambda t: -emb[t])[:3]
+        self.assertGreater(min(emb[t] for t in top3), max(v for t, v in emb.items() if t not in top3))
+        r, out = self._asm("structure", "--top-k", "3")                     # the 3 best by embedding score
+        self.assertEqual(r.exit_code, 0, r.output)
+        self.assertEqual(sorted(row[1] for row in _read(out)[1:]), sorted(top3))
+        r, out = self._asm("structure", "--top-k", "2")                     # 2 of them (they tie at the top)
+        self.assertEqual(r.exit_code, 0, r.output)
+        kept = [row[1] for row in _read(out)[1:]]
+        self.assertEqual(len(kept), 2)
+        self.assertLessEqual(set(kept), set(top3))
         self._direct(self.queries / "1acb.cif")
         cut = sorted(self.tm.values())[-2]
         r, out = self._asm("structure", "--min-tm", repr(cut))
