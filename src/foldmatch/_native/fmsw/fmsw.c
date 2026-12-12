@@ -19,6 +19,10 @@
  *   7. ABI and provenance exports (the source sha256 is injected by the build);
  *   8. (P7.2) the vector arrays of the workspace (cb, cd, Sv, P) start on 64-byte boundaries: a layout change only,
  *      the values and the DP golden hash are unchanged.
+ *   9. (P13) speed only, every value, flag and path bit-identical: on x86 the traceback flags of a DP step are packed
+ *      with pack instructions (flags_store16) instead of __builtin_convertvector, which GCC 14 scalarises; on AVX2,
+ *      rowcol_coef4 and interleave_strip move 8 columns / steps per instruction where elements are independent and
+ *      feed the 4-lane row accumulators in the 4-lane order, and the staged rows are transposed step-major.
  * -0 results are canonicalised to +0 (S8).
  */
 #define _POSIX_C_SOURCE 200112L     /* posix_memalign under -std=c11 (swi_alloc) */
@@ -47,7 +51,7 @@
 #endif
 
 /* ------------------------------------------------------------------------------------------------ */
-/* ISA selection (the DP vector width; the rowcol reductions always use 4-lane f4 vectors)            */
+/* ISA selection (the DP vector width; the rowcol reductions always accumulate in 4-lane f4 order)     */
 /* ------------------------------------------------------------------------------------------------ */
 #if !defined(FMSW_GENERIC) && defined(__ARM_NEON)
 #include <arm_neon.h>
@@ -69,6 +73,16 @@ typedef uint8_t vb __attribute__((vector_size(8)));
 static inline vf vmax(vf a, vf b) { return (vf)_mm256_max_ps((__m256)a, (__m256)b); }
 #define SHIFTIN(p, c) __builtin_shufflevector((p), (c), 7, 8, 9, 10, 11, 12, 13, 14)
 #define LANES {0, 1, 2, 3, 4, 5, 6, 7}
+/* the 16 flag bytes of one DP step (lanes 0..7 of f[0], then of f[1]; every value is 0..31, so the saturating packs
+   are exact): packs -> int16 [f0 0-3, f1 0-3 | f0 4-7, f1 4-7], packus of the halves -> bytes in that order, pshufd
+   puts f0 4-7 before f1 0-3. GCC scalarises __builtin_convertvector(vi -> 8 bytes) on AVX2. */
+#define FLAGS16 1
+static inline void flags_store16(uint8_t *p, const vi *f)
+{
+    const __m256i w = _mm256_packs_epi32((__m256i)f[0], (__m256i)f[1]);
+    const __m128i b = _mm_packus_epi16(_mm256_castsi256_si128(w), _mm256_extracti128_si256(w, 1));
+    _mm_storeu_si128((__m128i *)p, _mm_shuffle_epi32(b, _MM_SHUFFLE(3, 1, 2, 0)));
+}
 #elif !defined(FMSW_GENERIC) && (defined(__SSE2__) || defined(__x86_64__))
 #include <immintrin.h>
 #define VL 4
@@ -79,6 +93,14 @@ typedef uint8_t vb __attribute__((vector_size(4)));
 static inline vf vmax(vf a, vf b) { return (vf)_mm_max_ps((__m128)a, (__m128)b); }
 #define SHIFTIN(p, c) __builtin_shufflevector((p), (c), 3, 4, 5, 6)
 #define LANES {0, 1, 2, 3}
+/* the 16 flag bytes of one DP step from f[0..3] (values 0..31: the saturating packs are exact) */
+#define FLAGS16 1
+static inline void flags_store16(uint8_t *p, const vi *f)
+{
+    const __m128i lo = _mm_packs_epi32((__m128i)f[0], (__m128i)f[1]);
+    const __m128i hi = _mm_packs_epi32((__m128i)f[2], (__m128i)f[3]);
+    _mm_storeu_si128((__m128i *)p, _mm_packus_epi16(lo, hi));
+}
 #else                                           /* -DFMSW_GENERIC, or no known vector ISA: vector extensions only */
 #define VL 4
 #define ISA_NAME "generic"
@@ -91,6 +113,9 @@ static inline vf vmax(vf a, vf b) { vi m = (vi)(a > b); return (vf)(((vi)a & m) 
 #define LANES {0, 1, 2, 3}
 #endif
 #define NVEC (WS / VL)
+#ifndef FLAGS16
+#define FLAGS16 0
+#endif
 
 typedef float f4 __attribute__((vector_size(16)));
 static inline vf vload(const float *p) { vf v; memcpy(&v, p, sizeof(vf)); return v; }
@@ -100,6 +125,17 @@ static inline f4 ld4(const float *p) { f4 v; memcpy(&v, p, 16); return v; }
 static inline void st4(float *p, f4 v) { memcpy(p, &v, 16); }
 static inline f4 bc4(float x) { f4 z = {0, 0, 0, 0}; return z + x; }
 static inline float hsum4(f4 v) { float s = 0.0f; s += v[0]; s += v[1]; s += v[2]; s += v[3]; return s; }
+#if VL == 8
+/* AVX2: rowcol_coef4 and interleave_strip move 8 columns (steps) per instruction where every element is independent
+   (column sums, the z map, the transposes) and feed the 4-lane row accumulators the low then the high half, in the
+   order of the 4-lane loop: every float operation, and so every bit, is the 4-lane code's */
+typedef float f8 __attribute__((vector_size(32)));
+static inline f8 ld8(const float *p) { f8 v; memcpy(&v, p, 32); return v; }
+static inline void st8(float *p, f8 v) { memcpy(p, &v, 32); }
+static inline f8 bc8(float x) { f8 z = {0}; return z + x; }
+static inline f4 lo4(f8 v) { return __builtin_shufflevector(v, v, 0, 1, 2, 3); }
+static inline f4 hi4(f8 v) { return __builtin_shufflevector(v, v, 4, 5, 6, 7); }
+#endif
 
 /* ------------------------------------------------------------------------------------------------ */
 /* provenance and dispatch                                                                           */
@@ -204,6 +240,14 @@ static void rowcol_coef4(const float *sim, int n, int m, int64_t ld, float offse
         const float *s0 = sim + (ptrdiff_t)i * ld, *s1 = s0 + ld, *s2 = s1 + ld, *s3 = s2 + ld;
         f4 a0 = {0}, a1 = {0}, a2 = {0}, a3 = {0};
         int j = 0;
+#if VL == 8
+        for (; j + 8 <= m; j += 8) {
+            const f8 v0 = ld8(s0 + j), v1 = ld8(s1 + j), v2 = ld8(s2 + j), v3 = ld8(s3 + j);
+            a0 += lo4(v0); a1 += lo4(v1); a2 += lo4(v2); a3 += lo4(v3);
+            a0 += hi4(v0); a1 += hi4(v1); a2 += hi4(v2); a3 += hi4(v3);
+            st8(cb + j, ld8(cb + j) + ((v0 + v1) + (v2 + v3)));
+        }
+#endif
         for (; j + 4 <= m; j += 4) {
             f4 v0 = ld4(s0 + j), v1 = ld4(s1 + j), v2 = ld4(s2 + j), v3 = ld4(s3 + j);
             a0 += v0; a1 += v1; a2 += v2; a3 += v3;
@@ -218,6 +262,13 @@ static void rowcol_coef4(const float *sim, int n, int m, int64_t ld, float offse
         const float *s = sim + (ptrdiff_t)i * ld;
         f4 acc = {0};
         int j = 0;
+#if VL == 8
+        for (; j + 8 <= m; j += 8) {
+            const f8 v = ld8(s + j);
+            acc += lo4(v); acc += hi4(v);
+            st8(cb + j, ld8(cb + j) + v);
+        }
+#endif
         for (; j + 4 <= m; j += 4) { f4 v = ld4(s + j); acc += v; st4(cb + j, ld4(cb + j) + v); }
         float r = hsum4(acc);
         for (; j < m; j++) { r += s[j]; cb[j] += s[j]; }
@@ -233,6 +284,19 @@ static void rowcol_coef4(const float *sim, int n, int m, int64_t ld, float offse
         const f4 m0 = bc4(ra[i]), m1 = bc4(ra[i + 1]), m2 = bc4(ra[i + 2]), m3 = bc4(ra[i + 3]);
         f4 a0 = {0}, a1 = {0}, a2 = {0}, a3 = {0};
         int j = 0;
+#if VL == 8
+        const f8 w0 = bc8(ra[i]), w1 = bc8(ra[i + 1]), w2 = bc8(ra[i + 2]), w3 = bc8(ra[i + 3]);
+        for (; j + 8 <= m; j += 8) {
+            const f8 v0 = ld8(s0 + j), v1 = ld8(s1 + j), v2 = ld8(s2 + j), v3 = ld8(s3 + j);
+            const f8 d0 = v0 - w0, d1 = v1 - w1, d2 = v2 - w2, d3 = v3 - w3;
+            const f8 q0 = d0 * d0, q1 = d1 * d1, q2 = d2 * d2, q3 = d3 * d3;
+            a0 += lo4(q0); a1 += lo4(q1); a2 += lo4(q2); a3 += lo4(q3);
+            a0 += hi4(q0); a1 += hi4(q1); a2 += hi4(q2); a3 += hi4(q3);
+            const f8 mc = ld8(cb + j);
+            const f8 e0 = v0 - mc, e1 = v1 - mc, e2 = v2 - mc, e3 = v3 - mc;
+            st8(cd + j, ld8(cd + j) + ((e0 * e0 + e1 * e1) + (e2 * e2 + e3 * e3)));
+        }
+#endif
         for (; j + 4 <= m; j += 4) {
             f4 v0 = ld4(s0 + j), v1 = ld4(s1 + j), v2 = ld4(s2 + j), v3 = ld4(s3 + j);
             f4 d0 = v0 - m0, d1 = v1 - m1, d2 = v2 - m2, d3 = v3 - m3;
@@ -256,6 +320,15 @@ static void rowcol_coef4(const float *sim, int n, int m, int64_t ld, float offse
         const f4 vmr = bc4(mr);
         f4 acc = {0};
         int j = 0;
+#if VL == 8
+        const f8 wmr = bc8(mr);
+        for (; j + 8 <= m; j += 8) {
+            const f8 v = ld8(s + j);
+            const f8 dr = v - wmr, dc = v - ld8(cb + j), q = dr * dr;
+            acc += lo4(q); acc += hi4(q);
+            st8(cd + j, ld8(cd + j) + dc * dc);
+        }
+#endif
         for (; j + 4 <= m; j += 4) {
             f4 v = ld4(s + j);
             f4 dr = v - vmr, dc = v - ld4(cb + j);
@@ -397,18 +470,48 @@ static void interleave_strip(const float *S, int n, int m, int64_t ld, int i0,
             const float *s = S + (ptrdiff_t)(i - 1) * ld;
             const float a = ra[i - 1], cc = rc[i - 1];
             const f4 a4 = {a, a, a, a}, c4 = {cc, cc, cc, cc};
+#if VL == 8
+            const f8 a8 = bc8(a), c8 = bc8(cc);
+            for (; c + 8 <= m; c += 8) st8(d + c, ld8(s + c) * (a8 + ld8(cb + c)) - (c8 + ld8(cd + c)));
+#endif
             for (; c + 4 <= m; c += 4) st4(d + c, ld4(s + c) * (a4 + ld4(cb + c)) - (c4 + ld4(cd + c)));
             for (; c < m; c++) d[c] = s[c] * (a + cb[c]) - (cc + cd[c]);
         }
         for (; c < PW - 16; c++) d[c] = BIG_NEG;
     }
+    int t1 = 0;                                     /* the first step of the 4-step loop below */
+#if VL == 8
+    /* steps outer and the four 4-row groups inner, so that each step's 64-byte row of Sv is written whole at once;
+       two 4 x 4 transposes per instruction (steps t1..t1+3 in the low halves, t1+4..t1+7 in the high halves). The
+       same steps as the 4-step loop (t < T rounded up to 4), the same values. */
+    for (; t1 + 4 < T; t1 += 8) {
+        for (int g = 0; g < WS / 4; g++) {
+            const float *p0 = P + (size_t)(4 * g) * PW + 15 - 4 * g + t1;
+            const float *p1 = p0 + PW - 1, *p2 = p1 + PW - 1, *p3 = p2 + PW - 1;
+            float *out = Sv + (size_t)t1 * WS + 4 * g;
+            const f8 R0 = ld8(p0), R1 = ld8(p1), R2 = ld8(p2), R3 = ld8(p3);
+            const f8 a0 = __builtin_shufflevector(R0, R1, 0, 8, 1, 9, 4, 12, 5, 13);
+            const f8 a1 = __builtin_shufflevector(R0, R1, 2, 10, 3, 11, 6, 14, 7, 15);
+            const f8 a2 = __builtin_shufflevector(R2, R3, 0, 8, 1, 9, 4, 12, 5, 13);
+            const f8 a3 = __builtin_shufflevector(R2, R3, 2, 10, 3, 11, 6, 14, 7, 15);
+            const f8 o0 = __builtin_shufflevector(a0, a2, 0, 1, 8, 9, 4, 5, 12, 13);
+            const f8 o1 = __builtin_shufflevector(a0, a2, 2, 3, 10, 11, 6, 7, 14, 15);
+            const f8 o2 = __builtin_shufflevector(a1, a3, 0, 1, 8, 9, 4, 5, 12, 13);
+            const f8 o3 = __builtin_shufflevector(a1, a3, 2, 3, 10, 11, 6, 7, 14, 15);
+            st4(out + 0 * WS, lo4(o0)); st4(out + 4 * WS, hi4(o0));
+            st4(out + 1 * WS, lo4(o1)); st4(out + 5 * WS, hi4(o1));
+            st4(out + 2 * WS, lo4(o2)); st4(out + 6 * WS, hi4(o2));
+            st4(out + 3 * WS, lo4(o3)); st4(out + 7 * WS, hi4(o3));
+        }
+    }
+#endif
     for (int g = 0; g < WS / 4; g++) {
         const float *p0 = P + (size_t)(4 * g + 0) * PW + 15 - (4 * g + 0);
         const float *p1 = P + (size_t)(4 * g + 1) * PW + 15 - (4 * g + 1);
         const float *p2 = P + (size_t)(4 * g + 2) * PW + 15 - (4 * g + 2);
         const float *p3 = P + (size_t)(4 * g + 3) * PW + 15 - (4 * g + 3);
         float *out = Sv + 4 * g;
-        for (int t0 = 0; t0 < T; t0 += 4) {
+        for (int t0 = t1; t0 < T; t0 += 4) {
             const f4 R0 = ld4(p0 + t0), R1 = ld4(p1 + t0), R2 = ld4(p2 + t0), R3 = ld4(p3 + t0);
             const f4 a0 = __builtin_shufflevector(R0, R1, 0, 4, 1, 5), a1 = __builtin_shufflevector(R0, R1, 2, 6, 3, 7);
             const f4 a2 = __builtin_shufflevector(R2, R3, 0, 4, 1, 5), a3 = __builtin_shufflevector(R2, R3, 2, 6, 3, 7);
@@ -451,6 +554,9 @@ float ad_core(const float *S, int n, int m, int64_t ld,
         for (int t = 1; t < T; t++) {
             const float *sv = Sv + (size_t)t * WS;
             const vf hu0 = vbc(Hrow[t]), xu0 = vbc(Xrow[t]);
+#if FLAGS16
+            vi fk[NVEC];                                    /* this step's flags, stored at once below */
+#endif
             for (int k = NVEC - 1; k >= 0; k--) {
                 const vf hup = SHIFTIN(k ? H1[k - 1] : hu0, H1[k]);
                 const vf xup = SHIFTIN(k ? X1[k - 1] : xu0, X1[k]);
@@ -467,8 +573,12 @@ float ad_core(const float *S, int n, int m, int64_t ld,
                 if (tb) {
                     vi f = ((xe > xo) & F_XE) | ((x > mm) & F_VX) | ((v0 <= zero) & F_ST) | ((ye > yo) & F_YE)
                            | ((y > v) & F_HY);
+#if FLAGS16
+                    fk[k] = f;
+#else
                     vb fb = __builtin_convertvector(f, vb);
                     memcpy(fs + (size_t)t * WS + VL * k, &fb, VL);
+#endif
                 }
                 const vi gt = h > lbest[k];
                 lbest[k] = vmax(lbest[k], h);
@@ -476,6 +586,9 @@ float ad_core(const float *S, int n, int m, int64_t ld,
                 tj[k] += 1;
                 H1[k] = h; X1[k] = x; V1[k] = v; Y1[k] = y;
             }
+#if FLAGS16
+            if (tb) flags_store16(fs + (size_t)t * WS, fk);
+#endif
             /* bottom row of the strip -> row above the next strip (index 0 is a dump slot) */
             int jl = t - (WS - 1);
             jl = jl > 0 ? jl : 0;

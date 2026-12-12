@@ -411,13 +411,21 @@ class OnPairErrorCliTest(_Databases):
                 return step_one(pq, target, *args, **kwargs)
             return patch.object(stepone, "step_one", failing)
         from foldmatch.structural import chain
-        score = chain._score
+        score, score_pairs = chain._score, chain._score_pairs
 
         def failing(query, target, *args, **kwargs):
             if target.n_rows == self.bad_rows:
                 raise exc
             return score(query, target, *args, **kwargs)
-        return patch.object(chain, "_score", failing)
+
+        def per_pair(query, sides, *args, **kwargs):      # the bad pairs go to the per-pair code (chain._score)
+            qtm, ttm, n, code = score_pairs(query, sides, *args, **kwargs)
+            code[[k for k, side in enumerate(sides) if side.n_rows == self.bad_rows]] = 1
+            return qtm, ttm, n, code
+        stack = ExitStack()
+        stack.enter_context(patch.object(chain, "_score_pairs", per_pair))
+        stack.enter_context(patch.object(chain, "_score", failing))
+        return stack
 
     def _run(self, path, command, *args):
         return (self._asm if path == "assembly" else self._chain)(command, *args)

@@ -382,6 +382,50 @@ class GoldenHashTest(unittest.TestCase):
                 self.assertEqual(r.s_tb, r.s_f)
             self.assertEqual(_digests(runs, pairs), (GOLDEN_F1_SYNTH_SHA256, swkern.DP_GOLDEN_SYNTH_SHA256), k.info())
 
+    def test_flags_and_coefficients_agree_on_every_build(self):
+        """Every build of this machine writes the same traceback flag bytes (the whole buffer) and the same z
+        coefficients (a_i, c_i, b_j, d_j in the workspace), forward and on the reversed view, on shapes around the
+        AVX2 code's boundaries (8 columns / steps per vector, 4-row groups, the 4-lane tails); the golden hash pins only
+        scores, end cells and paths."""
+        kernels = _kernels()
+        rng = np.random.default_rng(11)
+        p = swkern.DPParams(0.25, 5.0, 0.5)
+
+        def coefficients(ws, n, m):         # ws_layout() for a workspace starting on a 64-byte boundary
+            cb = -(-2 * n // 16) * 16
+            cd = -(-(cb + m) // 16) * 16
+            return np.concatenate([ws[:2 * n], ws[cb:cb + m], ws[cd:cd + m]])
+
+        for n in (1, 3, 4, 5, 15, 16, 17, 33):
+            for m in (1, 3, 4, 7, 8, 9, 12, 15, 16, 17, 23, 24, 25, 40):
+                for ties in (False, True):
+                    sim = swkern.aligned_empty(n * m)
+                    vals = rng.integers(-3, 4, n * m) / 8 if ties else rng.uniform(-1, 1, n * m)
+                    sim[:] = vals.astype(np.float32)
+                    po, mm = np.zeros(1, np.int64), np.array([m], np.int32)
+                    seen = []
+                    for k in kernels:
+                        ws = swkern.aligned_empty(k.ws_floats(n, m)).view(np.uint32)
+                        ws[:] = 0x7FA5A5A5
+                        fl = np.full(k.flag_bytes(n, m), 0xA5, np.uint8)
+                        pb, poff = np.empty(2 * (n + m), np.int32), np.empty(2, np.int64)
+                        sc, ends = np.empty(1, np.float32), np.empty(2, np.int32)
+                        self.assertEqual(k.lib.fmsw_align(
+                            sim.ctypes.data, n, po.ctypes.data, mm.ctypes.data, 1, p.offset, p.gap_open, p.gap_extend,
+                            1, sc.ctypes.data, ends.ctypes.data, pb.ctypes.data, n + m, poff.ctypes.data,
+                            ws.ctypes.data, ws.size, fl.ctypes.data, fl.size), 0)
+                        fwd = coefficients(ws, n, m).copy()
+                        sf, sr = np.empty(1, np.float32), np.empty(1, np.float32)
+                        self.assertEqual(k.lib.fmsw_score_fwd_rev(
+                            sim.ctypes.data, n, po.ctypes.data, mm.ctypes.data, 1, p.offset, p.gap_open, p.gap_extend,
+                            sf.ctypes.data, sr.ctypes.data, ws.ctypes.data, ws.size), 0)
+                        seen.append((k.isa, fl, fwd, coefficients(ws, n, m).copy()))
+                    for isa, fl, fwd, rev in seen[1:]:
+                        with self.subTest(n=n, m=m, ties=ties, builds=(seen[0][0], isa)):
+                            np.testing.assert_array_equal(fl, seen[0][1])
+                            np.testing.assert_array_equal(fwd, seen[0][2])
+                            np.testing.assert_array_equal(rev, seen[0][3])
+
     def test_selftest(self):
         report = swkern.selftest()
         self.assertEqual(report["dp_golden_sha256"], swkern.DP_GOLDEN_SYNTH_SHA256)

@@ -2,7 +2,8 @@
 
 The library holds the research kernels byte for byte (``foldmatch/_native/fmstruct/VENDORED.md``): E0's TM-score
 search (``e0_*``), E1's bounded scorer (``e1b_*``, ``e1_tm_score_bounded``) and polish (``e1p_*``), E1b's TMc
-(``e1b_tmc_*``), the d1_seed mapper's superposition (``d1s_*``) and Stage B's mapper loops (``d1x_*``). :func:`load`
+(``e1b_tmc_*``), the d1_seed mapper's superposition (``d1s_*``) and Stage B's mapper loops (``d1x_*``), plus
+FoldMatch's own chain-path loop over one code-alignment chunk (``fmstruct_chain_pairs``, fmstruct.c). :func:`load`
 returns a :class:`Library` with every function's ``argtypes`` and ``restype`` declared, after checking FoldMatch's ABI
 number, every kernel's version and (in a source checkout or an installed tree that ships the source) that the library
 was built from the source next to it. Coordinates are C-contiguous float64 ``(n, 3)`` arrays; transforms follow the
@@ -21,7 +22,7 @@ from typing import Dict, Iterable, Optional
 from foldmatch import _native
 
 #: The ABI this module declares (``fmstruct_abi()`` of fmstruct.c).
-ABI = 1
+ABI = 2
 #: Kernel versions of the vendored sources (VENDORED.md).
 KERNEL_VERSIONS = {"e0_tm_kernel_version": 4, "e1b_version": 1, "e1p_version": 2, "e1b_tmc_version": 1,
                    "d1s_kernel_version": 1, "d1x_version": 1100}
@@ -30,6 +31,7 @@ _D = C.POINTER(C.c_double)
 _I = C.POINTER(C.c_int)
 _LL = C.POINTER(C.c_longlong)
 _I64 = C.POINTER(C.c_int64)
+_I32 = C.POINTER(C.c_int32)
 _U8 = C.POINTER(C.c_uint8)
 _UC = C.POINTER(C.c_ubyte)
 
@@ -108,6 +110,9 @@ SIGNATURES = {
     "d1x_extend": (C.c_int64, [_PCTX, _D, _D, C.c_double, C.c_int64, C.c_double, _D, _I64, _I64, _I64, _D, _U8,
                                _I64]),
     "d1x_prescore": (C.c_double, [_PCTX, _D, _D, C.c_double, _I64, C.c_int64, _D, _U8, _I64]),
+    # fmstruct.c (FoldMatch's own): the chain path's pairs of one code-alignment chunk (chain._score_pairs)
+    "fmstruct_chain_pairs": (C.c_int, [_I32, C.c_int64, _I64, C.c_int64, _UC, _I64, C.c_int64, _D, C.c_int64, _I64,
+                                       C.c_int64, C.c_int, C.c_int, _D, _D, _UC, C.c_int64, _D, _D, _I64, _I32]),
 }
 
 
@@ -124,24 +129,27 @@ class Library:
                                 f"{_native.rebuild_hint()}") from e
         try:
             lib.fmstruct_abi.restype = C.c_int
-            lib.fmstruct_source_sha256.restype = C.c_char_p
-            lib.fmstruct_compiler.restype = C.c_char_p
-            for name, (res, args) in SIGNATURES.items():
-                fn = getattr(lib, name)
-                fn.restype, fn.argtypes = res, args
+            abi = lib.fmstruct_abi()
+            if abi == ABI:                  # a library of another ABI is refused as such, whatever it exports
+                lib.fmstruct_source_sha256.restype = C.c_char_p
+                lib.fmstruct_compiler.restype = C.c_char_p
+                lib.fmstruct_tm_out_size.restype = C.c_int
+                for name, (res, args) in SIGNATURES.items():
+                    fn = getattr(lib, name)
+                    fn.restype, fn.argtypes = res, args
         except AttributeError as e:
             raise FmstructError(f"{self.path} is not a structural kernel library of this FoldMatch ({e}); "
                                 f"{_native.rebuild_hint()}") from e
-        abi = lib.fmstruct_abi()
         if abi != ABI:
             raise FmstructError(f"{self.path} has ABI {abi}, this FoldMatch declares {ABI}; {_native.rebuild_hint()}")
         for name, want in KERNEL_VERSIONS.items():
             got = getattr(lib, name)()
             if got != want:
                 raise FmstructError(f"{self.path}: {name}() = {got}, expected {want}; {_native.rebuild_hint()}")
-        if lib.e0_tm_out_size() != C.sizeof(TmOut) or lib.e1b_out_size() != C.sizeof(TmOut):
-            raise FmstructError(f"{self.path}: e0_tm_out is {lib.e0_tm_out_size()} bytes, this FoldMatch declares "
-                                f"{C.sizeof(TmOut)}")
+        sizes = (lib.e0_tm_out_size(), lib.e1b_out_size(), lib.fmstruct_tm_out_size())
+        if any(size != C.sizeof(TmOut) for size in sizes):
+            raise FmstructError(f"{self.path}: e0_tm_out is {'/'.join(map(str, sizes))} bytes (e0, e1b, fmstruct.c), "
+                                f"this FoldMatch declares {C.sizeof(TmOut)}")
         self.lib = lib
         self.abi = abi
         self.source_sha256 = lib.fmstruct_source_sha256().decode()

@@ -100,9 +100,12 @@ jobs:
         run: python -m pytest tests/test_swkern.py -rs
 
       # The structural kernels (fmstruct) against the research libraries' outputs: bit for bit on Linux x86-64 (gcc and
-      # clang), to a relative 1e-12 elsewhere (the kernels' libm calls).
+      # clang), to a relative 1e-12 elsewhere (the kernels' libm calls). The chain path's batched per-pair stage
+      # (fmstruct_chain_pairs) against the per-pair code: the module needs only numpy, pytest and foldmatch.
       - name: Structural kernel tests
-        run: python -m pytest tests/test_fmstruct.py -rs
+        run: |
+          python -m pytest tests/test_fmstruct.py -rs
+          python -m pytest tests/test_structure_chain_pairs.py -rs
 
       # The assembly path's engine (P11 step 5) against the research engine's goldens in tolerance mode (the exact test,
       # which needs the goldens' numpy, scipy, numpy BLAS and SIMD on Linux x86-64, is deselected here), with the
@@ -127,7 +130,8 @@ jobs:
   # The kernel test modules against ASan + UBSan builds of the sse2, avx2 and generic libraries (undersized workspaces
   # and bad arguments included) and of the structural kernel library. The sanitizer runtime is preloaded because python itself is not instrumented.
   # The assembly engine tests run under the sanitizers too: they are the first Python callers of the structural
-  # kernels the assembly path adds (d1x_extend in the mapper, e1p_* in the polish, e1b_tmc_batch in step 1).
+  # kernels the assembly path adds (d1x_extend in the mapper, e1p_* in the polish, e1b_tmc_batch in step 1); so do the
+  # chain path's batched per-pair stage tests (fmstruct_chain_pairs reads the paths and sides through raw addresses).
   kernel-sanitize:
     name: kernel-sanitize (ASan + UBSan, gcc)
     runs-on: ubuntu-latest
@@ -163,6 +167,7 @@ jobs:
           export UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1
           python -m pytest tests/test_swkern.py -rs
           python -m pytest tests/test_fmstruct.py -rs
+          python -m pytest tests/test_structure_chain_pairs.py -rs
           python -m pytest tests/test_structure_assembly_engine.py -rs \
             -k "not test_engine_reproduces_the_research_engine_exactly"
 
