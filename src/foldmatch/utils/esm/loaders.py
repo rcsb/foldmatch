@@ -202,9 +202,27 @@ def get_model_tokenizers():
 
 
 def esm_open(device: torch.device | str = "cpu"):
+    """ESM3 with the pinned weights (``ESM_WEIGHTS_FILE``) on ``device``, in :func:`esm_to_device`'s state.
+
+    Lean load: ESM3 is built on the meta device without initialising it (:func:`_meta_build`), the weights file is
+    memory-mapped and its tensors (bfloat16, as stored) become the model's parameters (``load_state_dict(...,
+    assign=True)``, strict); a tensor still on the meta device after that is refused (:func:`_refuse_meta_tensors`).
+    Off CUDA the weights are then cast to float32 once, on ``device``, whatever torch's default dtype (the eager build
+    followed ``torch.get_default_dtype()``); on CUDA they stay bfloat16 and :func:`esm_to_device` moves them, so the
+    GPU never holds the float32 copy (5.2 GiB) the eager build made next to them. Then :func:`esm_to_device`, as for
+    the eager build. No random number is drawn (the eager build's initialisation drew them from torch's generator).
+
+    With torch's default dtype float32 (torch's own default), the state is the eager build's (a randomly initialised
+    float32 ESM3 on ``device``, the weights copied into it, then :func:`esm_to_device`), bit for bit: every parameter
+    comes from the file, whose tensors are all bfloat16, and a bfloat16 value is exact in float32 (and is itself after
+    the CUDA cast back to bfloat16); the only buffers the file does not hold, the rotary frequencies, are recomputed
+    by :func:`esm_to_device` in both; no other buffer holds a tensor (each rotary ``scale`` is ``None``).
+    """
     import torch
     from esm.models.esm3 import ESM3
-    with torch.device(device):
+    device = torch.device(device)
+    weights = data_root() / ESM_WEIGHTS_FILE
+    with _meta_build():
         model = ESM3(
             d_model=1536,
             n_heads=24,
@@ -215,11 +233,120 @@ def esm_open(device: torch.device | str = "cpu"):
             function_decoder_fn=lambda x: x,
             tokenizers=get_model_tokenizers(),
         ).eval()
-    state_dict = torch.load(
-        data_root() / ESM_WEIGHTS_FILE, map_location=device, weights_only=True
-    )
-    model.load_state_dict(state_dict)
+    _assign_weights(model, weights)
+    if device.type != "cuda":  # CPU and MPS run ESM3 in float32 (esm_to_device)
+        model.to(device=device, dtype=torch.float32)
     return esm_to_device(model, device)
+
+
+# In-place initialisers skipped on meta tensors by _meta_build: torch.nn.init's (those that dispatch through
+# __torch_function__ arrive whole) and Tensor's in-place fills and random draws (the other nn.init functions and the
+# modules' own resets call these). Each only writes values, which a meta tensor does not have.
+_META_INIT_SKIPPED = frozenset({
+    "uniform_", "normal_", "trunc_normal_", "constant_", "ones_", "zeros_", "eye_", "dirac_", "xavier_uniform_",
+    "xavier_normal_", "kaiming_uniform_", "kaiming_normal_", "orthogonal_", "sparse_",
+    "fill_", "zero_", "random_", "exponential_", "bernoulli_", "log_normal_", "cauchy_", "geometric_",
+})
+
+
+@contextmanager
+def _meta_build():
+    """Build modules on the meta device (``torch.device("meta")``) without initialising them, in this thread only.
+
+    Every parameter is then an empty meta tensor, to be replaced by :func:`_assign_weights`. Initialising one would
+    write no value: in-place initialisers (``_META_INIT_SKIPPED``) on a meta tensor return it unchanged. Without
+    this, initialising meta tensors (``normal_`` for the embeddings) and computing the rotary frequencies on the meta
+    device run PyTorch's Python meta kernels (``torch._refs``), whose first call imports ``torch._dynamo``,
+    ``torch._inductor`` and sympy (seconds; 6.9 s for sympy alone on a NERSC node), none of which a query imports
+    otherwise (checked for ``fm-search query structure``). For the same reason, and so that the rotary frequencies are
+    real tensors when :func:`_refuse_meta_tensors` checks for meta tensors (without it every load is refused),
+    ``torch.arange`` without a device runs on the CPU: in ESM3 it computes the rotary frequencies (``inv_freq``),
+    non-persistent buffers the weights file does not hold, which are then CPU tensors with the values of an eager CPU
+    build, and which :func:`esm_to_device` recomputes for the model's device.
+
+    A ``TorchFunctionMode``, like ``torch.device`` itself: it acts in the thread that entered it, so modules built
+    meanwhile in other threads are initialised as usual.
+    """
+    import torch
+    from torch.overrides import TorchFunctionMode
+
+    class _SkipInit(TorchFunctionMode):
+        def __torch_function__(self, func, types, args=(), kwargs=None):
+            kwargs = kwargs or {}
+            if getattr(func, "__name__", None) in _META_INIT_SKIPPED:
+                target = args[0] if args else kwargs.get("tensor")
+                if isinstance(target, torch.Tensor) and target.is_meta:
+                    return target
+            elif func is torch.arange and kwargs.get("device") is None:
+                kwargs = {**kwargs, "device": "cpu"}
+            return func(*args, **kwargs)
+
+    with torch.device("meta"), _SkipInit():
+        yield
+
+
+def _assign_weights(model, weights):
+    """Make the tensors of the weights file ``weights`` the parameters and persistent buffers of ``model`` (built
+    by :func:`_meta_build`): the file memory-mapped (``torch.load(..., mmap=True)``: no copy in memory), its tensors
+    assigned as they are (``load_state_dict(..., assign=True)``, strict: the file holds exactly the model's
+    parameters and persistent buffers, with their shapes). Refuses a model with a tensor left on the meta device.
+
+    A file that is missing or damaged fails as it did before the lean load (``torch.load`` without ``mmap``): a
+    file that is not a zip archive (empty, or overwritten) is read again without ``mmap``, for ``torch.load``'s own
+    error (``EOFError``, ``UnpicklingError``) rather than its ``mmap`` advice to save the file again in the zip format.
+    """
+    import torch
+    try:
+        state_dict = torch.load(weights, map_location="cpu", mmap=True, weights_only=True)
+    except RuntimeError:
+        with open(weights, "rb") as f:
+            if f.read(4) == b"PK\x03\x04":  # a zip archive (torch.save's format): torch.load's error stands
+                raise
+        state_dict = torch.load(weights, map_location="cpu", weights_only=True)
+    model.load_state_dict(state_dict, assign=True)
+    del state_dict
+    _refuse_meta_tensors(model, weights)
+
+
+def _refuse_meta_tensors(model, weights):
+    """A :class:`~foldmatch.errors.RefusalError` if a parameter, buffer or tensor attribute of a module of ``model`` is
+    still on the meta device after loading ``weights``: one the file does not hold and nothing computed. If the
+    installed esm is not the one FoldMatch requires (:func:`_required_esm`), the message says to reinstall it;
+    otherwise it names the esm and torch the lean load does not support."""
+    import torch
+    left = []
+    for prefix, module in model.named_modules():
+        tensors = {**module._parameters, **module._buffers,
+                   **{k: v for k, v in vars(module).items() if isinstance(v, torch.Tensor)}}
+        left += [f"{prefix}.{name}".lstrip(".") for name, t in tensors.items()
+                 if isinstance(t, torch.Tensor) and t.is_meta]
+    if left:
+        from importlib.metadata import version
+
+        from foldmatch.errors import RefusalError
+        found = (f"{type(model).__name__} has {len(left)} tensor(s) on the meta device after loading {weights} "
+                 f"({', '.join(left[:3])}{', ...' if len(left) > 3 else ''}): neither the weights file nor FoldMatch "
+                 f"provides them")
+        installed, required = version("esm"), _required_esm()
+        if required is not None and installed != required:
+            raise RefusalError(f"{found}; esm {installed} is installed but FoldMatch requires esm {required}: "
+                               f"reinstall FoldMatch's pinned esm")
+        raise RefusalError(f"{found}; FoldMatch's lean ESM3 load does not support esm {installed} with torch "
+                           f"{torch.__version__}")
+
+
+def _required_esm():
+    """The esm version FoldMatch's installed metadata pins (``esm==X``), or ``None`` if it cannot be read."""
+    from importlib.metadata import PackageNotFoundError, requires
+    try:
+        requirements = requires("foldmatch") or []
+    except PackageNotFoundError:
+        return None
+    for requirement in requirements:
+        pinned = re.fullmatch(r"esm\s*==\s*([^\s;,]+)\s*(;.*)?", requirement.strip())
+        if pinned:
+            return pinned.group(1)
+    return None
 
 
 def esm_to_device(model, device):
@@ -230,9 +357,10 @@ def esm_to_device(model, device):
 
     * The rotary frequencies (``inv_freq``, a buffer the weights file does not hold) are recomputed: on CUDA on the
       device itself, as esm 3.2.3's ``from_pretrained`` built the model there; elsewhere (CPU, MPS) on the CPU, then
-      moved. torch computes them differently on CPU and CUDA (and MPS), and a model keeps the values of the device it
-      was built on, so without this the Lightning commands (ESM3 built on the CPU, moved by Lightning) and the
-      ``FoldMatch`` class (built on the device) would differ. On MPS the CPU values keep the rows closest to the CPU's.
+      moved. torch computes them differently on CPU and CUDA (and MPS), and a model keeps the values it was built
+      with: :func:`esm_open`'s lean build computes them on the CPU for every device (:func:`_meta_build`), for the
+      ``FoldMatch`` class and the Lightning commands alike, so without this ESM3 on CUDA would keep the CPU's values,
+      while esm 3.2.3 built it on CUDA with CUDA's. On MPS the CPU values keep the rows closest to the CPU's.
     * On CUDA, the weights are cast to bfloat16, as ``from_pretrained`` does there; ESM3's own forward also runs
       under bfloat16 autocast on CUDA. On the CPU and on MPS the model stays float32: ``from_pretrained`` casts on MPS
       too, but ESM3's forward enables autocast only on CUDA, so float32 inputs then reach bfloat16 layers and the MPS
