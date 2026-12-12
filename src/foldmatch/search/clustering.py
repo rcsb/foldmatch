@@ -11,6 +11,7 @@ import weakref
 from datetime import datetime, timezone
 from types import SimpleNamespace
 import numpy as np
+import torch  # noqa: F401 - before FAISS, as in faiss_database
 import faiss
 import igraph as ig
 from typing import Dict, Optional

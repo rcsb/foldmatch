@@ -25,9 +25,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-# As the commands run (set_log_level): Lightning first, which brings torch and, through scikit-learn,
-# KMP_DUPLICATE_LIB_OK; on macOS, FAISS's OpenMP regions abort a process that loaded torch's libomp without it.
-import lightning  # noqa: F401
+# As the commands run: foldmatch first, which on macOS sets KMP_DUPLICATE_LIB_OK (FAISS's OpenMP regions abort a
+# process that loaded torch's libomp without it; before P12 C7 scikit-learn set it through Lightning), then torch before
+# FAISS.
+import foldmatch  # noqa: F401
+import torch  # noqa: F401
 import faiss
 import numpy as np
 import typer
@@ -790,7 +792,6 @@ class RealNetworkitTest(unittest.TestCase):
         child = ("import sys, foldmatch\n"
                  "assert foldmatch.__file__ == sys.argv[1], foldmatch.__file__\n"
                  "import logging\n"
-                 "import lightning\n"
                  "from foldmatch.search.clustering import EmbeddingClusterer\n"
                  "logging.basicConfig(level=logging.INFO)\n"
                  "clusterer = EmbeddingClusterer(sys.argv[2])\n"
@@ -846,7 +847,6 @@ from pathlib import Path
 import foldmatch
 assert foldmatch.__file__ == sys.argv[1], foldmatch.__file__
 import torch  # noqa: F401
-import lightning  # noqa: F401
 import faiss
 import numpy as np
 from foldmatch.search.clustering import EmbeddingClusterer

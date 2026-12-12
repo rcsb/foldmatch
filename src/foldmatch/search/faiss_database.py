@@ -1,8 +1,10 @@
 import dataclasses
 import hashlib
 import logging
-import faiss
+# torch before FAISS: on macOS each wheel brings its own libomp, and every command loaded torch's first while
+# set_log_level imported Lightning (P12 C7); its macOS settings come from import foldmatch.
 import torch
+import faiss
 import numpy as np
 import pickle
 import sys

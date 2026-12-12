@@ -14,9 +14,11 @@ from collections import Counter
 from pathlib import Path
 from unittest import mock
 
-# As the commands run (set_log_level): Lightning first, which brings torch and, through scikit-learn,
-# KMP_DUPLICATE_LIB_OK; on macOS, FAISS's OpenMP regions abort a process that loaded torch's libomp without it.
-import lightning  # noqa: F401
+# As the commands run: foldmatch first, which on macOS sets KMP_DUPLICATE_LIB_OK (FAISS's OpenMP regions abort a
+# process that loaded torch's libomp without it; before P12 C7 scikit-learn set it through Lightning), then torch before
+# FAISS.
+import foldmatch  # noqa: F401
+import torch  # noqa: F401
 import faiss
 import igraph as ig
 import numpy as np

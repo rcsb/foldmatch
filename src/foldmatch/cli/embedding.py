@@ -23,7 +23,7 @@ from typing import Annotated, Optional, List, Tuple
 from foldmatch import __version__
 from foldmatch.errors import http_errors, refusal_message
 from foldmatch.cli.args_utils import DOWNLOAD_MODELS_HELP, DOWNLOAD_MODELS_SYSTEM_HELP, arg_devices, \
-    download_models_command, set_log_level
+    download_models_command, import_lightning, set_log_level
 from foldmatch.types.api_types import (
     Accelerator,
     LogLevel,
@@ -167,8 +167,9 @@ def from_structures_residue(
             help='Logging level.'
         )] = LogLevel.info
 ):
-    from foldmatch.inference.esm_inference import predict
     set_log_level(log_level)
+    import_lightning()  # the pass's modules import it
+    from foldmatch.inference.esm_inference import predict
 
     from foldmatch.utils.data import scan_structure_folder
     src_stream = scan_structure_folder(src_folder, structure_format, structure_file_extension)
@@ -268,6 +269,7 @@ def from_structures_chain(
 
     from foldmatch.utils.data import scan_structure_folder
     src_stream = scan_structure_folder(src_folder, structure_format, structure_file_extension)
+    import_lightning()  # the pass's modules import it
     from foldmatch.inference.chain_complete_inference import predict
     with _refusals(codes is not None):
         predict(
@@ -372,8 +374,9 @@ def from_structures_assembly(
         raise typer.BadParameter("drops the chains past its residue count, and the structure codes of "
                                  "--output-codes-folder keep every chain of an assembly: leave it out.",
                                  param_hint="--max-res-n")
-    from foldmatch.inference.assembly_complete_inference import predict
     set_log_level(log_level)
+    import_lightning()  # the pass's modules import it
+    from foldmatch.inference.assembly_complete_inference import predict
 
     from foldmatch.utils.data import scan_structure_folder
     src_stream = scan_structure_folder(src_folder, structure_format, structure_file_extension)
@@ -465,8 +468,9 @@ def from_sequences_residue(
         )] = LogLevel.info
 ):
     codes = _codes_options(output_codes_folder, output_codes_name, output_folder, output_name)
-    from foldmatch.inference.sequence_inference import predict
     set_log_level(log_level)
+    import_lightning()  # the pass's modules import it
+    from foldmatch.inference.sequence_inference import predict
 
     with _refusals(codes is not None):
         predict(
@@ -550,6 +554,7 @@ def from_sequences_chain(
     codes = _codes_options(output_codes_folder, output_codes_name, output_folder, output_name)
     set_log_level(log_level)
 
+    import_lightning()  # the pass's modules import it
     from foldmatch.inference.chain_complete_inference import predict
     with _refusals(codes is not None):
         predict(

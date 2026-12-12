@@ -34,8 +34,8 @@ def launch_env(**values):
     """Run with exactly ``values`` set among the launch variables (the rest unset).
 
     Only those variables are saved and restored. Restoring the whole environment
-    would also undo what libraries set on first import (sklearn sets
-    KMP_DUPLICATE_LIB_OK, without which a second OpenMP runtime aborts the process).
+    would also undo what is set on first import (``import foldmatch`` sets
+    KMP_DUPLICATE_LIB_OK on macOS, without which a second OpenMP runtime aborts the process).
     """
     saved = {name: os.environ.get(name) for name in _LAUNCH_ENV}
     try:

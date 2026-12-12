@@ -10,7 +10,7 @@ from typing import Annotated, List, Optional
 from foldmatch import __version__
 from foldmatch.errors import http_errors, refusal_message
 from foldmatch.cli.args_utils import DOWNLOAD_MODELS_HELP, DOWNLOAD_MODELS_SYSTEM_HELP, arg_devices, \
-    download_models_command, set_log_level
+    download_models_command, import_lightning, set_log_level
 from foldmatch.types.api_types import StructureFormat, Accelerator, SrcLocation, SrcProteinFrom, \
     SrcAssemblyFrom, SrcTensorFrom, OutFormat, Strategy, LogLevel, ResEmbeddingFormat
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
@@ -77,8 +77,9 @@ def residue_embedding(
             help='Logging level.'
         )] = LogLevel.info
 ):
-    from foldmatch.inference.esm_inference import predict
     set_log_level(log_level)
+    import_lightning()  # the pass's modules import it
+    from foldmatch.inference.esm_inference import predict
 
     predict(
         src_stream=src_file,
@@ -145,8 +146,9 @@ def structure_embedding(
             help='Logging level.'
         )] = LogLevel.info
 ):
-    from foldmatch.inference.structure_inference import predict
     set_log_level(log_level)
+    import_lightning()  # the pass's modules import it
+    from foldmatch.inference.structure_inference import predict
 
     predict(
         src_stream=src_file,
@@ -223,7 +225,6 @@ def chain_embedding(
         )] = LogLevel.info
 ):
     from foldmatch.dataset.utils import CHAIN_LIST_DEFAULT_NAME, read_chain_list, refuse_repeated_names, row_labels
-    from foldmatch.inference.chain_inference import predict
     from foldmatch.utils.file_kinds import remembering
     from foldmatch.utils.output_files import check_outputs
     set_log_level(log_level)
@@ -236,6 +237,8 @@ def chain_embedding(
         check_outputs(output_folder, output_format, output_name, names=list(chains.item_name),
                       labels=row_labels(chains), source=str(src_file), inputs=[("the chain list", src_file)],
                       stem_what="--output-name")
+    import_lightning()  # the pass's modules import it
+    from foldmatch.inference.chain_inference import predict
     # The residue embedding of each row is the file of its embedding name, as residue-embedding writes it
     predict(
         src_stream=[(os.path.join(res_embedding_location, f"{name}.{res_embedding_format.value}"), name)
@@ -322,8 +325,9 @@ def assembly_embedding(
             help='Logging level.'
         )] = LogLevel.info
 ):
-    from foldmatch.inference.assembly_inferece import predict
     set_log_level(log_level)
+    import_lightning()  # the pass's modules import it
+    from foldmatch.inference.assembly_inferece import predict
 
     predict(
         src_stream=src_file,

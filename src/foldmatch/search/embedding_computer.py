@@ -5,8 +5,6 @@ from typing import Dict, Iterator, List, Mapping, Optional, TypeVar
 import numpy as np
 import pyarrow.parquet as pq
 
-from foldmatch.inference.assembly_complete_inference import predict as assembly_predict
-from foldmatch.inference.chain_complete_inference import predict as chain_predict
 from foldmatch.types.api_types import (
     StructureFormat,
     default_structure_extension,
@@ -28,6 +26,21 @@ from foldmatch.utils.sequence import FastaPreflight, normalize_sequence, preflig
 logger = logging.getLogger(__name__)
 
 _V = TypeVar("_V")
+
+
+# The inference modules import Lightning (and torch), so they are imported by the pass that runs them, not with this
+# module: build sequences-index and the structure queries (load_foldmatch) import this module and run no pass (P12 C7).
+def chain_predict(*args, **kwargs):
+    """:func:`foldmatch.inference.chain_complete_inference.predict`, imported at the call."""
+    from foldmatch.inference.chain_complete_inference import predict
+    return predict(*args, **kwargs)
+
+
+def assembly_predict(*args, **kwargs):
+    """:func:`foldmatch.inference.assembly_complete_inference.predict`, imported at the call."""
+    from foldmatch.inference.assembly_complete_inference import predict
+    return predict(*args, **kwargs)
+
 
 class EmbeddingComputer:
     """Compute chain or assembly embeddings via a residue->chain inference pipeline.

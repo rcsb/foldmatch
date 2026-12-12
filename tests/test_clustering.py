@@ -24,9 +24,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-# As the commands run (set_log_level): Lightning first, which brings torch and, through scikit-learn,
-# KMP_DUPLICATE_LIB_OK; on macOS, FAISS's OpenMP regions abort a process that loaded torch's libomp without it.
-import lightning  # noqa: F401
+# As the commands run: foldmatch first, which on macOS sets KMP_DUPLICATE_LIB_OK (FAISS's OpenMP regions abort a
+# process that loaded torch's libomp without it; before P12 C7 scikit-learn set it through Lightning), then torch before
+# FAISS.
+import foldmatch  # noqa: F401
+import torch  # noqa: F401
 import faiss
 import igraph as ig
 import numpy as np
@@ -1769,7 +1771,6 @@ class _LeidenSpy:
 _NO_LEIDEN_PACKAGE_CHILD = """
 import sys
 sys.modules["leiden" + "alg"] = None
-import lightning  # noqa: F401
 import foldmatch
 assert foldmatch.__file__.startswith(sys.argv[1]), foldmatch.__file__
 import foldmatch.search.clustering
@@ -1782,7 +1783,6 @@ print("cluster ran")
 _SEED_DIGEST_CHILD = """
 import hashlib
 import sys
-import lightning  # noqa: F401
 import foldmatch
 assert foldmatch.__file__.startswith(sys.argv[1]), foldmatch.__file__
 from foldmatch.search.clustering import EmbeddingClusterer
