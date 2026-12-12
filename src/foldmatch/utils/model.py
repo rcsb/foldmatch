@@ -36,6 +36,8 @@ class AggregatorWeightsMismatchError(ValueError):
 
 
 def get_aggregator_model(device=None):
+    """The pinned aggregator (``REPO_ID``/``FILE_NAME`` at ``REVISION``) with its weights on ``device``, for inference:
+    its parameters do not require grad (``requires_grad_(True)`` to train it)."""
     import torch
     from foldmatch.model.residue_embedding_aggregator import ResidueEmbeddingAggregator
     model_path = _aggregator_file()
@@ -44,6 +46,7 @@ def get_aggregator_model(device=None):
     weights = torch.load(model_path, weights_only=True, map_location=device)
     aggregator_model = ResidueEmbeddingAggregator()
     aggregator_model.load_state_dict(weights)
+    aggregator_model.requires_grad_(False)  # inference only: autograd never records the aggregator's work
     return aggregator_model
 
 

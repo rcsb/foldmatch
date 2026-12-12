@@ -34,12 +34,15 @@ def fake_residue_embedding(_model, protein) -> torch.Tensor:
 
 
 class MaskedMeanAggregator:
-    """The aggregator's stand-in (module docstring); ``to`` and ``eval`` return it unchanged."""
+    """The aggregator's stand-in (module docstring); ``to``, ``eval`` and ``requires_grad_`` return it unchanged."""
 
     def to(self, device):
         return self
 
     def eval(self):
+        return self
+
+    def requires_grad_(self, requires_grad=True):
         return self
 
     def __call__(self, x: torch.Tensor, x_mask: torch.Tensor = None) -> torch.Tensor:

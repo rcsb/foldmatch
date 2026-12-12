@@ -307,14 +307,162 @@ def geometric_attention_off(model, off=True):
 
 
 def per_residue_embedding(model, esm_prot):
-    """ESM3 per-residue embedding of one protein, (L + 2, 1536) with BOS and EOS.
+    """ESM3 per-residue embedding of one protein, float32 (L + 2, 1536) with BOS and EOS: the residue stream after
+    the last transformer block, before the final norm (the ``per_residue_embedding`` of esm's
+    ``forward_and_sample``, bit for bit).
+
+    ``model.encode`` and the forward run under ``torch.inference_mode()``, and the forward stops after the last block
+    (:func:`_forward_rows`: no final norm, no output heads, no list of every block's hidden states, no sampling).
+    The rows returned are a copy made after leaving inference mode, so outside it they are a normal tensor: it can be
+    changed in place or used in computations autograd records (inside an enclosing inference mode, as in a
+    Lightning pass, the copy is an inference tensor). One (L + 2, 1536) float32 copy.
+
+    Every FoldMatch encode runs here, so in inference mode. ESM3 builds its structure encoder lazily, the first time
+    it encodes coordinates, and keeps it: built inside inference mode, its weights are inference tensors, and an
+    encode of coordinates by the same model with autograd recording (outside inference mode and ``no_grad``) then
+    fails ("Inference tensors cannot be saved for backward").
 
     Sequence-only proteins (no coordinates) run without geometric attention; proteins with
     coordinates take ESM3's path unchanged. Every call holds the model's lock, so calls on one
     model from several threads run one at a time (calls on different models do not wait).
     """
-    from esm.sdk.api import SamplingConfig
+    import torch
     with geometric_attention_off(model, off=esm_prot.coordinates is None):
-        return model.forward_and_sample(
-            model.encode(esm_prot), SamplingConfig(return_per_residue_embeddings=True)
-        ).per_residue_embedding
+        with torch.inference_mode():
+            rows = _forward_rows(model, model.encode(esm_prot))
+    # The copy, after inference mode; float32 as esm's logits return it (on CUDA the forward's bfloat16 stream is
+    # cast, which is the copy; on the CPU and MPS the stream is float32 and is copied)
+    return rows.to(torch.float32, copy=True)
+
+
+def _forward_rows(model, protein_tensor):
+    """The rows of one encoded protein (an ``ESMProteinTensor``), ``(L + 2, d_model)`` in the forward's dtype
+    (bfloat16 on CUDA, float32 elsewhere): esm 3.5.1's ``ESM3.forward_and_sample`` -> ``ESM3.logits`` ->
+    ``ESM3.forward`` with the same input tracks, stopped after the last transformer block (esm/models/esm3.py).
+
+    * ``forward_and_sample``: the missing tracks filled with ``ESMProteinTensor.empty``'s defaults, a batch of one on
+      the model's device.
+    * ``logits``: per-residue pLDDT 1 where one of a residue's atoms has finite coordinates, else 0 (none without
+      coordinates), average pLDDT 1, no chain or sequence ids, bfloat16 autocast on CUDA only.
+    * ``forward``: :func:`_forward_to_last_block`.
+    """
+    import contextlib
+
+    import attr
+    import torch
+    from esm.sdk.api import ESMProteinTensor
+    from esm.utils.sampling import _BatchedESMProteinTensor
+
+    # forward_and_sample
+    filled = attr.evolve(protein_tensor)
+    defaults = ESMProteinTensor.empty(len(protein_tensor) - 2, tokenizers=model.tokenizers,
+                                      device=protein_tensor.device)
+    for track in attr.fields(ESMProteinTensor):
+        if getattr(filled, track.name, None) is None:
+            setattr(filled, track.name, getattr(defaults, track.name, None))
+    if len(filled) <= 0:
+        raise ValueError("No input data provided")
+    batch = _BatchedESMProteinTensor.from_protein_tensor(filled)
+    batch.to(next(model.parameters()).device)
+
+    # logits
+    device = torch.device(batch.device)
+    if batch.coordinates is None:
+        per_res_plddt = None
+    else:
+        per_res_plddt = batch.coordinates.isfinite().all(dim=-1).any(dim=-1).float()
+    with (torch.autocast(enabled=True, device_type=device.type, dtype=torch.bfloat16) if device.type == "cuda"
+          else contextlib.nullcontext()):
+        x = _forward_to_last_block(
+            model,
+            sequence_tokens=batch.sequence,
+            structure_tokens=batch.structure,
+            ss8_tokens=batch.secondary_structure,
+            sasa_tokens=batch.sasa,
+            function_tokens=batch.function,
+            residue_annotation_tokens=batch.residue_annotations,
+            average_plddt=torch.tensor(1.0, device=batch.device),
+            per_res_plddt=per_res_plddt,
+            structure_coords=batch.coordinates,
+            chain_id=None,
+            sequence_id=None,
+        )
+    return x.to(device)[0]
+
+
+def _forward_to_last_block(model, *, sequence_tokens=None, structure_tokens=None, ss8_tokens=None, sasa_tokens=None,
+                           function_tokens=None, residue_annotation_tokens=None, average_plddt=None,
+                           per_res_plddt=None, structure_coords=None, chain_id=None, sequence_id=None):
+    """esm 3.5.1's ``ESM3.forward`` up to its transformer stack, verbatim (the input tracks and their defaults, the
+    backbone frames, the structure tokens at special positions, the input encoder), then the stack's blocks one
+    after the other as ``TransformerStack.forward`` runs them, returning the residue stream after the last block:
+    the stack's ``embedding`` output, which ``forward_and_sample`` returns as ``per_residue_embedding``. Not run: the
+    final norm, the output heads, the tuple of every block's hidden states, attention weights. A block returns
+    ``(x, attention weights)`` in esm 3.5.1 (``x`` alone in esm 3.2.3); both are taken. Each block applies its own
+    geometric-attention flag (:func:`geometric_attention_off`)."""
+    import torch
+    from esm.utils.constants import esm3 as C
+    from esm.utils.structure.affine3d import build_affine3d_from_coordinates
+
+    try:
+        L, device = next(
+            (x.shape[1], x.device)
+            for x in [sequence_tokens, structure_tokens, ss8_tokens, sasa_tokens, structure_coords,
+                      function_tokens, residue_annotation_tokens]
+            if x is not None
+        )
+    except StopIteration:
+        raise ValueError("At least one of the inputs must be non-None")
+
+    t = model.tokenizers
+    defaults = lambda x, tok: (  # noqa: E731  (as in esm)
+        torch.full((1, L), tok, dtype=torch.long, device=device) if x is None else x
+    )
+    sequence_tokens = defaults(sequence_tokens, t.sequence.mask_token_id)
+    ss8_tokens = defaults(ss8_tokens, C.SS8_PAD_TOKEN)
+    sasa_tokens = defaults(sasa_tokens, C.SASA_PAD_TOKEN)
+    average_plddt = defaults(average_plddt, 1).float()
+    per_res_plddt = defaults(per_res_plddt, 0).float()
+    chain_id = defaults(chain_id, 0)
+
+    if residue_annotation_tokens is None:
+        residue_annotation_tokens = torch.full((1, L, 16), C.RESIDUE_PAD_TOKEN, dtype=torch.long, device=device)
+
+    if function_tokens is None:
+        function_tokens = torch.full((1, L, 8), C.INTERPRO_PAD_TOKEN, dtype=torch.long, device=device)
+
+    if structure_coords is None:
+        structure_coords = torch.full((1, L, 3, 3), float("nan"), dtype=torch.float, device=device)
+
+    structure_coords = structure_coords[..., :3, :]  # In case we pass in an atom14 or atom37 repr
+    affine, affine_mask = build_affine3d_from_coordinates(structure_coords)
+
+    structure_tokens = defaults(structure_tokens, C.STRUCTURE_MASK_TOKEN)
+    assert structure_tokens is not None
+    structure_tokens = (
+        structure_tokens.masked_fill(structure_tokens == -1, C.STRUCTURE_MASK_TOKEN)
+        .masked_fill(sequence_tokens == C.SEQUENCE_BOS_TOKEN, C.STRUCTURE_BOS_TOKEN)
+        .masked_fill(sequence_tokens == C.SEQUENCE_PAD_TOKEN, C.STRUCTURE_PAD_TOKEN)
+        .masked_fill(sequence_tokens == C.SEQUENCE_EOS_TOKEN, C.STRUCTURE_EOS_TOKEN)
+        .masked_fill(sequence_tokens == C.SEQUENCE_CHAINBREAK_TOKEN, C.STRUCTURE_CHAINBREAK_TOKEN)
+    )
+
+    x = model.encoder(
+        sequence_tokens,
+        structure_tokens,
+        average_plddt,
+        per_res_plddt,
+        ss8_tokens,
+        sasa_tokens,
+        function_tokens,
+        residue_annotation_tokens,
+    )
+
+    # TransformerStack.forward (esm/layers/transformer_stack.py), without the hidden states and the final norm
+    if chain_id is None:
+        chain_id = torch.ones(size=x.shape[:-1], dtype=torch.int64, device=x.device)
+    for block in model.transformer.blocks:
+        x = block(x, sequence_id, affine, affine_mask, chain_id)
+        if isinstance(x, tuple):
+            x = x[0]
+    return x
