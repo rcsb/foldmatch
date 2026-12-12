@@ -218,6 +218,18 @@ def _entered(patches):
     return stack
 
 
+def _per_pair(pred):
+    """Patch: the pairs whose target side satisfies ``pred`` are left by the native chunk stage
+    (``chain._score_pairs``) to the per-pair code (``chain._score``), as a pair the native stage cannot score is."""
+    real = chain_module._score_pairs
+
+    def score_pairs(query, sides, r, library):
+        qtm, ttm, n, code = real(query, sides, r, library)
+        code[[k for k, side in enumerate(sides) if pred(side)]] = 1
+        return qtm, ttm, n, code
+    return patch.object(chain_module, "_score_pairs", score_pairs)
+
+
 class RerankTest(unittest.TestCase):
 
     def _rerank(self, hits, **kwargs):
@@ -411,7 +423,7 @@ class ChainFailureTest(unittest.TestCase):
             if target is bad:
                 raise FloatingPointError("bad pair")
             return real(query, target, path, library)
-        with patch.object(chain_module, "_score", side_effect=score):
+        with _per_pair(lambda side: side is bad), patch.object(chain_module, "_score", side_effect=score):
             with self.assertRaises(PairScoringError) as cm:
                 score_chains(self.query, self.three, SYSTEM)
             self.assertEqual(cm.exception.stage, "TM-score")
@@ -424,7 +436,10 @@ class ChainFailureTest(unittest.TestCase):
         self.assertTrue(all("in TM-score" in line for line in logs.output))
 
     def test_keyboard_interrupt_propagates(self):
-        with patch.object(chain_module, "_score", side_effect=KeyboardInterrupt):
+        with patch.object(chain_module, "_score_pairs", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                score_chains(self.query, self.three, SYSTEM, on_error="warn")
+        with _per_pair(lambda side: True), patch.object(chain_module, "_score", side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):
                 score_chains(self.query, self.three, SYSTEM, on_error="warn")
 
@@ -446,12 +461,17 @@ class ChainFailureTest(unittest.TestCase):
 
     def test_blas_one_thread_inside_the_scorers_and_restored(self):
         spy = _BlasSpy()
-        real = chain_module._score
+        real, real_pairs = chain_module._score, chain_module._score_pairs
 
         def score(*args):
             spy.seen.append(spy.threads)
             return real(*args)
-        with _entered(spy.patches()), patch.object(chain_module, "_score", side_effect=score):
+
+        def score_pairs(*args):
+            spy.seen.append(spy.threads)
+            return real_pairs(*args)
+        with _entered(spy.patches()), patch.object(chain_module, "_score", side_effect=score), \
+                patch.object(chain_module, "_score_pairs", side_effect=score_pairs):
             score_chains(self.query, self.three, SYSTEM)
             align_chains(self.query, self.three[0], SYSTEM)
             self.assertEqual(spy.threads, 8)
@@ -460,7 +480,7 @@ class ChainFailureTest(unittest.TestCase):
             with patch("foldmatch.structural.search.ChainTarget") as ct:
                 ct.from_records.side_effect = lambda i, r: next(t for t in self.three if t.id == i)
                 rerank_chains({"q": self.query}, {"q": ([t.id for t in self.three], [0.1] * 3)}, store, SYSTEM)
-        self.assertEqual(spy.seen, [1] * 7)
+        self.assertEqual(spy.seen, [1] * 3)          # score_chains' chunk, align_chains' pair, rerank's chunk
         self.assertEqual(spy.threads, 8)
         self.assertEqual(code_alignment._REGIME_USERS, 0)
 

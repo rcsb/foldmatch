@@ -35,8 +35,9 @@
  *                     on the view in its own row order. No reversed copy is made.
  *
  * Implementation: anti-diagonal strips of 16 rows (4-lane vectors on SSE2 / NEON / generic, 8-lane on AVX2; the DP is
- * element-wise, so the lane width does not change any value). Given the same similarity, every build (sse2, avx2,
- * neon, generic; GCC or Clang) returns bit-identical scores, end cells and paths (one DP golden hash).
+ * element-wise, so the lane width does not change any value). AVX2 builds also run the z statistics and the staging 8
+ * columns at a time, with every float operation of the 4-lane order above. Given the same similarity, every build
+ * (sse2, avx2, neon, generic; GCC or Clang) returns bit-identical scores, end cells and paths (one DP golden hash).
  *
  * ------------------------------------------------------------------------------------------------------------------
  * Similarity buffer layout (fmsw_score_fwd_rev, fmsw_align)

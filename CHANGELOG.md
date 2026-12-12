@@ -6,6 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While the major version is `0`, breaking changes are released in a minor bump.
 
+## [Unreleased]
+
+### Changed
+
+- **Chain structural search is about 1.3x faster**, with results bit-identical
+  to 0.17.0. On 7,897 chains searched all against all on one 64-core node,
+  CPU time drops from 11.2 to 8.7 core-hours: 1.37x for chains of 150-250
+  residues, 1.19x for chains over 1,000. Every score and alignment of the
+  7,897 x 7,897 pairs is unchanged, bit for bit. Three changes:
+  - The Smith-Waterman kernel stores its traceback flags 16 bytes per step on
+    x86 (SSE2 and AVX2 builds).
+  - Its AVX2 build computes the similarity normalisation and the strip layout
+    8 columns per instruction, in the same order of operations as before.
+    esm-codes and assembly scoring use the same kernel, so they also speed up.
+  - After the alignment, the residue pairs, their CA coordinates and the
+    bounded TM-score of every hit in a chunk come from one call into the
+    `_fmstruct` library (`fmstruct_chain_pairs`) instead of a Python loop.
+    Pairs it cannot score go through 0.17.0's code.
+- **The native libraries must be rebuilt.** `_fmstruct`'s ABI goes from 1 to 2
+  and `_fmsw`'s source changes. pip builds both at install. In a source
+  checkout, rebuild with `python -m foldmatch._native.build`. A library built
+  from older source is refused, with that command.
+
 ## [0.17.0] - 2026-12-11
 
 ### Added
