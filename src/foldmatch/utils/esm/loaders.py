@@ -165,8 +165,14 @@ def download_esm3_snapshot(*, cache_dir=None) -> Path:
 
 
 def structure_encoder(device: torch.device | str = "cpu"):
+    """ESM3's VQ-VAE structure encoder with its weights (``esm3_structure_encoder_v0.pth``, float32) on ``device``, with
+    the chunked k-NN graph installed on it (:func:`foldmatch.utils.esm.chunked.install_chunked_knn`: chains over
+    2,000 residues are split; at or below that esm's own k-NN runs). ESM3 calls this (its ``structure_encoder_fn``)
+    the first time it encodes coordinates, and again after :func:`esm_to_device` dropped the encoder."""
     import torch
     from esm.models.vqvae import StructureTokenEncoder
+
+    from foldmatch.utils.esm.chunked import install_chunked_knn
     with torch.device(device):
         model = StructureTokenEncoder(
             d_model=1024, n_heads=1, v_heads=128, n_layers=2, d_out=128, n_codes=4096
@@ -175,7 +181,7 @@ def structure_encoder(device: torch.device | str = "cpu"):
         data_root() / "data/weights/esm3_structure_encoder_v0.pth", map_location=device, weights_only=True
     )
     model.load_state_dict(state_dict)
-    return model
+    return install_chunked_knn(model)
 
 
 
@@ -217,9 +223,16 @@ def esm_open(device: torch.device | str = "cpu"):
     comes from the file, whose tensors are all bfloat16, and a bfloat16 value is exact in float32 (and is itself after
     the CUDA cast back to bfloat16); the only buffers the file does not hold, the rotary frequencies, are recomputed
     by :func:`esm_to_device` in both; no other buffer holds a tensor (each rotary ``scale`` is ``None``).
+
+    The trunk's geometric attention (block 0) gets the query-chunked forward
+    (:func:`foldmatch.utils.esm.chunked.install_chunked_geometric_attention`), and the structure encoder ESM3 builds
+    from :func:`structure_encoder` the chunked k-NN graph: for chains over 2,000 residues both run in blocks of rows,
+    without their L x L tensors; at or below that esm's own code runs, so their rows are unchanged.
     """
     import torch
     from esm.models.esm3 import ESM3
+
+    from foldmatch.utils.esm.chunked import install_chunked_geometric_attention
     device = torch.device(device)
     weights = data_root() / ESM_WEIGHTS_FILE
     with _meta_build():
@@ -234,6 +247,7 @@ def esm_open(device: torch.device | str = "cpu"):
             tokenizers=get_model_tokenizers(),
         ).eval()
     _assign_weights(model, weights)
+    install_chunked_geometric_attention(model)  # per instance; esm_to_device and later moves keep it
     if device.type != "cuda":  # CPU and MPS run ESM3 in float32 (esm_to_device)
         model.to(device=device, dtype=torch.float32)
     return esm_to_device(model, device)
@@ -366,8 +380,10 @@ def esm_to_device(model, device):
       too, but ESM3's forward enables autocast only on CUDA, so float32 inputs then reach bfloat16 layers and the MPS
       backend aborts the process.
     * The structure encoder is built lazily on the model's device the first time coordinates are encoded
-      (:func:`structure_encoder`, from its float32 weights), after the cast, so it stays float32, as in
-      ``from_pretrained``. One already built is dropped, so the cast never reaches it.
+      (:func:`structure_encoder`, from its float32 weights, with the chunked k-NN graph), after the cast, so it stays
+      float32, as in ``from_pretrained``. One already built is dropped, so the cast never reaches it.
+    * The chunked geometric attention :func:`esm_open` installed on the trunk stays: it is an attribute of the
+      module, which moves and casts keep.
 
     Called by :func:`esm_open` and, for the Lightning commands (which build ESM3 on the CPU and let Lightning move it),
     by each module's ``on_predict_start``. Anything that is not a ``torch.nn.Module`` (a test stand-in) is returned
@@ -415,9 +431,12 @@ def geometric_attention_off(model, off=True):
     """Switch off ESM3's geometric attention (block 0) for the duration of the block, then restore it.
 
     Without coordinates every frame is masked, so geometric attention adds exactly zero to the
-    residue stream, but it still allocates an O(L^2) tensor per head: ESM3 ran out of memory at
-    2,750 aa on a 40 GB A100, and fits 16,000 aa in about 10 GiB with it off. The embeddings are
-    bit-identical (checked on GPU for 300-2,000 aa and on CPU for 300-1,000 aa).
+    residue stream, but it still computes O(L^2) terms per head. esm's own code also holds them in
+    memory (ESM3 ran out of memory at 2,750 aa on a 40 GB A100, and fits 16,000 aa in about 10 GiB
+    with it off); on a model from :func:`esm_open`, chains over 2,000 residues compute them in
+    blocks of rows (:mod:`foldmatch.utils.esm.chunked`), and switching off still saves that
+    compute. The embeddings are bit-identical (checked on GPU for 300-2,000 aa and on CPU for
+    300-1,000 aa).
 
     The flag belongs to the model, which other threads may share, so the block holds the model's
     lock (also with ``off=False``): a forward on the same model in another thread that goes
@@ -450,9 +469,11 @@ def per_residue_embedding(model, esm_prot):
     encode of coordinates by the same model with autograd recording (outside inference mode and ``no_grad``) then
     fails ("Inference tensors cannot be saved for backward").
 
-    Sequence-only proteins (no coordinates) run without geometric attention; proteins with
-    coordinates take ESM3's path unchanged. Every call holds the model's lock, so calls on one
-    model from several threads run one at a time (calls on different models do not wait).
+    Sequence-only proteins (no coordinates) run without geometric attention; proteins with coordinates take ESM3's
+    path, with, on a model from :func:`esm_open`, the geometric attention and the structure encoder's k-NN graph
+    computed in blocks of rows for proteins over 2,000 residues (:mod:`foldmatch.utils.esm.chunked`; at or below that,
+    esm's code). Every call holds the model's lock, so calls on one model from several threads run one at a time
+    (calls on different models do not wait).
     """
     import torch
     with geometric_attention_off(model, off=esm_prot.coordinates is None):
