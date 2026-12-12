@@ -9,7 +9,11 @@ the protein chains, C and D water), and optionally a third, the water alone.
 EsmAssemblyFromStructure also read each protein chain of an assembly from the first piece of the atoms with its chain
 ID, which the copies of a chain made by the assembly's operators share, so every copy got the first copy's atoms
 (P9.A2). That fixture is 1acb with one assembly of two copies of A, B, C and D, made by the identity and by a 2-fold
-about z then 40 Å along x, in mmCIF and in PDB format (author chain IDs E and I, the operators in REMARK 350)."""
+about z then 40 Å along x, in mmCIF and in PDB format (author chain IDs E and I, the operators in REMARK 350).
+
+P11 step 5 (A1, X31): a file that lists no assemblies (1acb without its pdbx_struct_assembly categories) is one
+whole-file assembly entry, <stem>-0, in every assembly build; an assembly list row "0" still means assembly "0". The
+assembly records pass (EsmAssemblyFromStructure(records=True)) yields every protein chain with its record info (A2)."""
 import inspect
 import io
 import tempfile
@@ -26,6 +30,7 @@ from biotite.structure.io.pdb import PDBFile
 from biotite.structure.io.pdbx import CIFCategory, CIFFile, get_structure
 
 from foldmatch.dataset import esm_assembly_from_structure
+from foldmatch.errors import RefusalError
 from foldmatch.dataset.esm_assembly_from_structure import EsmAssemblyFromStructure
 from foldmatch.dataset.esm_prot_from_chain import EsmProtFromChain
 from foldmatch.dataset.esm_prot_from_structure import EsmProtFromStructure
@@ -35,7 +40,8 @@ from foldmatch.dataset.residue_assembly_embedding_from_tensor_file import Residu
 from foldmatch.dataset.residue_embedding_from_structure import ResidueEmbeddingFromStructure
 from foldmatch.types.api_types import SrcLocation, StructureFormat
 from foldmatch.utils import structure_provider
-from foldmatch.utils.structure_parser import get_assemblies, get_structure_from_src
+from foldmatch.structural.records import AssemblyChainInfo
+from foldmatch.utils.structure_parser import EntityInfo, get_assemblies, get_structure_from_src
 from foldmatch.utils.structure_provider import StructureProvider
 
 _RESOURCES = Path(__file__).parent / "resources"
@@ -53,6 +59,18 @@ def _two_assemblies(folder: Path, water: bool = False) -> Path:
     cif.block["pdbx_struct_assembly_gen"] = CIFCategory({
         "assembly_id": ids, "oper_expression": ["1"] * len(ids), "asym_id_list": asym})
     path = folder / "1acb.cif"
+    cif.write(str(path))
+    return path
+
+
+def _no_assemblies(folder: Path, name: str = "1acb") -> Path:
+    """1acb without the categories that list and build its assembly: a file that lists no assemblies."""
+    cif = CIFFile.read(str(_RESOURCES / "pdb" / "1acb.cif"))
+    for category in ("pdbx_struct_assembly", "pdbx_struct_assembly_gen", "pdbx_struct_assembly_prop",
+                     "pdbx_struct_oper_list"):
+        if category in cif.block:
+            del cif.block[category]
+    path = folder / f"{name}.cif"
     cif.write(str(path))
     return path
 
@@ -340,6 +358,160 @@ class AssemblyCopiesTest(unittest.TestCase):
                 tensor, name = dataset[0]
                 self.assertEqual(name, "1acb-1")
                 self.assertTrue(torch.equal(tensor.float(), expected.float()), tuple(tensor.shape))
+
+
+class WholeFileAssemblyTest(unittest.TestCase):
+    """A1: a file that lists no assemblies is one whole-file entry, <stem>-0, in every assembly build (X31: also the
+    residue-embedding assembly dataset); files that list assemblies keep <stem>-<assembly ID>."""
+
+    def setUp(self):
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.plain = _no_assemblies(self.tmp)
+        self.chains = _asymmetric_unit(self.plain)
+
+    def items(self, rows, **kwargs):
+        return list(EsmAssemblyFromStructure(src_stream=rows, src_location=SrcLocation.stream, **kwargs))
+
+    def test_one_whole_file_entry(self):
+        """From a file and from a download; the ESMProteins are the asymmetric unit's, bit for bit."""
+        url = "https://example.org/1acb.cif"
+        for source in (str(self.plain), url):
+            with self.subTest(source=source), mock.patch.object(
+                    esm_assembly_from_structure, "stringio_from_url",
+                    side_effect=lambda u, *_: io.StringIO(self.plain.read_text())):
+                items = self.items([("1acb", source, "1acb")])
+                self.assertEqual([name for _, name in items], ["1acb-0"])
+                proteins = items[0][0]
+                self.assertEqual([p.sequence for p in proteins], [self.chains["A"].sequence,
+                                                                  self.chains["B"].sequence])
+                for protein, chain in zip(proteins, "AB"):
+                    self.assertTrue(np.array_equal(protein.coordinates.numpy(),
+                                                   self.chains[chain].coordinates.numpy(), equal_nan=True))
+
+    def test_records_of_the_whole_file(self):
+        items = self.items([("1acb", str(self.plain), "1acb")], records=True)
+        self.assertEqual([name for _, name in items], ["1acb-0"])
+        chains = items[0][0]
+        self.assertTrue(all(isinstance(info, AssemblyChainInfo) for _, info in chains))
+        self.assertEqual([(i.geometry.name, i.copy, i.entity, i.embedded) for _, i in chains],
+                         [("A", 0, "1", True), ("B", 0, "2", True)])
+        self.assertEqual([p.sequence for p, _ in chains], [self.chains["A"].sequence, self.chains["B"].sequence])
+
+    def test_a_mixed_folder(self):
+        two = self.tmp / "two"
+        two.mkdir()
+        listed = _two_assemblies(two)
+        rows = [("1acb", str(self.plain), "plain"), ("1acb2", str(listed), "listed")]
+        for records in (False, True):
+            with self.subTest(records=records):
+                self.assertEqual([name for _, name in self.items(rows, records=records)],
+                                 ["plain-0", "listed-1", "listed-2"])
+
+    def test_a_pdb_file_without_remark_300(self):
+        pdb = _two_copies_pdb(self.tmp)
+        lines = [line for line in pdb.read_text().splitlines(keepends=True) if not line.startswith("REMARK 3")]
+        whole = self.tmp / "whole.pdb"
+        whole.write_text("".join(lines))
+        items = self.items([("1acb", str(whole), "1acb")], structure_format=StructureFormat.pdb, records=True)
+        self.assertEqual([name for _, name in items], ["1acb-0"])
+        self.assertEqual([(i.geometry.name, i.copy) for _, i in items[0][0]], [("E", 0), ("I", 0)])
+
+    def test_residue_assembly_dataset(self):
+        """X31: <stem>-0 from the whole file's chains' stored residue embeddings, beside a file's listed
+        assemblies."""
+        two = self.tmp / "two"
+        two.mkdir()
+        listed = _two_assemblies(two)
+        embeddings = self.tmp / "embeddings"
+        embeddings.mkdir()
+        for name in ("1acb", "1acb2"):
+            for chain in "AB":
+                (embeddings / f"{name}.{chain}.pt").write_bytes((_EMBEDDINGS / f"1acb.{chain}.pt").read_bytes())
+        dataset = ResidueAssemblyDatasetFromStructure(
+            src_stream=[("1acb", str(self.plain), "plain"), ("1acb2", str(listed), "listed")],
+            res_embedding_location=embeddings, src_location=SrcLocation.stream)
+        items = {name: tensor for tensor, name in (dataset[i] for i in range(len(dataset)))}
+        expected = {"plain-0": torch.cat([_embedding("A"), _embedding("B")]),
+                    "listed-1": torch.cat([_embedding("A"), _embedding("B")]), "listed-2": _embedding("B")}
+        self.assertEqual(sorted(items), sorted(expected))
+        for name, tensor in expected.items():
+            self.assertTrue(torch.equal(items[name].float(), tensor.float()), name)
+
+    def test_an_assembly_list_row_0_is_assembly_0(self):
+        """X31: a user's assembly list keeps its meaning: row "0" reads assembly "0", which this file does not have
+        (refused), never the whole file."""
+        dataset = ResidueAssemblyEmbeddingFromTensorFile(
+            src_stream=[("1acb", str(self.plain), "0", "1acb-0")], res_embedding_location=_EMBEDDINGS,
+            src_location=SrcLocation.stream)
+        with self.assertRaises(RefusalError):
+            dataset[0]
+
+
+class AssemblyRecordsDatasetTest(unittest.TestCase):
+    """EsmAssemblyFromStructure(records=True): every protein chain (A2) as (ESMProtein, AssemblyChainInfo), whose
+    embedded chains are, bit for bit, the plain pass's ESMProteins."""
+
+    def setUp(self):
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.cif = _two_copies(self.tmp)
+
+    def items(self, records, min_res_n=0, path=None, structure_format=StructureFormat.mmcif):
+        return list(EsmAssemblyFromStructure(src_stream=[("1acb", str(path or self.cif), "1acb")],
+                                             src_location=SrcLocation.stream, structure_format=structure_format,
+                                             min_res_n=min_res_n, records=records))
+
+    def test_embedded_chains_are_the_plain_items(self):
+        for min_res_n in (0, 64, 100):
+            with self.subTest(min_res_n=min_res_n):
+                (plain, name), = self.items(False, min_res_n)
+                (chains, record_name), = self.items(True, min_res_n)
+                self.assertEqual(record_name, name)
+                self.assertEqual([(i.geometry.name, i.copy) for _, i in chains],
+                                 [("A", 0), ("B", 0), ("A", 1), ("B", 1)])
+                embedded = [p for p, i in chains if i.embedded]
+                self.assertEqual(len(embedded), len(plain))
+                for a, b in zip(embedded, plain):
+                    self.assertEqual(a.sequence, b.sequence)
+                    self.assertTrue(np.array_equal(a.coordinates.numpy(), b.coordinates.numpy(), equal_nan=True))
+                self.assertEqual([i.embedded for _, i in chains], [i.n_res >= min_res_n for _, i in chains])
+
+    def test_pdb_copies(self):
+        (chains, _), = self.items(True, path=_two_copies_pdb(self.tmp), structure_format=StructureFormat.pdb)
+        self.assertEqual([(i.geometry.name, i.copy) for _, i in chains], [("E", 0), ("I", 0), ("E", 1), ("I", 1)])
+        self.assertTrue(all(i.entity == i.entity_seq_id for _, i in chains))
+
+    def test_no_embedded_chain_is_skipped(self):
+        with self.assertLogs(esm_assembly_from_structure.logger, level="WARNING") as logs:
+            self.assertEqual(self.items(True, min_res_n=1000), [])
+        self.assertIn("1acb-1 has no protein chain of at least 1000 residues", logs.output[0])
+
+    def test_a_chain_that_cannot_be_recorded_stops_the_pass(self):
+        """X32: an IOError naming the entry and the chain."""
+        from esm.utils.structure.protein_chain import ProteinChain
+        calls = []
+        original = ProteinChain.from_atomarray
+
+        def fail_on_fourth(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 4:
+                raise RuntimeError("boom")
+            return original(*args, **kwargs)
+        with mock.patch.object(ProteinChain, "from_atomarray", side_effect=fail_on_fourth):
+            with self.assertRaisesRegex(IOError, r"1acb-1: chain B:1: .*boom"):
+                self.items(True)
+
+    def test_the_provider_reads_entities_with_the_structure(self):
+        provider = StructureProvider()
+        with mock.patch.object(structure_provider, "get_structure_from_src", wraps=get_structure_from_src) as read:
+            structure, info = provider.get_structure("1acb", str(self.cif), assembly_id="1", entities=True)
+            again = provider.get_structure("1acb", str(self.cif), assembly_id="1", entities=True)
+            self.assertEqual(read.call_count, 1)
+            self.assertIs(again[0], structure)
+            self.assertIsInstance(info, EntityInfo)
+            plain = provider.get_structure("1acb", str(self.cif), assembly_id="1")
+            self.assertEqual(read.call_count, 2)
+            self.assertEqual(type(plain).__name__, "AtomArray")
+            self.assertEqual(read.call_args.kwargs["entities"], False)
 
 
 if __name__ == "__main__":

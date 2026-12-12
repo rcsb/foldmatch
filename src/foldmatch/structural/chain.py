@@ -1,0 +1,379 @@
+"""The chain path of the structural Stage 2: S8 code alignment, then the bounded TM-score of the aligned CA pairs.
+
+Per query, as the research scorer does it (``single_allvsall/code/sw_score.py``, run ``single_allvsall/full``):
+
+1. Smith-Waterman of the query's S8 query encodings (float16 ``[L, 64]``) against each target's S8 codes
+   (uint8 ``[L, 8]``) with the fmsw kernel (:func:`foldmatch.search.swkern.align`), at the system's chain setting
+   (s14: offset 0.25, gap open 5, gap extend 0.5), with traceback; targets in chunks of :data:`CHUNK`.
+2. The path's matched rows are mapped to CA residues through each side's ``row_ca`` (rows without a CA are dropped:
+   by residue key, as the records were built, never by position).
+3. E1's bounded TM-score of those fixed pairs (:func:`foldmatch.structural.tmscore.tm_score_bounded`), with the two
+   sides' full CA counts.
+4. Fewer than :data:`MIN_PAIRS` pairs (or no path) score 0. No cosine gate. ``tm = max(qtm, ttm)``.
+
+A pair the kernel skips (its similarity matrix exceeds :data:`foldmatch.search.swkern.DEFAULT_MAX_PAIR_CELLS`) has no
+score (NaN). A side of several chain records (:meth:`ChainSide.from_records`) is their rows in order, as the research
+scorer joined the chains of one file.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import List, Optional, Sequence, Tuple
+
+import numpy as np
+
+from foldmatch.structural import native
+from foldmatch.structural.records import NO_INS_CODE, ChainGeometry, ChainRecord
+from foldmatch.structural.tmscore import BoundedTM, Transform, tm_score_bounded
+
+#: Fewer aligned CA pairs than this score 0 (E0's rule).
+MIN_PAIRS = 3
+#: Targets per fmsw call.
+CHUNK = 2000
+
+#: A residue's key in alignments: (chain name, residue number, insertion code; "" = none).
+ResidueKey = Tuple[str, int, str]
+
+
+@dataclass(frozen=True)
+class ChainSide:
+    """One side's residue map: ``row_ca`` int64 ``[L]`` (each code row's index among the residues with a CA, ``-1``
+    for none), ``ca`` float64 ``[n_ca, 3]`` C-contiguous, and ``keys``, each row's :data:`ResidueKey`."""
+    row_ca: np.ndarray
+    ca: np.ndarray
+    keys: Tuple[ResidueKey, ...]
+
+    @property
+    def n_rows(self) -> int:
+        return len(self.row_ca)
+
+    @property
+    def n_ca(self) -> int:
+        return len(self.ca)
+
+    @classmethod
+    def from_records(cls, records: Sequence[ChainRecord]) -> "ChainSide":
+        """The rows of ``records`` in order (several records: their ``row_ca`` shifted by the CAs before them)."""
+        row_ca, ca, keys, off = [], [], [], 0
+        for rec in records:
+            r = np.asarray(rec.row_ca, dtype=np.int64)
+            row_ca.append(np.where(r >= 0, r + off, -1))
+            ca.append(np.asarray(rec.ca, dtype=np.float64))
+            keys.extend((rec.name, k[0], k[1]) for k in rec.row_keys())
+            off += rec.n_ca
+        return cls(row_ca=np.concatenate(row_ca) if row_ca else np.zeros(0, np.int64),
+                   ca=np.ascontiguousarray(np.concatenate(ca) if ca else np.zeros((0, 3))),
+                   keys=tuple(keys))
+
+    @classmethod
+    def from_geometry(cls, geometry: ChainGeometry) -> "ChainSide":
+        """A chain's side from its parse (:class:`~foldmatch.structural.records.ChainGeometry`): the rows with a
+        finite CA, in order, as :func:`foldmatch.structural.records.pack` records them."""
+        has = np.isfinite(geometry.ca).all(axis=1)
+        row_ca = np.full(len(geometry), -1, dtype=np.int64)
+        row_ca[has] = np.arange(int(has.sum()))
+        keys = tuple((geometry.name, int(r), "" if c == NO_INS_CODE else str(c))
+                     for r, c in zip(np.asarray(geometry.res_id).tolist(), geometry.ins_code.tolist()))
+        return cls(row_ca=row_ca, ca=np.ascontiguousarray(geometry.ca[has], dtype=np.float64), keys=keys)
+
+
+@dataclass(frozen=True)
+class ChainTarget:
+    """A database entry for the chain path: its S8 target codes (uint8 ``[L, code_bytes]``) and residue map."""
+    id: str
+    codes: np.ndarray
+    side: ChainSide
+
+    @classmethod
+    def from_records(cls, id: str, records: Sequence[ChainRecord]) -> "ChainTarget":
+        codes = np.ascontiguousarray(np.concatenate([np.asarray(r.codes, np.uint8) for r in records]))
+        side = ChainSide.from_records(records)
+        if len(codes) != side.n_rows:
+            raise ValueError(f"{id}: {len(codes)} code rows for {side.n_rows} residues")
+        return cls(id=id, codes=codes, side=side)
+
+
+@dataclass(frozen=True)
+class ChainQuery:
+    """A query for the chain path: its S8 query encodings (float16 ``[L, 64]``) and residue map."""
+    id: str
+    q16: np.ndarray
+    side: ChainSide
+
+    def __post_init__(self):
+        if self.q16.dtype != np.float16 or self.q16.ndim != 2 or len(self.q16) != self.side.n_rows:
+            raise ValueError(f"{self.id}: query encodings {self.q16.dtype} {self.q16.shape} for "
+                             f"{self.side.n_rows} residues")
+
+
+#: The statuses of a chain-path pair: scored, skipped by the kernel (too large; no score), failed (``on_error="warn"``).
+STATUSES = ("ok", "skipped", "error")
+#: The reason recorded on a pair the kernel skipped.
+SKIPPED_REASON = "too large for the code alignment kernel"
+
+
+@dataclass(frozen=True)
+class ChainScores:
+    """Per target (in the order given): ``qtm``, ``ttm`` float64, ``n_aligned`` int64 (aligned CA pairs), ``sw_score``
+    float32 (the code alignment's score), ``status`` (``"ok"``, ``"skipped"``: the kernel skipped the pair as too
+    large, ``"error"``: the pair failed under ``on_error="warn"``) and ``reason`` (``""`` for ok, the reason
+    otherwise). A skipped pair has NaN scores and 0 aligned pairs; a failed one ``qtm = ttm = 0.0``, 0 aligned pairs
+    and a NaN ``sw_score``."""
+    qtm: np.ndarray
+    ttm: np.ndarray
+    n_aligned: np.ndarray
+    sw_score: np.ndarray
+    status: np.ndarray
+    reason: Tuple[str, ...]
+
+    @property
+    def skipped(self) -> np.ndarray:
+        """``status == "skipped"``."""
+        return self.status == "skipped"
+
+    @property
+    def tm(self) -> np.ndarray:
+        """``max(qtm, ttm)`` (NaN for a skipped pair)."""
+        return np.maximum(self.qtm, self.ttm)
+
+
+@dataclass(frozen=True)
+class ChainAlignment:
+    """One pair's alignment (:func:`align_chains`): the scores, the aligned residue pairs the TM-score used
+    (``query_rows`` / ``target_rows``: code rows; ``query_keys`` / ``target_keys``: their residue keys) and the
+    superposition of the reported score (``transform``: ``x_target = R @ x_query + t``; ``None`` when there is none),
+    plus the full code-alignment path (``path``: int32 ``[P, 2]`` rows, ``-1`` = gap). ``status`` and ``reason`` as
+    :class:`ChainScores`'; a pair that is not ``ok`` has no pairs, path or transform."""
+    qtm: float
+    ttm: float
+    n_aligned: int
+    sw_score: float
+    status: str
+    query_rows: np.ndarray
+    target_rows: np.ndarray
+    query_keys: Tuple[ResidueKey, ...]
+    target_keys: Tuple[ResidueKey, ...]
+    transform: Optional[Transform]
+    path: np.ndarray
+    reason: str = ""
+
+    @property
+    def skipped(self) -> bool:
+        return self.status == "skipped"
+
+    @property
+    def tm(self) -> float:
+        return max(self.qtm, self.ttm)
+
+
+def _pairs(query: ChainSide, target: ChainSide, path: np.ndarray):
+    """The path's matched rows whose residues both have a CA: ``(query rows, target rows, query CA idx, target CA
+    idx)``."""
+    path = np.asarray(path).reshape(-1, 2)
+    pr = path[(path[:, 0] >= 0) & (path[:, 1] >= 0)]
+    qi, ti = query.row_ca[pr[:, 0]], target.row_ca[pr[:, 1]]
+    m = (qi >= 0) & (ti >= 0)
+    return pr[m, 0], pr[m, 1], qi[m], ti[m]
+
+
+def _score(query: ChainSide, target: ChainSide, path: np.ndarray, library) -> Tuple[int, Optional[BoundedTM], tuple]:
+    qr, tr, qi, ti = _pairs(query, target, path)
+    n = len(qi)
+    if n < MIN_PAIRS:
+        return n, None, (qr, tr)
+    return n, tm_score_bounded(query.ca[qi], target.ca[ti], query.n_ca, target.n_ca, library=library), (qr, tr)
+
+
+def _layout(targets: Sequence[ChainTarget]):
+    lens = np.array([len(t.codes) for t in targets], np.int64)
+    starts = np.zeros(len(targets), np.int64)
+    if len(targets) > 1:
+        np.cumsum(lens[:-1], out=starts[1:])
+    codes = np.ascontiguousarray(np.concatenate([t.codes for t in targets])) if targets else np.zeros((0, 8), np.uint8)
+    return codes, starts, lens
+
+
+def _chains_label(query: ChainSide, target: ChainSide) -> str:
+    """The chains of a pair in messages (:func:`~foldmatch.structural.failures.pair_label`): each query chain vs the
+    target's chains."""
+    from foldmatch.structural.failures import pair_label
+    tnames = list(dict.fromkeys(k[0] for k in target.keys))
+    return pair_label([(q, tnames) for q in dict.fromkeys(k[0] for k in query.keys)])
+
+
+def _query_prep(query: ChainQuery, kern) -> np.ndarray:
+    """The query's kernel prep, once per call. Query encodings the kernel refuses (NaN or Inf) are an
+    :class:`~foldmatch.errors.InternalError`: the query builders refuse them before (``chain_queries``), so reaching
+    the scorer with them is a bug, never a refusal."""
+    from foldmatch.errors import InternalError
+    from foldmatch.search import swkern
+    try:
+        return swkern.query_prep(np.ascontiguousarray(query.q16), kern)
+    except ValueError as e:
+        raise InternalError(f"{query.id}: the query encodings cannot be prepared for the code alignment kernel: "
+                            f"{e}") from e
+
+
+def score_chains(query: ChainQuery, targets: Sequence[ChainTarget], system, *, kernel=None,
+                 library: Optional[native.Library] = None, chunk: int = CHUNK,
+                 on_error: str = "raise") -> ChainScores:
+    """The chain path's scores of ``query`` against every target (module docstring).
+
+    ``on_error`` (:mod:`foldmatch.structural.failures`): what a failure of one pair does. ``"raise"`` (the default)
+    raises :class:`~foldmatch.errors.PairScoringError` naming the pair and the stage (``"code alignment"``,
+    ``"TM-score"``); ``"warn"`` logs one WARNING for the pair and scores it 0 with status ``error``. A chunk of
+    targets whose code alignment fails is aligned again one target per call, so the failure is the pair's that fails
+    alone, and every other pair's bits are those of the chunked call (a chunk whose targets all align alone logs one
+    WARNING with the chunk's exception). Only ``Exception`` is handled: KeyboardInterrupt
+    and SystemExit propagate. The query's kernel prep is not a pair's: query encodings it refuses (NaN or Inf) raise
+    :class:`~foldmatch.errors.InternalError`. No summary is logged (the rerank's). Another ``on_error`` is a
+    ``ValueError``.
+
+    Runs with BLAS at one thread (``code_alignment._in_process_regime``): the limit is process-wide, so other threads
+    of the process run BLAS at one thread while the call is active."""
+    from foldmatch.search import code_alignment
+    from foldmatch.structural.failures import check_on_error
+    mode = check_on_error(on_error)
+    with code_alignment._in_process_regime():
+        return _score_chains(query, targets, system, kernel, library, int(chunk), mode)
+
+
+def _score_chains(query, targets, system, kernel, library, chunk, on_error) -> ChainScores:
+    from foldmatch.search import swkern
+    from foldmatch.structural.failures import logger, pair_failed
+    kern = kernel or swkern.load()
+    lib = library or native.load()
+    params = system.setting_chain.params()
+    n = len(targets)
+    qtm = np.full(n, np.nan)
+    ttm = np.full(n, np.nan)
+    n_aligned = np.zeros(n, np.int64)
+    sw = np.full(n, np.nan, np.float32)
+    status = np.full(n, "ok", dtype="<U7")
+    reason = [""] * n
+    if not n:
+        return ChainScores(qtm, ttm, n_aligned, sw, status, ())
+
+    def failed(j, exc, stage):
+        reason[j] = pair_failed(exc, on_error, query=query.id, target=targets[j].id, stage=stage,
+                                chains=_chains_label(query.side, targets[j].side))
+        status[j] = "error"
+        qtm[j] = ttm[j] = 0.0
+        n_aligned[j] = 0
+        sw[j] = np.nan
+
+    def scored(j, r, k):
+        if r.skipped[k]:
+            status[j], reason[j] = "skipped", SKIPPED_REASON
+            return
+        qtm[j] = ttm[j] = 0.0
+        sw[j] = r.scores[k]
+        try:
+            path = r.path_of(k)
+        except Exception as e:  # noqa: BLE001 -- one pair's failure; not BaseException
+            failed(j, e, "code alignment")
+            return
+        try:
+            count, res, _ = _score(query.side, targets[j].side, path, lib)
+        except Exception as e:  # noqa: BLE001
+            failed(j, e, "TM-score")
+            return
+        n_aligned[j] = count
+        if res is not None:
+            qtm[j], ttm[j] = res.qtm, res.ttm
+
+    qp = _query_prep(query, kern)
+    codes, starts, lens = _layout(targets)
+    for c0 in range(0, n, chunk):
+        js = np.arange(c0, min(n, c0 + chunk))
+        try:
+            r = swkern.align(qp, codes, starts[js], params, lengths=lens[js], kernel=kern)
+        except Exception as chunk_exc:  # noqa: BLE001 -- a chunk's failure: each of its pairs alone says whose it is
+            n_failed = 0
+            for j in js.tolist():
+                one = np.array([j])
+                try:
+                    r1 = swkern.align(qp, codes, starts[one], params, lengths=lens[one], kernel=kern)
+                except Exception as e:  # noqa: BLE001
+                    n_failed += 1
+                    failed(j, e, "code alignment")
+                    continue
+                scored(j, r1, 0)
+            if not n_failed:                                # no pair to blame: the chunk's failure is still said
+                logger.warning(f"structural Stage 2: code alignment of {len(js)} target(s) of query {query.id} "
+                               f"failed as one call ({type(chunk_exc).__name__}: {chunk_exc}); each aligned alone")
+                logger.debug("structural Stage 2: traceback of the failed chunk", exc_info=chunk_exc)
+            continue
+        for k, j in enumerate(js.tolist()):
+            scored(j, r, k)
+    return ChainScores(qtm, ttm, n_aligned, sw, status, tuple(reason))
+
+
+def align_chains(query: ChainQuery, target: ChainTarget, system, *, kernel=None,
+                 library: Optional[native.Library] = None, on_error: str = "raise") -> ChainAlignment:
+    """One pair's chain-path alignment, with the aligned residue pairs and the superposition (D8: the library API;
+    the scores equal :func:`score_chains`'s). ``on_error`` as :func:`score_chains`'s (a failed pair under ``"warn"``:
+    status ``error``, scores 0, no pairs). Runs with BLAS at one thread, process-wide, for the call."""
+    from foldmatch.search import code_alignment
+    from foldmatch.structural.failures import check_on_error
+    mode = check_on_error(on_error)
+    with code_alignment._in_process_regime():
+        return _align_chains(query, target, system, kernel, library, mode)
+
+
+def _align_chains(query, target, system, kernel, library, on_error) -> ChainAlignment:
+    from foldmatch.search import swkern
+    from foldmatch.structural.failures import pair_failed
+    kern = kernel or swkern.load()
+    lib = library or native.load()
+    qp = _query_prep(query, kern)
+    empty = np.zeros(0, np.int64)
+    stage = "code alignment"
+    try:
+        codes, starts, lens = _layout([target])
+        r = swkern.align(qp, codes, starts, system.setting_chain.params(), lengths=lens, kernel=kern)
+        if r.skipped[0]:
+            return ChainAlignment(np.nan, np.nan, 0, float("nan"), "skipped", empty, empty, (), (), None,
+                                  np.zeros((0, 2), np.int32), SKIPPED_REASON)
+        sw = float(r.scores[0])
+        path = np.asarray(r.path_of(0)).reshape(-1, 2).copy()
+        stage = "TM-score"
+        count, res, (qr, tr) = _score(query.side, target.side, path, lib)
+    except Exception as e:  # noqa: BLE001 -- the pair's failure; not BaseException
+        reason = pair_failed(e, on_error, query=query.id, target=target.id, stage=stage,
+                             chains=_chains_label(query.side, target.side))
+        return ChainAlignment(0.0, 0.0, 0, float("nan"), "error", empty, empty, (), (), None,
+                              np.zeros((0, 2), np.int32), reason)
+    qtm = ttm = 0.0
+    transform = None
+    if res is not None:
+        qtm, ttm = res.qtm, res.ttm
+        transform = res.transform_q if qtm >= ttm else res.transform_t
+    return ChainAlignment(qtm=qtm, ttm=ttm, n_aligned=count, sw_score=sw, status="ok",
+                          query_rows=qr.astype(np.int64), target_rows=tr.astype(np.int64),
+                          query_keys=tuple(query.side.keys[i] for i in qr.tolist()),
+                          target_keys=tuple(target.side.keys[i] for i in tr.tolist()),
+                          transform=transform, path=path)
+
+
+def query_encodings(rows, head) -> np.ndarray:
+    """A chain's S8 query encodings from its ESM3 rows ``[L + 2, 1536]`` (BOS and EOS included) and the system's head
+    (:class:`foldmatch.model.residue_code_encoder.ResidueCodeHead`): ``encode_query`` of rows ``1..L``, as the build's
+    structure records encode rows ``1..L`` (``modules/residue_payloads.py``), float16 C-contiguous ``[L, 64]``."""
+    return np.ascontiguousarray(head.encode_query(rows[1:-1]).cpu().numpy(), dtype=np.float16)
+
+
+def query_from_rows(id: str, rows, geometry: ChainGeometry, head) -> ChainQuery:
+    """A chain's query from its ESM3 rows with coordinates (``[L + 2, 1536]``, BOS and EOS included), its parse and
+    the system's head: :func:`query_encodings`."""
+    if rows.dim() != 2 or rows.shape[0] != len(geometry) + 2:
+        raise ValueError(f"{id}: ESM3 gave {tuple(rows.shape)} rows for {len(geometry)} residues "
+                         f"(expected {len(geometry) + 2} with BOS and EOS)")
+    return ChainQuery(id=id, q16=query_encodings(rows, head), side=ChainSide.from_geometry(geometry))
+
+
+def targets_from_store(store, ids: Sequence[str]) -> List[ChainTarget]:
+    """The chain-path targets of ``ids`` from a structure store (:class:`foldmatch.structural.store.StructureStore`),
+    in the order of ``ids``."""
+    records = store.get(ids)
+    return [ChainTarget.from_records(i, records[i]) for i in ids]

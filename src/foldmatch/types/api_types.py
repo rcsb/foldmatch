@@ -13,6 +13,13 @@ class StructureFormat(str, Enum):
     mmcif = "mmcif"
     bciff = "binarycif"
 
+
+def default_structure_extension(structure_format) -> str:
+    """The file extension ``build structures`` and ``query structures`` look for when ``--file-extension`` is not
+    given: ``.pdb``, ``.cif`` or ``.bcif`` (uncompressed; a file's stem is its id)."""
+    return {StructureFormat.mmcif: ".cif", StructureFormat.bciff: ".bcif"}.get(StructureFormat(structure_format),
+                                                                                ".pdb")
+
 class Granularity(str, Enum):
     chain = "chain"
     assembly = "assembly"
@@ -112,6 +119,22 @@ class FormatMode(str, Enum):
     """
     headless_tsv = "headless_tsv"  # tab-separated, no header row (default)
     tsv = "tsv"                    # tab-separated with a header row
+
+
+class StructureScoring(str, Enum):
+    """Scoring of ``fm-search query structure`` / ``query structures`` (P11 D6): ``embedding`` ranks Stage 1's hits by
+    the embedding score (the default for now); ``structure`` re-scores them with the structural Stage 2 (S8 code
+    alignment + TM-score, from the database's structure store) and ranks them by TM-score."""
+    embedding = "embedding"
+    structure = "structure"
+
+
+class OnPairError(str, Enum):
+    """What a failure while scoring one query-target pair of the structural Stage 2 does (``--on-pair-error``, the
+    library's ``on_error``; P11 A3): ``raise`` stops the run with the error (the default); ``warn`` scores the pair 0
+    with status ``error``, logs a warning naming it and goes on. (Member ``raise_``: ``raise`` is a keyword.)"""
+    raise_ = "raise"
+    warn = "warn"
 
 
 class ScoringChoice(str, Enum):

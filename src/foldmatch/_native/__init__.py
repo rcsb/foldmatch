@@ -16,6 +16,13 @@ ISA         built on               extra compile flags
 Every x86_64 library is compiled with ``-march=x86-64 -mtune=generic`` first, so a compiler that defaults to a newer
 ``-march`` cannot put AVX2 code into the sse2 or generic library (see :mod:`foldmatch._native.build`).
 
+Structural kernels (``fmstruct``)
+    The structural Stage 2 (:mod:`foldmatch.structural`) uses a second library, ``_fmstruct<suffix>``: the TM-score,
+    bounded-search, polish, TMc and mapper kernels of the research pipeline, copied byte for byte into ``fmstruct/``
+    (``FMSTRUCT_SOURCE_FILES``, provenance in ``fmstruct/VENDORED.md``) plus FoldMatch's own ``fmstruct/fmstruct.c``.
+    One library per machine (scalar double code, no ISA variants), compiled with the research flags
+    ``-O2 -std=c99 -ffp-contract=off -fno-fast-math`` (strict IEEE) and loaded by :mod:`foldmatch.structural.native`.
+
 Wheels ship the libraries next to this file. Editable installs and source checkouts build them in place with
 ``python -m foldmatch._native.build`` (the libraries are gitignored). This module only locates files; it never
 compiles and never imports numpy or torch.
@@ -85,6 +92,57 @@ def source_sha256(source_dir: Optional[Path] = None) -> Optional[str]:
     d = Path(source_dir) if source_dir is not None else SOURCE_DIR
     h = hashlib.sha256()
     for name in SOURCE_FILES:
+        p = d / name
+        if not p.is_file():
+            return None
+        data = p.read_bytes()
+        h.update(name.encode("ascii") + b"\0" + str(len(data)).encode("ascii") + b"\0")
+        h.update(data)
+    return h.hexdigest()
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# the structural kernels (fmstruct)
+# ---------------------------------------------------------------------------------------------------------------------
+FMSTRUCT_DIR = NATIVE_DIR / "fmstruct"
+#: Every source file of the fmstruct library (paths relative to ``fmstruct/``), in source-sha256 order.
+FMSTRUCT_SOURCE_FILES = ("fmstruct.c", "e0/tm_kernel.c", "e0/d1_seed_kernel.c", "e1/e1bounded.c", "e1/e1polish.c",
+                         "e1b/tmc_kernel_e1b.c", "e1b/vendor/e0/tm_kernel.c", "d1x/d1x_kernel.c")
+#: The compilation units (each its own object file) and the extra macros of each. ``e1bounded.c`` and
+#: ``tmc_kernel_e1b.c`` each include a copy of ``tm_kernel.c`` (as the research libraries were built), so the TMc
+#: unit's copies of E0's seven exported functions are renamed to keep one definition of each name in the library.
+FMSTRUCT_UNITS = (
+    ("fmstruct.c", ()),
+    ("e1/e1bounded.c", ()),
+    ("e1/e1polish.c", ()),
+    ("e1b/tmc_kernel_e1b.c", tuple(f"-D{n}=fmstruct_tmc_{n}" for n in (
+        "e0_tm_kernel_version", "e0_kabsch", "e0_tmscore8_search", "e0_params_final", "e0_params_search",
+        "e0_tm_out_size", "e0_tm_score"))),
+    ("e0/d1_seed_kernel.c", ()),
+    ("d1x/d1x_kernel.c", ()),
+)
+
+
+def fmstruct_library_filename() -> str:
+    return f"_fmstruct{library_suffix()}"
+
+
+def find_fmstruct_library(search_dirs: Optional[Iterable[Path]] = None) -> Optional[Path]:
+    """Path of the fmstruct library in ``search_dirs`` (default: this package directory), or None."""
+    for d in (search_dirs if search_dirs is not None else (NATIVE_DIR,)):
+        p = Path(d) / fmstruct_library_filename()
+        if p.is_file():
+            return p
+    return None
+
+
+def fmstruct_source_sha256(source_dir: Optional[Path] = None) -> Optional[str]:
+    """sha256 identifying the fmstruct source (same construction as :func:`source_sha256`, over
+    ``FMSTRUCT_SOURCE_FILES`` with their relative paths as names). Embedded in the library
+    (``fmstruct_source_sha256()``). None when a source file is missing."""
+    d = Path(source_dir) if source_dir is not None else FMSTRUCT_DIR
+    h = hashlib.sha256()
+    for name in FMSTRUCT_SOURCE_FILES:
         p = d / name
         if not p.is_file():
             return None

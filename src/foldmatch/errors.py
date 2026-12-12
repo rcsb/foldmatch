@@ -9,6 +9,8 @@ The command-line exit codes follow one rule:
 Dependency-free, so any module (and Stage-2 workers) can import it.
 """
 
+from typing import Optional
+
 
 class RefusalError(ValueError):
     """A read-only check refused the run: the input, the database or the installation cannot serve the request.
@@ -54,3 +56,24 @@ class InternalError(RuntimeError):
     e.g. when the esm-codes Stage-2 traceback score differs from the round-1 score behind the reported E-value (P6.4).
     Not a ``ValueError``: the command-line tools do not report it as a one-line refusal.
     """
+
+
+class PairScoringError(InternalError):
+    """Scoring one (query, target) pair of the structural Stage 2 failed (an exception the scorer did not expect).
+
+    Raised by the structural reranks and scorers with ``on_error="raise"`` (the default), naming the pair:
+    ``query`` and ``target`` (the ids), ``stage`` (where it failed: ``"target record"``, ``"step 1"``,
+    ``"code alignment"``, ...) and ``chains`` (the chain pair(s) being scored, e.g. ``"A vs B,C:1"``), each None when
+    unknown. The original exception is its ``__cause__``. An :class:`InternalError`, not a ``ValueError``: the
+    command-line tools end with its traceback (exit status 1) instead of a one-line refusal, and ``query structures``
+    does not skip the file on it. With ``on_error="warn"`` the pair is scored 0 (status ``error``) and a warning
+    names it instead.
+    """
+
+    def __init__(self, message: str, *, query: Optional[str] = None, target: Optional[str] = None,
+                 stage: Optional[str] = None, chains: Optional[str] = None):
+        super().__init__(message)
+        self.query = query
+        self.target = target
+        self.stage = stage
+        self.chains = chains

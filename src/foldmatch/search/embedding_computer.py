@@ -9,6 +9,7 @@ from foldmatch.inference.assembly_complete_inference import predict as assembly_
 from foldmatch.inference.chain_complete_inference import predict as chain_predict
 from foldmatch.types.api_types import (
     StructureFormat,
+    default_structure_extension,
     SrcLocation,
     OutFormat,
     Accelerator,
@@ -17,7 +18,8 @@ from foldmatch.types.api_types import (
 from foldmatch.search.query_encodings import QueryEncodingIndex
 # run_shard_files and shard_run_ids live with the shard schema (torch-free); they are imported from here too.
 from foldmatch.search.residue_shards import (
-    _SHARD_PREFIX, ResidueCodeBatch, check_residue_output, iter_residue_codes, run_shard_files, shard_run_ids,
+    _SHARD_PREFIX, ASSEMBLY_STRUCTURE_RECORD, STRUCTURE_RECORD, ResidueCodeBatch, check_residue_output,
+    iter_residue_codes, run_shard_files, shard_run_ids,
 )
 from foldmatch.utils.dist import RUN_ID_ENV, exported_run_id, is_run_id, run_id
 from foldmatch.utils.fasta import read_id_at, read_record_at
@@ -78,10 +80,17 @@ class EmbeddingComputer:
             accelerator: Accelerator = Accelerator.auto,
             devices: Devices = 'auto',
             strategy: Strategy = Strategy.auto,
+            structure_system=None,
     ):
-        """Compute chain or assembly embeddings from a directory of structure files."""
+        """Compute chain or assembly embeddings from a directory of structure files.
+
+        ``structure_system`` (a structure-code system or its name) also writes the structure records to the shards:
+        each chain's (residue output ``structure_record``) at chain granularity, each assembly entry's, every protein
+        chain of it whatever ``min_res`` (``assembly_structure_record``), at assembly granularity; read back with
+        :func:`foldmatch.structural.store.iter_structure_records`. Returns once every rank has left the pass, so rank 0
+        may read the shards."""
         if file_extension is None:
-            file_extension = '.cif' if structure_format == StructureFormat.mmcif else '.pdb'
+            file_extension = default_structure_extension(structure_format)
 
         structure_folder = Path(structure_folder)
         if not structure_folder.exists():
@@ -116,6 +125,8 @@ class EmbeddingComputer:
                     strategy=strategy,
                     out_format=OutFormat.parquet,
                     return_predictions=False,
+                    **({} if structure_system is None else {"residue_output": STRUCTURE_RECORD,
+                                                            "scoring_system": structure_system}),
                 )
             else:
                 assembly_predict(
@@ -136,7 +147,12 @@ class EmbeddingComputer:
                     strategy=strategy,
                     out_format=OutFormat.parquet,
                     return_predictions=False,
+                    **({} if structure_system is None else {"residue_output": ASSEMBLY_STRUCTURE_RECORD,
+                                                            "scoring_system": structure_system}),
                 )
+        # A rank's shard is complete only once that rank has left the pass: wait for every rank, so rank 0 may read
+        # the shards as soon as this returns.
+        _wait_for_every_rank()
 
     def compute_from_fasta(
             self,
@@ -450,15 +466,22 @@ def compute_from_structure_file(
     if granularity != 'chain' and granularity != 'assembly':
         raise ValueError(f"Unknown granularity value {granularity}")
 
-    structure_name = query_path.stem
-    logging.info(f"Processing residue embeddings: {structure_name}")
+    foldmatch = load_foldmatch(min_res=min_res, max_res=max_res, accelerator=accelerator)
+    ids, arr = structure_file_embeddings(foldmatch, query_path, structure_format=structure_format,
+                                         granularity=granularity, chain_id=chain_id, assembly_id=assembly_id)
+    if ids:
+        yield ids, arr
 
+
+def load_foldmatch(min_res: int = 10, max_res: int = None, accelerator: Accelerator = Accelerator.auto):
+    """A :class:`foldmatch.foldmatch.FoldMatch` with ESM3 and the aggregator loaded on the accelerator's device."""
     from foldmatch.foldmatch import FoldMatch
     foldmatch = FoldMatch(
         min_res=min_res,
         max_res=max_res
     )
     import torch
+    accelerator = getattr(accelerator, "value", accelerator)
     if accelerator == "auto":
         torch_device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     elif accelerator == "cpu":
@@ -466,6 +489,18 @@ def compute_from_structure_file(
     else:
         torch_device = torch.device("cuda")
     foldmatch.load_models(device=torch_device)
+    return foldmatch
+
+
+def structure_file_embeddings(foldmatch, query_structure: Path,
+                              structure_format: StructureFormat = StructureFormat.mmcif,
+                              granularity: Granularity = Granularity.chain, chain_id: str = None,
+                              assembly_id: str = None):
+    """``(ids, [B, D] float32)`` of one structure file with a loaded FoldMatch (:func:`load_foldmatch`), as
+    :func:`compute_from_structure_file` computes them; a file without a chain to embed is refused (ValueError)."""
+    query_path = Path(query_structure)
+    structure_name = query_path.stem
+    logging.info(f"Processing residue embeddings: {structure_name}")
 
     residue_embeddings = foldmatch.residue_embedding_by_chain(
         src_structure=query_structure,
@@ -504,6 +539,5 @@ def compute_from_structure_file(
         embeddings.append(full_embedding)
 
     if not ids:
-        return
-    arr = np.ascontiguousarray(np.stack(embeddings).astype(np.float32, copy=False))
-    yield ids, arr
+        return [], np.zeros((0, 0), np.float32)
+    return ids, np.ascontiguousarray(np.stack(embeddings).astype(np.float32, copy=False))

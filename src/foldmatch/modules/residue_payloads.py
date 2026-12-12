@@ -4,7 +4,8 @@ import logging
 
 import numpy as np
 
-from foldmatch.search.residue_shards import QUERY_ENCODING_DTYPE, RESIDUE_CODES, check_residue_output
+from foldmatch.search.residue_shards import ASSEMBLY_STRUCTURE_RECORD, QUERY_ENCODING_DTYPE, RESIDUE_CODES, \
+    STRUCTURE_RECORD, check_residue_output
 from foldmatch.utils.sequence import normalize_sequence, seq_sha1
 
 logger = logging.getLogger(__name__)
@@ -28,14 +29,18 @@ class ResiduePayloads:
     empty payload is an empty ``[0, 8]`` table, and which raises after the pass when there are any
     (``ResidueCodesPass.check_after_pass``); otherwise they go to a build's or a query's shards, whose validation
     refuses an empty one after the pass.
+
+    An assembly pass (``assembly_structure_record``, :meth:`_assembly_payload`) makes one payload per assembly entry
+    from every protein chain of it: a chain that cannot be recorded leaves the whole entry's payload empty.
     """
 
     def _init_residue_payloads(self, residue_head=None, residue_output=None, code_files: bool = False):
         residue_output = check_residue_output(residue_output)
         if (residue_head is None) != (residue_output is None):
             raise ValueError("residue_head and residue_output go together: pass both (a residue pass) or neither")
-        if code_files and residue_output != RESIDUE_CODES:
-            raise ValueError(f"code files hold {RESIDUE_CODES}, not {residue_output or 'no residue output'}")
+        if code_files and residue_output not in (RESIDUE_CODES, STRUCTURE_RECORD, ASSEMBLY_STRUCTURE_RECORD):
+            raise ValueError(f"code files hold {RESIDUE_CODES}, {STRUCTURE_RECORD} or {ASSEMBLY_STRUCTURE_RECORD}, "
+                             f"not {residue_output or 'no residue output'}")
         self.residue_head = residue_head
         self.residue_output = residue_output
         self.code_files = bool(code_files)
@@ -54,16 +59,20 @@ class ResiduePayloads:
                 )
 
     def _residue_payloads(self, prot_batch, prot_embeddings):
-        """``(payloads, seq_sha1s)`` of a batch, as tuples, from its proteins' ESM3 embeddings."""
+        """``(payloads, seq_sha1s)`` of a batch, as tuples, from its proteins' ESM3 embeddings. A
+        ``structure_record`` pass takes ``(esm_prot, name, geometry)`` items
+        (:class:`foldmatch.structural.records.ChainGeometry`), the others ``(esm_prot, name)``."""
         payloads = []
         digests = []
-        for (esm_prot, name), embeddings in zip(prot_batch, prot_embeddings):
-            payload, digest = self._residue_payload(esm_prot.sequence, name, embeddings)
+        for item, embeddings in zip(prot_batch, prot_embeddings):
+            esm_prot, name = item[0], item[1]
+            geometry = item[2] if len(item) > 2 else None
+            payload, digest = self._residue_payload(esm_prot.sequence, name, embeddings, geometry)
             payloads.append(payload)
             digests.append(digest)
         return tuple(payloads), tuple(digests)
 
-    def _residue_payload(self, sequence, name, embeddings):
+    def _residue_payload(self, sequence, name, embeddings, geometry=None):
         """``(payload bytes, 20-byte seq_sha1)`` of one protein; an empty payload instead of any exception."""
         sequence = sequence or ""
         if not sequence.isascii():
@@ -76,12 +85,60 @@ class ResiduePayloads:
                                       f"(expected {len(sequence) + 2} with BOS and EOS)"), digest
         try:
             rows = embeddings[1:-1]  # S1: residues 1..L, BOS and EOS removed (a view; the embeddings are untouched)
+            if self.residue_output == STRUCTURE_RECORD:
+                from foldmatch.structural.records import pack
+                if geometry is None:
+                    raise ValueError("no chain geometry (the dataset was not asked for structure records)")
+                return pack(self.residue_head.encode_target(rows).cpu().numpy(), geometry, sequence), digest
             if self.residue_output == RESIDUE_CODES:
                 payload = self.residue_head.encode_target(rows).cpu().numpy()
             else:
                 payload = np.ascontiguousarray(self.residue_head.encode_query(rows).cpu().numpy(),
                                                dtype=QUERY_ENCODING_DTYPE)
             return payload.tobytes(), digest
+        except Exception as e:  # noqa: BLE001  (never raise inside the distributed pass; validated after it)
+            return self._failed(name, f"{type(e).__name__}: {e}"), digest
+
+    def _assembly_payload(self, name, chains, rows):
+        """``(payload bytes, 20-byte seq_sha1)`` of one assembly entry (``assembly_structure_record``): ``chains`` its
+        ``(ESMProtein, AssemblyChainInfo)`` (every protein chain, in entry order;
+        :func:`foldmatch.structural.records.assembly_chains`) and ``rows`` their ESM3 rows ``[L + 2, D]``. Per chain:
+        the head's target codes of rows ``1..L`` with its geometry (:func:`~foldmatch.structural.records.pack`), its
+        chain vector (:func:`foldmatch.utils.data.chain_vector`: the chain alone in a batch of one, float32) and the
+        SHA-1 of its sequence; all of them packed by :func:`~foldmatch.structural.records.pack_assembly`. The entry's
+        seq_sha1 is the SHA-1 of its chains' seq_sha1 concatenated in entry order. A chain that cannot be recorded
+        (a non-ASCII sequence, ESM3 rows that are not ``L + 2``, an encoding or a vector that failed) leaves the
+        entry's payload empty, never an exception."""
+        digests = []
+        for protein, _ in chains:
+            sequence = protein.sequence or ""
+            if sequence.isascii():
+                digests.append(seq_sha1(sequence))
+            else:
+                digests.append(hashlib.sha1(normalize_sequence(sequence, allow_non_ascii=True)
+                                            .encode("utf-8", "surrogatepass")).digest())
+        digest = hashlib.sha1(b"".join(digests)).digest()
+        try:
+            from foldmatch.structural.failures import chain_label
+            from foldmatch.structural.records import pack, pack_assembly
+            from foldmatch.utils.data import chain_vector
+            if len(rows) != len(chains):
+                raise ValueError(f"{len(chains)} chains but {len(rows)} ESM3 row tables")
+            parts = []
+            for (protein, info), embeddings, chain_digest in zip(chains, rows, digests):
+                label = chain_label(info.geometry.name, info.copy)
+                sequence = protein.sequence or ""
+                if not sequence.isascii():
+                    return self._failed(name, f"chain {label}: the sequence is not ASCII"), digest
+                if embeddings.dim() != 2 or embeddings.shape[0] != len(sequence) + 2:
+                    return self._failed(name, f"chain {label}: ESM3 gave {tuple(embeddings.shape)} rows for "
+                                              f"{len(sequence)} residues (expected {len(sequence) + 2} with BOS and "
+                                              f"EOS)"), digest
+                record = pack(self.residue_head.encode_target(embeddings[1:-1]).cpu().numpy(), info.geometry,
+                              sequence)
+                vector = chain_vector(self.aggregator, embeddings).cpu().numpy()
+                parts.append((record, info, vector, chain_digest))
+            return pack_assembly(parts), digest
         except Exception as e:  # noqa: BLE001  (never raise inside the distributed pass; validated after it)
             return self._failed(name, f"{type(e).__name__}: {e}"), digest
 

@@ -4,7 +4,7 @@ from lightning import LightningModule
 
 from foldmatch.modules.residue_payloads import ResiduePayloads
 from foldmatch.utils.data import collate_seq_embeddings
-from foldmatch.utils.esm.loaders import per_residue_embedding
+from foldmatch.utils.esm.loaders import esm_to_device, per_residue_embedding
 from foldmatch.utils.model import release_mps_cache
 
 logger = logging.getLogger(__name__)
@@ -41,12 +41,14 @@ class ChainCompleteModule(ResiduePayloads, LightningModule):
         self._init_residue_payloads(residue_head, residue_output, code_files)
 
     def on_predict_start(self):
+        esm_to_device(self.esm3, self.device)  # the training state (esm_to_device); Lightning built it on the CPU
         logger.info(f"ESM + Aggregator device: {self.device} | {self.trainer.global_rank + 1}/{self.trainer.world_size}")
 
     def predict_step(self, prot_batch, batch_idx):
         prot_embeddings = []
         prot_names = []
-        for esm_prot, name in prot_batch:
+        for item in prot_batch:  # (esm_prot, name), or (esm_prot, name, geometry) for structure records
+            esm_prot, name = item[0], item[1]
             embeddings = per_residue_embedding(self.esm3, esm_prot)
             prot_embeddings.append(embeddings)
             prot_names.append(name)

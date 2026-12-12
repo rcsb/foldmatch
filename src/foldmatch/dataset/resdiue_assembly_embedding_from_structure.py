@@ -9,11 +9,14 @@ from foldmatch.dataset.utils import STRUCTURE_LIST_DEFAULT_NAME, get_structure_l
 from foldmatch.types.api_types import SrcLocation, StructureLocation, StructureFormat, ResEmbeddingFormat, \
     FileOrStreamTuple
 from foldmatch.utils.data import stringio_from_url
-from foldmatch.utils.structure_parser import get_assemblies
+from foldmatch.utils.structure_parser import WHOLE_FILE_ASSEMBLY_ID, assembly_ids
 from foldmatch.utils.structure_provider import StructureProvider
 
 
 class ResidueAssemblyDatasetFromStructure(ResidueAssemblyEmbeddingFromTensorFile):
+    """The assembly embeddings of each assembly of each structure, from its chains' stored residue embeddings: one item
+    per assembly the file lists, <name>-<assembly ID>, or, for a file that lists none, one item for the whole file,
+    <name>-0 (WHOLE_FILE_ASSEMBLY_ID), read without an assembly."""
 
     STREAM_NAME_ATTR = 'stream_name'
     STREAM_ATTR = 'stream'
@@ -39,6 +42,9 @@ class ResidueAssemblyDatasetFromStructure(ResidueAssemblyEmbeddingFromTensorFile
         # One provider for the listing of the assemblies and the reading of each: the last file downloaded to list its
         # assemblies is not downloaded again to read them
         structure_provider = structure_provider if structure_provider is not None else StructureProvider()
+        # The item names of the whole-file rows: their assembly ID column holds WHOLE_FILE_ASSEMBLY_ID, and they are
+        # read without an assembly (an assembly list row "0" still means assembly "0")
+        self.__whole_file = set()
         super().__init__(
             src_stream=self.__get_assemblies(src_stream, structure_provider),
             res_embedding_location=res_embedding_location,
@@ -71,7 +77,14 @@ class ResidueAssemblyDatasetFromStructure(ResidueAssemblyEmbeddingFromTensorFile
                 self.structure_format
             )
             item_name = row[ResidueAssemblyDatasetFromStructure.ITEM_NAME_ATTR]
-            for assembly_id in get_assemblies(structure=structure, structure_format=self.structure_format):
+            ids = assembly_ids(structure=structure, structure_format=self.structure_format)
+            if not ids:
+                self.__whole_file.add(f"{item_name}-{WHOLE_FILE_ASSEMBLY_ID}")
+            for assembly_id in (ids or (WHOLE_FILE_ASSEMBLY_ID,)):
                 assemblies.append((src_name, src_structure, str(assembly_id), f"{item_name}-{assembly_id}"))
 
         return tuple(assemblies)
+
+    def _assembly_id(self, assembly_id, item_name):
+        # A whole-file row is read without an assembly
+        return None if item_name in self.__whole_file else assembly_id

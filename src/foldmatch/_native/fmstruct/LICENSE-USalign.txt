@@ -1,0 +1,33 @@
+Third-party notice: US-align
+
+The following files of foldmatch/_native/fmstruct are ports of, or include
+ports of, US-align (version 20260911, git fcb0f9d) code:
+
+  e0/tm_kernel.c             a line-by-line port (basic_fun.h, Kabsch.h,
+                             param_set.h, TMalign.h)
+  e1b/vendor/e0/tm_kernel.c  a byte copy of e0/tm_kernel.c
+  e1/e1bounded.c             includes e0/tm_kernel.c
+  e1b/tmc_kernel_e1b.c       includes e1b/vendor/e0/tm_kernel.c
+  e1/e1polish.c              ports of MMalign.h (MMalign_search), se.h
+                             (se_main) and NW.h (NWDP_SE)
+
+US-align's notice, reference information and copyright notice follow, as
+its license requires.
+
+   US-align: universal structure alignment of monomeric and complex proteins
+   and nucleic acids
+
+   References to cite:
+   (1) Chengxin Zhang, Lydia Freddolino, Yang Zhang (2026)
+       Nat Protoc. 21, 517-541.
+   (2) Chengxin Zhang, Morgan Shine, Anna Marie Pyle, Yang Zhang
+       (2022) Nat Methods. 19(9), 1109-1115.
+   (3) Chengxin Zhang, Anna Marie Pyle (2022) iScience. 25(10), 105218.
+
+   DISCLAIMER:
+     Permission to use, copy, modify, and distribute this program for 
+     any purpose, with or without fee, is hereby granted, provided that
+     the notices on the head, the reference information, and this
+     copyright notice appear in all copies or substantial portions of 
+     the Software. It is provided "as is" without express or implied 
+     warranty.

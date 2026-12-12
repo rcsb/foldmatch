@@ -206,6 +206,45 @@ def esm_open(device: torch.device | str = "cpu"):
         data_root() / ESM_WEIGHTS_FILE, map_location=device, weights_only=True
     )
     model.load_state_dict(state_dict)
+    return esm_to_device(model, device)
+
+
+def esm_to_device(model, device):
+    """Put ESM3 on ``device`` in the state ``esm``'s own ``ESM3.from_pretrained`` leaves it in: the state of the rows
+    FoldMatch's aggregator and residue-code heads were trained on (``curated-esm3``; S8's store).
+
+    * The rotary frequencies (``inv_freq``, a buffer the weights file does not hold) are recomputed: on CUDA on the
+      device itself, as ``from_pretrained`` builds the model there; elsewhere (CPU, MPS) on the CPU, then moved. torch
+      computes them differently on CPU and CUDA (and MPS), and a model keeps the values of the device it was built on,
+      so without this the Lightning commands (ESM3 built on the CPU, moved by Lightning) and the ``FoldMatch`` class
+      (built on the device) would differ. On MPS the CPU values keep the rows closest to the CPU's.
+    * On CUDA, the weights are cast to bfloat16, as ``from_pretrained`` does there; ESM3's own forward also runs
+      under bfloat16 autocast on CUDA. On the CPU and on MPS the model stays float32: ``from_pretrained`` casts on MPS
+      too, but ESM3's forward enables autocast only on CUDA, so float32 inputs then reach bfloat16 layers and the MPS
+      backend aborts the process.
+    * The structure encoder is built lazily on the model's device the first time coordinates are encoded, and stays
+      float32 (``from_pretrained`` casts before it exists). One already built is dropped, so the cast never reaches it.
+
+    Called by :func:`esm_open` and, for the Lightning commands (which build ESM3 on the CPU and let Lightning move it),
+    by each module's ``on_predict_start``. Anything that is not a ``torch.nn.Module`` (a test stand-in) is returned
+    unchanged. Returns the model.
+    """
+    import torch
+    if not isinstance(model, torch.nn.Module):
+        return model
+    from esm.layers.rotary import RotaryEmbedding
+    device = torch.device(device)
+    model.to(device)
+    if getattr(model, "_structure_encoder", None) is not None:
+        model._structure_encoder = None
+    for module in model.modules():
+        if isinstance(module, RotaryEmbedding):
+            module.device = device
+            module.inv_freq = module._compute_inv_freq(device if device.type == "cuda" else "cpu").to(device)
+            module._seq_len_cached = 0
+            module._cos_cached = module._sin_cached = module._cos_k_cached = module._sin_k_cached = None
+    if device.type == "cuda":
+        model.to(torch.bfloat16)
     return model
 
 

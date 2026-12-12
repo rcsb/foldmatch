@@ -4,7 +4,10 @@ A pass with a residue output (plan P5) writes, next to each chain embedding, one
 of the sequence it was computed from:
 
 * builds, ``residue_codes``: the S4 target codes, ``uint8[L, 8]`` as ``L * 8`` bytes;
-* queries, ``query_encoding``: the S5 query encodings, ``float16[L, 64]`` little-endian as ``L * 128`` bytes.
+* queries, ``query_encoding``: the S5 query encodings, ``float16[L, 64]`` little-endian as ``L * 128`` bytes;
+* structure databases with a structure store, ``structure_record`` (one chain per row) or
+  ``assembly_structure_record`` (one assembly entry per row, every protein chain of it; ``seq_sha1`` is then the
+  SHA-1 of its chains' ``seq_sha1`` concatenated in entry order): :mod:`foldmatch.structural.records`.
 
 Columns ``id: string | embedding: list<float32> | <residue_output>: large_binary | seq_sha1: fixed_size_binary(20)``.
 ``large_binary`` has 64-bit offsets, so a row group may hold more than 2 GiB of payloads. ``seq_sha1`` is
@@ -64,7 +67,22 @@ from foldmatch.utils.dist import is_run_id
 
 RESIDUE_CODES = "residue_codes"
 QUERY_ENCODING = "query_encoding"
+#: Builds of structure databases with a structure store (``build structures --structure-store``): one structure
+#: record per chain (:mod:`foldmatch.structural.records`: the structure-code system's target codes, the row -> CA map,
+#: the CA coordinates and residue ids), from ESM3 rows computed WITH coordinates. Structure input only.
+STRUCTURE_RECORD = "structure_record"
+#: Builds of assembly structure databases with a structure store (``build structures --granularity assembly
+#: --structure-store``): one payload per assembly entry holding every protein chain of the assembly
+#: (:func:`foldmatch.structural.records.pack_assembly`: per chain its copy, entity, entity_seq_id, seq_sha1, chain
+#: vector and ``structure_record``). The row's ``id`` is the entry id, its ``embedding`` the entry's embedding and its
+#: ``seq_sha1`` the SHA-1 of the chains' ``seq_sha1`` concatenated in entry order. Structure input only.
+ASSEMBLY_STRUCTURE_RECORD = "assembly_structure_record"
+#: The structure-record kinds, chain and assembly: payloads of no fixed size per residue.
+STRUCTURE_RECORDS = (STRUCTURE_RECORD, ASSEMBLY_STRUCTURE_RECORD)
+#: The esm-codes payloads of a sequence pass.
 RESIDUE_OUTPUTS = (RESIDUE_CODES, QUERY_ENCODING)
+#: Every payload kind a shard may hold.
+SHARD_OUTPUTS = RESIDUE_OUTPUTS + STRUCTURE_RECORDS
 #: The kind (``foldmatch.residue_output``) of fm-embedding's residue-code Parquet files: one ``[L, 8]`` table per
 #: sequence, not a payload column beside an embedding. Not a residue output of a shard: the shard readers refuse it.
 RESIDUE_CODE_TABLE = "residue_code_table"
@@ -104,28 +122,37 @@ class ResidueShardError(ValueError):
 
 
 def check_residue_output(value) -> Optional[str]:
-    """``None``, ``"residue_codes"`` or ``"query_encoding"``; anything else raises ``ValueError``."""
+    """``None``, ``"residue_codes"``, ``"query_encoding"``, ``"structure_record"`` or ``"assembly_structure_record"``;
+    anything else raises ``ValueError``."""
     if value is None:
         return None
     value = getattr(value, "value", value)
-    if value not in RESIDUE_OUTPUTS:
-        raise ValueError(f"unknown residue output {value!r}; expected None or one of {list(RESIDUE_OUTPUTS)}")
+    if value not in SHARD_OUTPUTS:
+        raise ValueError(f"unknown residue output {value!r}; expected None or one of {list(SHARD_OUTPUTS)}")
     return value
 
 
 def residue_width(residue_output: str, system) -> int:
     """Payload values per residue: the code bytes (8) or the query encoding's dimensions (64; both encoders map
     to ``code_bits`` outputs)."""
+    _refuse_structure_record(residue_output)
     return system.code_bytes if check_residue_output(residue_output) == RESIDUE_CODES else system.code_bits
 
 
 def payload_row_bytes(residue_output: str, system) -> int:
     """Payload bytes per residue: 8 for residue codes, 128 for query encodings (64 x float16)."""
+    _refuse_structure_record(residue_output)
     if check_residue_output(residue_output) == RESIDUE_CODES:
         return system.code_bytes
     if np.dtype(system.query_dtype) != np.dtype(np.float16):
         raise ResidueShardError(f"{system.name}: query_dtype {system.query_dtype!r} is not implemented (float16)")
     return system.code_bits * QUERY_ENCODING_DTYPE.itemsize
+
+
+def _refuse_structure_record(residue_output) -> None:
+    residue_output = check_residue_output(residue_output)
+    if residue_output in STRUCTURE_RECORDS:
+        raise ValueError(f"{residue_output} payloads have no fixed size per residue")
 
 
 def shard_metadata(residue_output: str, system) -> dict:
@@ -218,6 +245,24 @@ def code_table_schema(system, record: Optional[Dict[str, Any]] = None) -> pa.Sch
     metadata.update(pass_metadata(pass_record() if record is None else record))
     return pa.schema([(ID, pa.string()), (RESIDUE_CODES, code_table_type(system)), (SEQ_SHA1, SEQ_SHA1_TYPE)],
                      metadata=metadata)
+
+
+def structure_code_table_schema(system, record: Optional[Dict[str, Any]] = None, *, include_ca: bool = False,
+                                copy: bool = False) -> pa.Schema:
+    """The schema of fm-embedding's structure-code Parquet files (``from-structures chain|assembly
+    --output-codes-folder``): :func:`code_table_schema`'s ``id | residue_codes | seq_sha1`` (same kind and metadata,
+    the structure-code system's) then each row's chain, with ``copy`` (assembly tables) its chain's copy in the
+    assembly, its residue number and insertion code, ``chain: list<string> [| copy: list<int32>] | res_id:
+    list<int32> | ins_code: list<string>``, and with ``include_ca`` its CA coordinates, ``ca:
+    list<fixed_size_list<float32, 3>>`` (NaN for a residue without a CA)."""
+    base = code_table_schema(system, record)
+    fields = list(base) + [pa.field("chain", pa.list_(pa.string()))]
+    if copy:
+        fields.append(pa.field("copy", pa.list_(pa.int32())))
+    fields += [pa.field("res_id", pa.list_(pa.int32())), pa.field("ins_code", pa.list_(pa.string()))]
+    if include_ca:
+        fields.append(pa.field("ca", pa.list_(pa.list_(pa.float32(), 3))))
+    return pa.schema(fields, metadata=base.metadata)
 
 
 def _concat_payloads(payloads: Sequence[bytes], total: int):

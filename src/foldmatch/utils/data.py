@@ -121,6 +121,19 @@ def collate_seq_embeddings(
 
     return padded_batch, mask_batch
 
+
+def chain_vector(aggregator, rows: torch.Tensor) -> torch.Tensor:
+    """The aggregator's vector of ONE chain's ESM3 rows ``[L + 2, D]`` (BOS and EOS included): the chain alone in a
+    batch of one with its mask, as float32 ``[d]``, on the rows' device (the research recipe, prep_embed.py:86-89 on
+    ``rows.float()``). It depends on that chain's rows alone, never on other chains or a batch's padding, so an
+    assembly build and a query make the same vector of the same rows (the structural Stage 2's per-chain gate)."""
+    if rows.dim() != 2:
+        raise ValueError(f"a chain's ESM3 rows are [L + 2, D], got shape {tuple(rows.shape)}")
+    with torch.inference_mode():
+        x, x_mask = collate_seq_embeddings([rows.float()])
+        return aggregator(x, x_mask)[0].float()
+
+
 def identity_collate(batch):
     """Identity collate function for DataLoader."""
     return batch

@@ -1119,18 +1119,29 @@ def _fake_threadpoolctl(runtime: _Runtime, blas_reports: int):
         def set_num_threads(self, threads):
             runtime.threads = threads
 
-    class Controller:
-        def select(self, user_api=None):
-            assert user_api == "openmp", user_api
-            return mock.Mock(lib_controllers=[OpenMP()])
-
     class Limiter:
+        """threadpool_limits' and ThreadpoolController.limit's limiter: the limit is set when it is made."""
+
         def __init__(self, limits, user_api):
             assert user_api == "blas", user_api
             runtime.threads = limits                    # openblas_set_num_threads sets the OpenMP count
 
         def restore_original_limits(self):
             runtime.threads = blas_reports
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.restore_original_limits()
+
+    class Controller:
+        def select(self, user_api=None):
+            assert user_api == "openmp", user_api
+            return mock.Mock(lib_controllers=[OpenMP()])
+
+        def limit(self, *, limits=None, user_api=None):
+            return Limiter(limits, user_api)
 
     return mock.Mock(ThreadpoolController=Controller, threadpool_limits=Limiter)
 

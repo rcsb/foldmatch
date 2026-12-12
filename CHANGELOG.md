@@ -6,6 +6,260 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While the major version is `0`, breaking changes are released in a minor bump.
 
+## [0.17.0] - 2026-12-11
+
+### Added
+
+- **Structural search: `fm-search query structure --scoring structure`.**
+  The embedding search's top `--top-k` hits of each query (default 500 under
+  this scoring) are re-scored by a structural alignment, read from the
+  database's structure store (below), and sorted by its TM-score, `tm` =
+  max(`qtm`, `ttm`) (normalised by the query's and by the target's CA
+  residues), then by the embedding score, then by target id. `--scoring
+  embedding` stays the default, with its 100 hits and `--threshold` 0.8.
+  Chains (`--granularity chain`): the query chain's structure codes are
+  aligned to each hit's stored codes by Smith-Waterman (offset 0.25, gap open
+  5, gap extend 0.5), and the aligned residues with a CA atom on both sides
+  are scored by their TM-score (US-align's convention, at most 20
+  refinements from the Kabsch superposition; fewer than 3 pairs score 0).
+  Assemblies (`--granularity assembly`): every protein chain takes part, on
+  the query side those of the whole file or of the assembly given by
+  `--assembly-id`, on the target side every protein chain the build stored
+  for the entry, whatever `--min-res`. Per pair, chains of identical
+  sequence are related directly; of the others, those whose chain vectors
+  have a cosine of at least 0.25 are aligned by Smith-Waterman of their
+  structure codes, and the TM-score of the aligned CA pairs decides. The
+  related chains are then mapped onto each other, superposed together and
+  refined, and the final residue pairs are scored by a bounded TM-score. On
+  4,516 assemblies searched all against all, the assembly path's AUC1 at
+  TM-score thresholds of 0.6 / 0.7 / 0.8 is 0.914 / 0.951 / 0.967 when
+  every candidate is scored, and 0.900 / 0.942 / 0.958 with the default
+  `--top-k 500`; on 7,897 chains the chain path's is 0.945 / 0.991 / 1.000
+  with every candidate scored. The README's *Structural search (TM-score)*
+  section has the details.
+- **The output of a structural search** has the columns `query target
+  embscore tm qtm ttm n_aligned status` for chains and `query target
+  embscore tm qtm ttm n_aligned n_chain_pairs status` for assemblies, with
+  TM-scores to 4 decimals. `n_aligned` is, for chains, the aligned residue
+  pairs with a CA on both sides and, for assemblies, the residue pairs of
+  the final superposition; `n_chain_pairs` is the chain pairs of the final
+  chain mapping. `status` is `ok`, or for chains `skipped` (query length
+  times target length over 2^28, too large for the alignment kernel) or
+  `error`, and for assemblies `empty` (no chain pair to align), `timeout` or
+  `error`. A row that is not `ok` scores 0 (`tm`, `qtm`, `ttm` `0.0000`,
+  the counts 0), except a `skipped` chain pair, whose scores and `n_aligned`
+  are empty and which is listed after the scored hits. Within an assembly
+  pair, a chain pair too large for the alignment kernel is not aligned and
+  is taken as unrelated. The log counts each kind in a summary.
+- **New options of `query structure`** (and `query structures`, below):
+  `--scoring embedding|structure`; `--min-tm` (0 to 1), which keeps the hits
+  with `tm` at least its value (it drops the `skipped` rows and, above 0, the
+  rows scored 0; the summaries still count them); and `--on-pair-error
+  raise|warn`, what a failure while scoring one query-target pair does.
+  `raise` (the default) stops the run with a `PairScoringError` naming the
+  query, the target and, when known, the stage and the chains, with its
+  traceback (exit status 1, no output file): it is a FoldMatch bug, please
+  report it. `warn` scores the pair 0 with status `error`, logs a warning
+  naming it, goes on, and ends with a warning counting the failed pairs.
+  Refused before anything is read (exit status 2): under `--scoring
+  structure`, `--threshold` (structurally similar entries often score far
+  below it; filter with `--min-tm`), `--chain-id` with `--granularity
+  assembly` and `--assembly-id` with `--granularity chain`; `--min-tm` and
+  `--on-pair-error` without it; and `--min-tm` outside 0-1. Refused before
+  ESM3 is loaded (exit status 1): a database without a structure store, with
+  a store of the other granularity (the message names the `--granularity`
+  to use), or with a store of another structure-code system or aggregator.
+  A store built for another number of entries than the index is refused
+  once the index is loaded ("rebuild the database"). A query that cannot be
+  prepared is refused (exit status 1): query encodings that are not finite,
+  a chain that cannot be read, and, for an assembly, no protein chain with a
+  CA atom.
+- **A time limit per assembly pair**: 600 s when both sides have at most 24
+  chains with a CA atom, else 3,600 s. A pair past it gets status `timeout`
+  and scores 0; a warning names each such pair and a summary counts them.
+  It has no command-line option: from Python, `rerank_assemblies`,
+  `score_assemblies` and `align_assemblies` take `time_limit` (seconds;
+  `math.inf` for none).
+- **The structural scoring runs BLAS at one thread, process-wide, while it
+  runs** (threadpoolctl): the reranks, `score_chains`, `score_assemblies`,
+  `align_chains`, `align_assemblies` and the construction of an
+  `AssemblyRecord`. Other threads of the process (torch, FAISS) run BLAS at
+  one thread meanwhile, and so does an OpenMP BLAS's runtime; the thread
+  counts are restored afterwards. ESM3 and the aggregator run outside it.
+  threadpoolctl cannot limit Apple Accelerate (numpy's BLAS on macOS).
+- **`fm-search query structures`**: searches with every structure file of
+  `--structure-folder` (`--file-extension`) in one run, under either
+  scoring, with the models loaded once and one output file. Each protein
+  chain of each file is a query named `<file stem>.<chain>`, as the build
+  names it; with `--granularity assembly` each file's whole structure is
+  one query, `<file stem>-0`. A file that is not a valid structure file,
+  has no chain to embed, is longer than `--max-res`, or whose query cannot
+  be prepared is skipped with a warning and counted in a summary. A folder
+  with no file of that extension, and two files with one stem (they would
+  give the same query ids), are refused (exit status 1). Its options are
+  those of `query structure` without `--query-structure`, `--chain-id` and
+  `--assembly-id`.
+- **Structure stores: `fm-search build structures --structure-store`.** In
+  the same ESM3 pass as the embeddings, the build writes a structure store
+  next to the index (`<db>.structures.bin`, `.idx` and `.json`, the last one
+  written last): each chain's structure codes, CA coordinates (float32, as
+  parsed), residue numbers, insertion codes and sequence, about 30 B per
+  residue. With `--granularity assembly` it keeps every protein chain of
+  each entry, with its copy number, its entity and a chain vector for the
+  cosine gate (4 B times the embedding dimension); `--min-res` still decides
+  only which chains enter the assembly embedding. The store records its
+  granularity, structure-code system and aggregator. `build structures` now
+  refuses, before ESM3, `.structures.*` files already next to a new
+  database, with or without the option.
+- **Structure codes from `fm-embedding`.** `from-structures chain` and
+  `from-structures assembly` take `--output-codes-folder`,
+  `--output-codes-name` and `--include-ca`, and write, in the same ESM3
+  pass, the structure codes a structure store holds: per residue its chain
+  (`label_asym_id` for mmCIF, the chain id for PDB files), residue number
+  (`label_seq_id` for mmCIF, the author number for PDB files), insertion
+  code and 8 code bytes, and with `--include-ca` its CA coordinates (float32
+  as parsed; missing for a residue without a CA atom), so that codes are
+  matched to a structure by residue, never by position. `chain` writes one
+  table per chain; `assembly` one per assembly (`<name>-<assembly ID>`, or
+  `<name>-0` for a file that lists no assemblies), with a `copy` column
+  after `chain` and the rows of every protein chain of the assembly in
+  order, whatever `--min-res-n`. Files come in `--output-format`: csv with a
+  header, pt as a dict, parquet or json (the README gives the layouts).
+  Refused (exit status 2): `--include-ca` or `--output-codes-name` without
+  `--output-codes-folder`, an `--output-codes-folder` that is
+  `--output-folder`, and, for assemblies, `--max-res-n` with it. A chain
+  whose codes cannot be computed gets an empty table (in `assembly`, its
+  assembly's table is empty), and the run exits with status 1 once every
+  file is written. As for the sequence codes, no `fm-embedding` run
+  replaces these files with embeddings or the reverse. `from-structures
+  residue` has no codes option.
+- **The esm-codes-s8 structure-code system**: 8-byte residue codes computed
+  from ESM3 run with the chain's coordinates, used by the structure stores,
+  the structural search and the code files above (the sequence-only
+  esm-codes-v1 codes are never computed from structures). Its bundle, about
+  26 MB, is on Hugging Face (`rcsb/foldmatch-esm-codes`, folder
+  `esm-codes-s8`, revision `9983625e`); it is downloaded once and its files'
+  sha256 checked. On several nodes, or under srun or torchrun, run
+  `download-models` first.
+- **A second native library, `_fmstruct`**: the structural kernels (TM-score
+  search, bounded TM-score and refinement, chain mapping), built at install
+  with the Smith-Waterman kernel by the same C compiler and shipped in the
+  wheels. In a source checkout, `python -m foldmatch._native.build` builds
+  both (`--no-fmstruct` skips it). If either library fails to compile, the
+  install falls back to the pure-Python package, as before, where no Stage 2
+  runs; `FOLDMATCH_REQUIRE_NATIVE=1` makes that an error. A missing or stale
+  library refuses `--scoring structure` before ESM3 is loaded (exit status 1),
+  with the command that rebuilds or reinstalls it. Parts of the kernels are
+  ports of US-align code: its notice, references and license ship with them
+  (`LICENSE-USalign.txt`).
+- **Library API of the structural search**, in `foldmatch.structural` (the
+  package imports nothing; import the module you need): `chain`
+  (`ChainQuery`, `ChainTarget`, `ChainSide`, `query_encodings`,
+  `query_from_rows`, `targets_from_store`, `score_chains` -> `ChainScores`,
+  `align_chains` -> `ChainAlignment`, with the aligned residue pairs, their
+  residue keys and the superposition), `assembly` (`AssemblyChain`,
+  `AssemblyRecord` with `from_records`, `score_assemblies` ->
+  `AssemblyPairScore`, `align_assemblies` -> `AssemblyAlignment`, with the
+  final chain mapping, the residue pairs of the final score, `within_d8`
+  and the superposition; `StageCounts`, `StageTimes`, `KAPPA`), `search`
+  (`rerank_chains` -> `StructureHit`, `rerank_assemblies` ->
+  `AssemblyStructureHit`, `StructureQueryComputer` with `chain_queries` and
+  `assembly_queries`), `store` (`StructureStore`, `iter_structure_records`),
+  `records`, `failures` (`ON_ERROR`, `check_on_error`, `pair_failed`,
+  `chain_label`, `pair_label`), `system` (`get`, `load_head`,
+  `download_bundles`, `DEFAULT_STRUCTURE_CODES`) and `native`. The scorers
+  and reranks take `on_error` (`"raise"` or `"warn"`), and their results
+  carry a `status` and a `reason`. Elsewhere:
+  `foldmatch.errors.PairScoringError` (an `InternalError` with `query`,
+  `target`, `stage` and `chains`); `StructureScoring` and `OnPairError` in
+  `foldmatch.types.api_types`; in `foldmatch.search.output`,
+  `STRUCTURE_OUTPUT_FIELDS`, `ASSEMBLY_STRUCTURE_OUTPUT_FIELDS`,
+  `write_structure_results` and `write_assembly_structure_results`;
+  `FoldMatch.residue_embedding_by_chain_with_geometry`,
+  `residue_embedding_by_assembly_with_geometry` and `chain_vector`;
+  `foldmatch.utils.data.chain_vector`; the `predict` functions of
+  `foldmatch.inference.chain_complete_inference` (`out_codes_ca`) and
+  `assembly_complete_inference` (`residue_output`, `scoring_system`,
+  `out_codes_folder`, `out_codes_name`, `out_codes_ca`); and in
+  `structure_parser`, `assembly_ids` (`()` for a file that lists no
+  assemblies), `EntityInfo`, `entity_seq_id`, `WHOLE_FILE_ASSEMBLY_ID`, and
+  `entities=True` on `get_structure_from_src` and
+  `StructureProvider.get_structure`, which return the structure and its
+  entities from one read.
+
+### Changed
+
+- **Files that list no assemblies are one whole-file assembly entry,
+  `<file stem>-0`**, in `fm-embedding from-structures assembly` and `fm-search
+  build structures --granularity assembly` (and in the datasets
+  `EsmAssemblyFromStructure` and `ResidueAssemblyDatasetFromStructure`): the
+  whole structure, read without an assembly, under the id that `query
+  structure --granularity assembly` without `--assembly-id` already gave a
+  whole file. An mmCIF or BinaryCIF file without `pdbx_struct_assembly`, or
+  a PDB file without REMARK 300, was refused by these builds before.
+  `structure_parser.get_assemblies` still refuses such a file. An assembly
+  list is read as before: a row with assembly `0` still means the assembly
+  named `0`.
+- **`query structure` refuses `--top-k` below 1** (exit status 2), under
+  either scoring.
+- **`download-models` also fetches the structure-code bundle**
+  (`fm-embedding`, `fm-search` and `inference`): by default, the
+  esm-codes-s8 bundle with the esm-codes-v1 one; `--system` takes either
+  name, and an unknown name is refused as an unknown residue-code system.
+- **`scipy` is a runtime dependency** (`scipy==1.18.1`, pinned exactly like
+  the others): the assembly path's chain mapper uses it. `uv.lock` is
+  refreshed: it had fallen behind `pyproject.toml` and now also records the
+  `networkit` extra (networkit 11.3, tabulate 0.10.0); scipy moves from
+  1.17.1 to 1.18.1, and no other locked package changes version.
+- **ESM3 runs on CUDA as the training rows were made** (breaking for GPU
+  databases: GPU-built chain and assembly embeddings and residue codes change
+  slightly; rebuild them). Every command now puts ESM3 in the state of
+  `esm`'s own `ESM3.from_pretrained` on the GPU, which made the rows the
+  PO43 aggregator and the residue-code heads were trained on: the rotary
+  frequencies (a buffer the weights file does not hold) are computed on the
+  GPU, and the weights are cast to bfloat16. Before, the Lightning commands
+  (`fm-embedding`, `fm-search build`) built ESM3 on the CPU and kept the
+  CPU's rotary frequencies and float32 weights, and the `FoldMatch` class
+  (`fm-search query structure`) built it on the GPU in float32, so the two
+  differed from each other and from the training rows. Both now give the
+  training rows bit for bit (checked on 100 CATH domains against the stored
+  training embeddings). ESM3 also takes about half the GPU memory.
+  `foldmatch.utils.esm.loaders.esm_to_device` does it; `esm_open` and the
+  Lightning modules call it.
+- **CPU and Apple-GPU (MPS) runs are unchanged** and stay float32: `esm`
+  enables bfloat16 autocast only on CUDA, and on the CPU or MPS its forward
+  pass does not run with bfloat16 weights. Their rows differ from the GPU's
+  a little more than before (largest element difference about 75 for rows
+  of norm about 9,000; row cosine above 0.9996). On MPS the rotary
+  frequencies are now the CPU's in every command.
+
+### Fixed
+
+- **`fm-search build structures --structure-format binarycif` without
+  `--file-extension` reads `.bcif` files.** It looked for `.pdb` files before,
+  so a folder of BinaryCIF files was refused (or its `.pdb` files were read as
+  BinaryCIF). `query structures` uses the same defaults: `.pdb`, `.cif` or
+  `.bcif`.
+- **Forked workers no longer crash in FoldMatch's one-thread BLAS limit**
+  (Linux with libffi 3.5 or later, such as conda-forge's 3.5.2 and 3.7.0).
+  FoldMatch limits BLAS to one thread through threadpoolctl around an
+  in-process esm-codes code alignment (since 0.11.0), around every
+  `align_query_codes` and `panel_q90` call (since 0.14.0) and now around
+  the structural scoring. threadpoolctl lists the loaded libraries with a
+  ctypes callback, and with such a libffi a forked child that creates one
+  after its parent did crashes (SIGSEGV, SIGBUS or SIGABRT). A process that
+  called these functions and then forked workers that call them again lost
+  most of its workers (12 to 14 of 16 on NERSC with 0.15.0). These
+  functions now list the libraries through one threadpoolctl controller per
+  process (`foldmatch.utils.threadpools`): the process that listed them
+  lists them again on every call, as before, and a forked child reuses its
+  parent's last listing instead. numpy's BLAS is always in that listing; a
+  library first loaded after it is not limited in the child. The
+  command-line tools were not affected (their code-alignment pool starts
+  its workers with spawn). A child whose parent listed the libraries
+  through threadpoolctl directly, not through FoldMatch, can still crash:
+  start such workers with spawn.
+
 ## [0.16.0] - 2026-12-04
 
 ### Changed

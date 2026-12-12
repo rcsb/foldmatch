@@ -1,9 +1,11 @@
-"""Hatchling build hook: compile the native Smith-Waterman kernel ``fmsw`` into the wheel (PLAN section 7, P3.2).
+"""Hatchling build hook: compile the native kernels into the wheel: the Smith-Waterman kernel ``fmsw`` (PLAN section 7,
+P3.2) and the structural kernels ``fmstruct`` (P11).
 
 Standard wheels
     Every ISA library of the target machine (``sse2``, ``avx2``, ``generic`` on x86_64; ``neon``, ``generic`` on
     arm64; ``generic`` elsewhere) is compiled into a fresh temporary directory, never reusing libraries built in place,
-    and shipped through ``build_data["force_include"]`` as ``foldmatch/_native/_fmsw_<isa><suffix>``. The wheel is
+    and shipped through ``build_data["force_include"]`` as ``foldmatch/_native/_fmsw_<isa><suffix>``, with the structural
+    kernel library ``foldmatch/_native/_fmstruct<suffix>`` (one per machine, the research kernels' flags). The wheel is
     tagged ``py3-none-<platform>``: the sysconfig platform on Linux (``linux_x86_64``, ``linux_aarch64``), and on
     macOS ``macosx_<target>_<arch>`` with the deployment target ``$MACOSX_DEPLOYMENT_TARGET`` (default 11.0, passed
     to the compiler as ``-mmacosx-version-min``). No manylinux tag is written here: auditwheel (Linux) and delocate
@@ -16,8 +18,8 @@ Editable installs
 Compile failures
     ``FOLDMATCH_REQUIRE_NATIVE=1`` (CI, Docker, cibuildwheel) makes a missing or failing C compiler fatal. Without it
     the hook warns and the build falls back to a pure-Python wheel (``py3-none-any``): the Stage 2 of a search
-    (``--scoring blosum62`` and ``esm-codes``) refuses with the reinstall command (pip caches that wheel, hence
-    ``--no-cache-dir``); everything else works.
+    (``--scoring blosum62``, ``esm-codes`` and ``structure``) refuses with the reinstall command (pip caches that
+    wheel, hence ``--no-cache-dir``); everything else works.
 
 Every library embeds the sha256 of the kernel source it was compiled from (``fmsw_source_sha256()``), which the
 loader compares with the installed source. The compile step itself is ``foldmatch._native.build.compile_library``,
@@ -150,6 +152,10 @@ class FoldMatchNativeBuildHook(BuildHookInterface):
             if not native.library_is_current(path):
                 raise native.NativeBuildError(f"{path.name} does not embed the source sha256 of this tree")
             built.append(path)
+        structural = native.compile_fmstruct(Path(self._tmp), extra_flags=flags, machine=machine, quiet=True)
+        if not native.fmstruct_is_current(structural):
+            raise native.NativeBuildError(f"{structural.name} does not embed the fmstruct source sha256 of this tree")
+        built.append(structural)
         # build_data changes only once every library is built: a failure part-way (one ISA does not compile) leaves
         # it untouched, so the fallback is the pure wheel, never a wheel pointing at deleted temporary files
         for path in built:
@@ -158,7 +164,8 @@ class FoldMatchNativeBuildHook(BuildHookInterface):
         build_data["infer_tag"] = False
         build_data["tag"] = f"py3-none-{plat_tag}"
         self.app.display_info(f"fmsw: built {', '.join(p.name for p in built)} for {machine} (tag {build_data['tag']}, "
-                              f"compiler {native.find_compiler()}, source sha256 {native.source_sha256()})")
+                              f"compiler {native.find_compiler()}, source sha256 {native.source_sha256()}, fmstruct "
+                              f"source sha256 {native.fmstruct_source_sha256()})")
 
     def _failed(self, reason: str, required: bool, native: Optional[ModuleType]) -> None:
         reinstall = native.REINSTALL_COMMAND if native is not None else \
@@ -167,7 +174,8 @@ class FoldMatchNativeBuildHook(BuildHookInterface):
             raise RuntimeError(f"FoldMatch native kernel build failed and {REQUIRE_NATIVE_ENV}=1: {reason}")
         self.app.display_warning(
             f"FoldMatch native kernel not built ({reason}). Building a pure-Python package: the Stage 2 of a search "
-            f"(sequence identity, under --scoring blosum62 and esm-codes) will refuse to run; everything else works. "
+            f"(sequence identity, under --scoring blosum62 and esm-codes, and --scoring structure) will refuse to "
+            f"run; everything else works. "
             f"Install a C compiler and reinstall with `{reinstall}`; set {REQUIRE_NATIVE_ENV}=1 to make this an "
             f"error.")
 

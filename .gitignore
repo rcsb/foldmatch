@@ -8,5 +8,7 @@ __pycache__
 # native kernel libraries built in place (python -m foldmatch._native.build)
 /src/foldmatch/_native/_fmsw_*
 /src/foldmatch/_native/._fmsw_*
+/src/foldmatch/_native/_fmstruct.*
+/src/foldmatch/_native/._fmstruct.*
 # cibuildwheel output
 /wheelhouse/

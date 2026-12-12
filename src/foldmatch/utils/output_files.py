@@ -624,7 +624,8 @@ def check_code_outputs(out_codes_folder, out_format, out_codes_name: str, *, out
                        inputs: Iterable[Tuple[str, object]] = (), what: str = "embedding name",
                        given: str = "those rows", outputs: Optional[OutputFiles] = None,
                        options: Tuple[str, str] = ("out_folder", "out_codes_folder"),
-                       replaced_names: Optional[Sequence] = None) -> Optional[OutputFiles]:
+                       replaced_names: Optional[Sequence] = None, prefixes: Optional[Sequence] = None,
+                       separator: str = ".") -> Optional[OutputFiles]:
     """The checks of the residue-code files of an fm-embedding pass (``--output-codes-folder``), before any model is
     built: ``out_codes_folder`` is not ``out_folder`` (:func:`refuse_same_folder`, ``options`` naming them; a
     ValueError) and is an existing folder (a RefusalError; the CLI's typer checks it; a library caller would otherwise
@@ -645,7 +646,8 @@ def check_code_outputs(out_codes_folder, out_format, out_codes_name: str, *, out
         raise RefusalError(f"{options[1]} {os.fspath(out_codes_folder)} is not a folder: give an existing folder.")
     code_outputs = check_outputs(out_codes_folder, out_format, out_codes_name, names=names, labels=labels,
                                  source=source, inputs=inputs, stem_what="The codes name", what=what, given=given,
-                                 folder="codes folder", writes=RESIDUE_CODES, replaced_names=replaced_names)
+                                 folder="codes folder", writes=RESIDUE_CODES, replaced_names=replaced_names,
+                                 prefixes=prefixes, separator=separator)
     refuse_folder_at_output(out_codes_folder, outputs, "The codes folder", "the embedding files of the output folder")
     refuse_folder_at_output(out_folder, code_outputs, "The output folder", "the code files of the codes folder")
     return code_outputs
@@ -713,9 +715,10 @@ def residue_files(res_folder, structure_names: Iterable, res_format) -> List[Tup
 
 
 #: The files of a database that the commands read, ``<db path><suffix>``: the index and its metadata and inverted lists,
-#: the sequence store, and the residue-code store (``cli.search._SEQUENCE_DB_SUFFIXES``, ``search.residue_code_store``).
+#: the sequence store, the residue-code store (``cli.search._SEQUENCE_DB_SUFFIXES``, ``search.residue_code_store``) and
+#: the structure store (``structural.store``).
 DATABASE_SUFFIXES = (".index", ".metadata", ".invlists", ".sequences", ".rescodes.bin", ".rescodes.idx",
-                     ".rescodes.json")
+                     ".rescodes.json", ".structures.bin", ".structures.idx", ".structures.json")
 #: The files of a database's residue-code store, ``<db path>.rescodes.*`` (``search.split_run._CODE_STORE_GLOB``).
 CODE_STORE_GLOB = ".rescodes.*"
 

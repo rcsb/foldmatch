@@ -20,16 +20,19 @@ from foldmatch.cli.args_utils import DOWNLOAD_MODELS_HELP, DOWNLOAD_MODELS_SYSTE
 from foldmatch.errors import RefusalError
 from foldmatch.search.db_path import parse_db_path
 from foldmatch.search.output import (
+    ASSEMBLY_STRUCTURE_OUTPUT_FIELDS,
     CLUSTER_OUTPUT_FIELDS,
     DEFAULT_FORMAT_OUTPUT,
     EMBEDDING_OUTPUT_FIELDS,
     ESM_CODES_OUTPUT_FIELDS,
     GREEDY_CLUSTER_OUTPUT_FIELDS,
+    STRUCTURE_OUTPUT_FIELDS,
     SUPPORTED_OUTPUT_FIELDS,
     write_embedding_results,
 )
 from foldmatch.types.api_types import (
     StructureFormat,
+    default_structure_extension,
     Accelerator,
     ClusterMethod,
     EdgeRule,
@@ -43,6 +46,8 @@ from foldmatch.types.api_types import (
     FormatMode,
     ScoringChoice,
     DEFAULT_SCORING,
+    OnPairError,
+    StructureScoring,
 )
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
@@ -159,6 +164,46 @@ _RESIDUE_CODES_HELP = (
     "`query sequences --scoring esm-codes`. Adds 8 B per residue plus up to "
     "about 100 B per entry for the index, and a one-time ~26 MB download. "
     "Sequence (FASTA) databases only."
+)
+
+_STRUCTURE_STORE_HELP = (
+    "Also store each chain's structure record in the same pass (structure-conditioned 8-byte residue codes, "
+    "CA coordinates and residue ids: about 30 B per residue), for the structural Stage 2; a one-time ~26 MB "
+    "download. Chain and assembly databases: an assembly entry keeps every protein chain whatever --min-res (which "
+    "still selects the chains of the assembly embedding) and adds one chain vector per chain (4 B times the "
+    "embedding dimension)."
+)
+
+_STRUCTURE_SCORING_HELP = (
+    "'embedding' ranks the embedding search's hits by their embedding score; 'structure' re-scores every one of the "
+    "--top-k hits with the structural Stage 2 and ranks them by TM-score. Chains: Smith-Waterman of the "
+    "structure-conditioned residue codes, then the TM-score of the aligned CA pairs (columns "
+    f"{', '.join(STRUCTURE_OUTPUT_FIELDS)}). Assemblies (--granularity assembly): the chains are matched, mapped and "
+    f"superposed together (columns {', '.join(ASSEMBLY_STRUCTURE_OUTPUT_FIELDS)}). Needs a database built with "
+    "'build structures --structure-store' at the same --granularity."
+)
+_STRUCTURE_TOP_K_HELP = (
+    "Number of embedding-search hits per query (chain, or assembly with --granularity assembly): the hits reported "
+    "under --scoring embedding (default 100), the candidates the structural Stage 2 re-scores under --scoring "
+    "structure (default 500)."
+)
+_STRUCTURE_THRESHOLD_HELP = (
+    "Embedding score threshold: only return hits with score >= threshold. Default 0.8 under --scoring embedding. "
+    "Refused under --scoring structure: true structural hits often score far below it (filter with --min-tm)."
+)
+_MIN_TM_HELP = (
+    "Under --scoring structure: only return hits with TM-score (tm = max(qtm, ttm)) >= this value (0-1). "
+    "Default: every scored candidate."
+)
+_ON_PAIR_ERROR_HELP = (
+    "Under --scoring structure: what a failure while scoring one query-target pair does. 'raise' (default) stops "
+    "the run with the error (a FoldMatch bug: please report it). 'warn' scores the pair 0 (status error), logs a "
+    "warning naming the pair (and the stage and chains when known) and the error, goes on, and ends with a warning "
+    "counting the failed pairs. A query that cannot be prepared is refused either way."
+)
+_STRUCTURE_MIN_RES_HELP = (
+    "Minimum residue length for chains. With --granularity assembly --scoring structure every protein chain takes "
+    "part in the structural Stage 2; --min-res only decides which chains enter the assembly embedding (Stage 1)."
 )
 
 _FROM_SHARDS_HELP = (
@@ -333,6 +378,9 @@ def build_database_from_structures(
         cleanup_embeddings: Annotated[bool, typer.Option(
             help=_CLEANUP_EMBEDDINGS_HELP
         )] = False,
+        structure_store: Annotated[bool, typer.Option(
+            help=_STRUCTURE_STORE_HELP
+        )] = False,
         log_level: Annotated[LogLevel, typer.Option(
             help='Logging level.'
         )] = LogLevel.info
@@ -357,8 +405,14 @@ def build_database_from_structures(
     if use_gpu_index:
         logging.info("GPU acceleration for FAISS index: enabled")
 
-    # Read-only, on every rank, before ESM3.
-    _refuse_existing_outputs(output_db, _INDEX_SUFFIXES)
+    # Read-only, on every rank, before ESM3 (stale structure-store files next to a new index are refused too).
+    _refuse_existing_outputs(output_db, _INDEX_SUFFIXES, sidecar_globs=(_STRUCTURE_STORE_GLOB,))
+    structure_system = None
+    if structure_store:
+        from foldmatch.inference.chain_complete_inference import check_structure_record_pass
+        with _refusals():
+            structure_system = check_structure_record_pass(kind=_structure_record_kind(granularity),
+                                                           out_folder=tmp_embedding_folder)
 
     from foldmatch.search.embedding_computer import EmbeddingComputer
     embedding_computer = EmbeddingComputer(
@@ -376,6 +430,7 @@ def build_database_from_structures(
         accelerator=accelerator,
         devices=arg_devices(devices),
         strategy=strategy,
+        structure_system=structure_system,
     )
 
     if not _is_rank_zero():
@@ -391,8 +446,43 @@ def build_database_from_structures(
         index_type=index_type,
         index_config=IndexConfig(nlist=ivf_nlist, nprobe=ivf_nprobe),
     )
+    if structure_system is not None:
+        _build_structure_store(embedding_computer, embedding_db, structure_system, granularity)
     if cleanup_embeddings:
         embedding_computer.remove_shards()
+
+
+def _structure_record_kind(granularity) -> str:
+    """The shard record kind of a ``--structure-store`` build at ``granularity``: ``structure_record`` (chain
+    databases) or ``assembly_structure_record`` (assembly databases)."""
+    from foldmatch.search.residue_shards import ASSEMBLY_STRUCTURE_RECORD, STRUCTURE_RECORD
+    return ASSEMBLY_STRUCTURE_RECORD if Granularity(granularity) is Granularity.assembly else STRUCTURE_RECORD
+
+
+def _build_structure_store(embedding_computer, embedding_db, system, granularity):
+    """Rank 0, after the FAISS index: the structure store of ``granularity`` (chain or assembly entries) from this
+    run's shards (``create`` then ``validate`` against the FAISS ids, manifest last). A refusal removes only the
+    store's files and keeps the shards and the index."""
+    from foldmatch.search.residue_shards import check_shards
+    from foldmatch.structural.store import StructureStore, iter_structure_records
+    granularity = Granularity(granularity)
+    kind = _structure_record_kind(granularity)
+    store = StructureStore(embedding_db.db_folder, embedding_db.index_name)
+    kept = (f"The FAISS index is built; this build's shards are kept in {embedding_computer.embedding_folder} "
+            f"(run id {embedding_computer.run_id}).")
+    with _refusals(note=kept):
+        shards = embedding_computer.shard_files()
+        infos = check_shards(shards, kind, system)
+        record, build = _code_store_build(embedding_computer.run_id, infos, from_shards=False)
+        build["esm_revision"] = record["esm_revision"]
+        build["min_res_n"] = record["min_res_n"]
+        store.create(iter_structure_records(shards, system, kind), system, build=build,
+                     granularity=granularity.value)
+        manifest = store.validate(embedding_db.db.chain_ids)
+    chains = f"{manifest['chains']} chains, " if granularity is Granularity.assembly else ""
+    logging.info(f"Structure store written to {store.manifest_path} ({manifest['entries']} {granularity.value} "
+                 f"entries, {chains}{manifest['residues']} residues, system {manifest['system_name']})")
+    return manifest
 
 
 @build_db_app.command(
@@ -945,25 +1035,37 @@ def query_database_from_structure(
             help='Query database for "chain" or "assembly" embeddings.'
         )] = Granularity.chain,
         chain_id: Annotated[Optional[str], typer.Option(
-            help='When "granularity=chain", specific chain to search (if not specified, searches all chains).'
+            help='When "granularity=chain", specific chain to search (if not specified, searches all chains). '
+                 'Refused with --granularity assembly --scoring structure.'
         )] = None,
         assembly_id: Annotated[Optional[str], typer.Option(
-            help='When "granularity=assembly", specific assembly to search (if not specified, searches by asymmetric unit).'
+            help='When "granularity=assembly", specific assembly to search (if not specified, searches by asymmetric '
+                 'unit). Refused with --granularity chain --scoring structure.'
         )] = None,
-        top_k: Annotated[int, typer.Option(
-            help='Number of top results to return per chain.'
-        )] = 100,
+        top_k: Annotated[Optional[int], typer.Option(
+            help=_STRUCTURE_TOP_K_HELP
+        )] = None,
         threshold: Annotated[Optional[float], typer.Option(
-            help='Similarity score threshold to filter results (only return matches with score >= threshold).'
-        )] = 0.8,
+            help=_STRUCTURE_THRESHOLD_HELP
+        )] = None,
+        scoring: Annotated[StructureScoring, typer.Option(
+            help=_STRUCTURE_SCORING_HELP
+        )] = StructureScoring.embedding,
+        min_tm: Annotated[Optional[float], typer.Option(
+            help=_MIN_TM_HELP
+        )] = None,
+        on_pair_error: Annotated[Optional[OnPairError], typer.Option(
+            help=_ON_PAIR_ERROR_HELP
+        )] = None,
         min_res: Annotated[int, typer.Option(
-            help='Minimum residue length for chains.'
+            help=_STRUCTURE_MIN_RES_HELP
         )] = 10,
         max_res: Annotated[Optional[int], typer.Option(
             help='Maximum number of residues to embed (None for no limit), counted as --min-res counts them: with '
                  '"granularity=chain", those of the chain given by --chain-id, else of every protein chain of the '
                  'structure, together; with "granularity=assembly", those of every protein chain of the assembly '
-                 '(or asymmetric unit). Chains under --min-res are not counted. A longer query is refused.'
+                 '(or asymmetric unit). Chains under --min-res are not counted. A longer query is refused, also '
+                 'under --scoring structure.'
         )] = None,
         accelerator: Annotated[Accelerator, typer.Option(
             help='Device used for inference.'
@@ -987,8 +1089,31 @@ def query_database_from_structure(
     """Search database for similar structures."""
 
     set_log_level(log_level)
+    top_k, threshold, on_error = _resolve_structure_scoring(scoring, granularity=granularity, top_k=top_k,
+                                                            threshold=threshold, min_tm=min_tm,
+                                                            on_pair_error=on_pair_error, chain_id=chain_id,
+                                                            assembly_id=assembly_id)
     _refuse_output_over_inputs(output_file, files=[("the query structure file", query_structure)],
                                databases=[("the database", db_path)])
+
+    if scoring is StructureScoring.structure:
+        granularity = Granularity(granularity)
+        store = _open_structure_store(db_path, granularity)
+        with store:
+            computer = _structure_query_computer(store, min_res=min_res, max_res=max_res, accelerator=accelerator)
+            with _refusals():
+                if granularity is Granularity.assembly:
+                    ids, vectors, queries = computer.assembly_queries(query_structure, structure_format,
+                                                                      assembly_id=assembly_id)
+                else:
+                    ids, vectors, queries = computer.chain_queries(query_structure, structure_format,
+                                                                   chain_id=chain_id)
+            if not ids:
+                raise RefusalError(_no_query_message(granularity, chain_id=chain_id, assembly_id=assembly_id))
+            _structural_search(store, db_path, [(ids, vectors)], queries, granularity=granularity, top_k=top_k,
+                               min_tm=min_tm, on_error=on_error, use_gpu_index=use_gpu_index, nprobe=nprobe,
+                               output_file=output_file, format_mode=format_mode)
+        return
 
     from foldmatch.search.embedding_computer import compute_from_structure_file
     embedding_batches = compute_from_structure_file(
@@ -1001,7 +1126,245 @@ def query_database_from_structure(
         max_res=max_res,
         accelerator=accelerator
     )
+    _embedding_search(db_path, embedding_batches, top_k=top_k, threshold=threshold, use_gpu_index=use_gpu_index,
+                      nprobe=nprobe, output_file=output_file, format_mode=format_mode)
 
+
+@query_db_app.command(
+    name="structures",
+    help="Search the database with every structure file of a folder (models loaded once, one output file)."
+)
+def query_database_from_structures(
+        db_path: Annotated[str, typer.Option(
+            help='Path to the FAISS database.'
+        )],
+        structure_folder: Annotated[Path, typer.Option(
+            exists=True,
+            file_okay=False,
+            dir_okay=True,
+            resolve_path=True,
+            help='Folder of query structure files: each protein chain of each file (or the asymmetric unit, with '
+                 '"granularity=assembly") is a query, named as the build names them (<file stem>.<chain>, '
+                 '<file stem>-0).'
+        )],
+        output_file: Annotated[str, typer.Option(
+            help=_OUTPUT_FILE_HELP
+        )],
+        structure_format: Annotated[StructureFormat, typer.Option(
+            help='Structure file format (mmcif, binarycif or pdb)'
+        )] = StructureFormat.mmcif,
+        file_extension: Annotated[Optional[str], typer.Option(
+            help='File extension to filter (e.g., .cif, .bcif, or .pdb). If not specified, uses default for format.'
+        )] = None,
+        granularity: Annotated[Granularity, typer.Option(
+            help='Query database for "chain" or "assembly" embeddings (assembly: each file\'s asymmetric unit).'
+        )] = Granularity.chain,
+        top_k: Annotated[Optional[int], typer.Option(
+            help=_STRUCTURE_TOP_K_HELP
+        )] = None,
+        threshold: Annotated[Optional[float], typer.Option(
+            help=_STRUCTURE_THRESHOLD_HELP
+        )] = None,
+        scoring: Annotated[StructureScoring, typer.Option(
+            help=_STRUCTURE_SCORING_HELP
+        )] = StructureScoring.embedding,
+        min_tm: Annotated[Optional[float], typer.Option(
+            help=_MIN_TM_HELP
+        )] = None,
+        on_pair_error: Annotated[Optional[OnPairError], typer.Option(
+            help=_ON_PAIR_ERROR_HELP
+        )] = None,
+        min_res: Annotated[int, typer.Option(
+            help=_STRUCTURE_MIN_RES_HELP
+        )] = 10,
+        max_res: Annotated[Optional[int], typer.Option(
+            help="Maximum number of residues to embed per query file (None for no limit), counted as 'query "
+                 "structure' counts them for all its chains: a longer file is skipped with a warning."
+        )] = None,
+        accelerator: Annotated[Accelerator, typer.Option(
+            help='Device used for inference.'
+        )] = Accelerator.auto,
+        use_gpu_index: Annotated[bool, typer.Option(
+            help='Use GPU for FAISS search (requires faiss-gpu).'
+        )] = False,
+        nprobe: Annotated[Optional[int], typer.Option(
+            help='Override the search-time nprobe (cells probed per query) for '
+                 'ivf_pq indexes. Higher = better recall, slower search. '
+                 'Defaults to the value baked in at build time. '
+                 'Ignored for flat/hnsw indexes.'
+        )] = None,
+        format_mode: Annotated[FormatMode, typer.Option(
+            help=_FORMAT_MODE_HELP
+        )] = FormatMode.headless_tsv,
+        log_level: Annotated[LogLevel, typer.Option(
+            help='Logging level.'
+        )] = LogLevel.info
+):
+    """Search database with every structure file of a folder: the models are loaded once; a file without a chain to
+    embed, or longer than --max-res, is skipped with a warning."""
+    set_log_level(log_level)
+    top_k, threshold, on_error = _resolve_structure_scoring(scoring, granularity=granularity, top_k=top_k,
+                                                            threshold=threshold, min_tm=min_tm,
+                                                            on_pair_error=on_pair_error)
+    files = _query_structure_files(structure_folder, structure_format, file_extension)
+    _refuse_output_over_inputs(output_file, files=[("a query structure file", f) for f in files],
+                               databases=[("the database", db_path)])
+
+    def _each(compute):
+        skipped = 0
+        for path in files:
+            try:
+                yield compute(path)
+            except ValueError as e:
+                skipped += 1
+                logging.warning(f"{path.name}: skipped ({e})")
+        if skipped:
+            logging.warning(f"{skipped} of {len(files)} structure file(s) were skipped")
+
+    if scoring is StructureScoring.structure:
+        granularity = Granularity(granularity)
+        store = _open_structure_store(db_path, granularity)
+        with store:
+            computer = _structure_query_computer(store, min_res=min_res, max_res=max_res, accelerator=accelerator)
+            # assembly: each file's whole-file query <stem>-0
+            compute = (computer.assembly_queries if granularity is Granularity.assembly else computer.chain_queries)
+
+            def compute_one(path):
+                ids, vectors, file_queries = compute(path, structure_format)
+                if not ids:                                 # no chain to embed: skipped with a warning by _each
+                    raise RefusalError(_no_query_message(granularity))
+                return ids, vectors, file_queries
+            batches, queries = [], {}
+            for ids, vectors, file_queries in _each(compute_one):
+                batches.append((ids, vectors))
+                queries.update(file_queries)
+            _structural_search(store, db_path, batches, queries, granularity=granularity, top_k=top_k,
+                               min_tm=min_tm, on_error=on_error, use_gpu_index=use_gpu_index, nprobe=nprobe,
+                               output_file=output_file, format_mode=format_mode)
+        return
+
+    from foldmatch.search.embedding_computer import load_foldmatch, structure_file_embeddings
+    foldmatch = load_foldmatch(min_res=min_res, max_res=max_res, accelerator=accelerator)
+    batches = [(ids, vectors) for ids, vectors in _each(
+        lambda p: structure_file_embeddings(foldmatch, p, structure_format=structure_format,
+                                            granularity=granularity)) if ids]
+    _embedding_search(db_path, batches, top_k=top_k, threshold=threshold, use_gpu_index=use_gpu_index,
+                      nprobe=nprobe, output_file=output_file, format_mode=format_mode)
+
+
+#: Defaults of ``query structure(s)``: --top-k per scoring, --threshold under embedding scoring (P11 D6).
+EMBEDDING_SCORING_TOP_K = 100
+STRUCTURE_SCORING_TOP_K = 500
+EMBEDDING_SCORING_THRESHOLD = 0.8
+
+
+def _resolve_structure_scoring(scoring: StructureScoring, *, granularity, top_k: Optional[int],
+                               threshold: Optional[float], min_tm: Optional[float],
+                               on_pair_error: Optional[OnPairError] = None, chain_id: Optional[str] = None,
+                               assembly_id: Optional[str] = None) -> Tuple[int, Optional[float], Optional[str]]:
+    """``(top_k, threshold, on_error)`` of a structure query under ``scoring`` (P11 D6; ``on_error`` the structural
+    Stage 2's ``"raise"`` or ``"warn"``, None under embedding scoring), refusing (exit status 2) before anything is
+    read: under --scoring structure, --threshold, --chain-id with assembly granularity and --assembly-id with chain
+    granularity; --min-tm and --on-pair-error without it."""
+    scoring = StructureScoring(scoring)
+    granularity = Granularity(granularity)
+    if scoring is StructureScoring.structure:
+        if threshold is not None:
+            raise typer.BadParameter("the embedding score threshold is not applied under --scoring structure: true "
+                                     "structural hits often score far below it. Filter on the TM-score with "
+                                     "--min-tm instead.", param_hint="--threshold")
+        if chain_id is not None and granularity is Granularity.assembly:
+            raise typer.BadParameter("an assembly query under --scoring structure is the whole assembly (or "
+                                     "asymmetric unit): every protein chain takes part. Use --granularity chain to "
+                                     "query one chain.", param_hint="--chain-id")
+        if assembly_id is not None and granularity is Granularity.chain:
+            raise typer.BadParameter("--assembly-id selects an assembly query: it needs --granularity assembly",
+                                     param_hint="--assembly-id")
+        top_k = STRUCTURE_SCORING_TOP_K if top_k is None else top_k
+        on_error = OnPairError(on_pair_error or OnPairError.raise_).value
+    else:
+        if min_tm is not None:
+            raise typer.BadParameter("--min-tm filters the structural Stage 2's TM-scores: it needs --scoring "
+                                     "structure", param_hint="--min-tm")
+        if on_pair_error is not None:
+            raise typer.BadParameter("--on-pair-error applies to the structural Stage 2: it needs --scoring "
+                                     "structure", param_hint="--on-pair-error")
+        top_k = EMBEDDING_SCORING_TOP_K if top_k is None else top_k
+        threshold = EMBEDDING_SCORING_THRESHOLD if threshold is None else threshold
+        on_error = None
+    if top_k < 1:
+        raise typer.BadParameter(f"must be at least 1, got {top_k}", param_hint="--top-k")
+    if min_tm is not None and not 0.0 <= min_tm <= 1.0:
+        raise typer.BadParameter(f"must be a TM-score between 0 and 1, got {min_tm}", param_hint="--min-tm")
+    return top_k, threshold, on_error
+
+
+def _no_query_message(granularity: Granularity, *, chain_id: Optional[str] = None,
+                      assembly_id: Optional[str] = None) -> str:
+    """The refusal of a query structure without a query (as ``structure_file_embeddings`` words it)."""
+    if granularity is Granularity.chain and chain_id:
+        return f"Chain {chain_id} not found or does not meet minimum residue requirements"
+    if granularity is Granularity.assembly and assembly_id:
+        return f"Assembly {assembly_id} not found or does not meet minimum residue requirements"
+    return "No valid chains found in query structure"
+
+
+def _query_structure_files(folder: Path, structure_format: StructureFormat, file_extension: Optional[str]):
+    """The query files of ``query structures``, sorted; none, or two with one stem (one query id), is refused."""
+    if file_extension is None:
+        file_extension = default_structure_extension(structure_format)
+    files = sorted(p for p in Path(folder).glob(f"*{file_extension}") if p.is_file())
+    if not files:
+        raise RefusalError(f"No structure files found with extension {file_extension} in {folder}")
+    stems = {}
+    for f in files:
+        if f.stem in stems:
+            raise RefusalError(f"{stems[f.stem].name} and {f.name} would give their chains the same query ids "
+                               f"({f.stem}.<chain>, or {f.stem}-0 for assemblies): rename one of them")
+        stems[f.stem] = f
+    return files
+
+
+def _open_structure_store(db_path: str, granularity):
+    """The database's structure store, refused (exit status 1) before ESM3 when it is missing, not readable by this
+    FoldMatch, or of other entries than ``granularity``'s (the refusal names the --granularity to query it with)."""
+    from foldmatch.structural.store import StructureStore
+    with _refusals():
+        store = StructureStore.from_db_path(db_path)
+        store.check_compatible()
+        store_granularity = store.granularity
+        if store_granularity != Granularity(granularity).value:
+            raise RefusalError(f"{store.manifest_path}: a structure store of {store_granularity} entries: query it "
+                               f"with --granularity {store_granularity}")
+    return store
+
+
+def _check_structural_kernels() -> None:
+    """The native kernels of the structural Stage 2 (the Smith-Waterman kernel and ``_fmstruct``), loaded before ESM3
+    as under the BLOSUM62 Stage 2 (:func:`_check_blosum62_kernel`): a library that is missing (an install built
+    without a C compiler), stale or of another ABI is a :class:`RefusalError` (exit status 1) whose message gives the
+    rebuild command."""
+    from foldmatch.search import swkern
+    from foldmatch.structural import native
+    try:
+        swkern.load()
+        native.load()
+    except (swkern.KernelError, native.FmstructError) as exc:
+        raise RefusalError(f"the structural search (--scoring structure) needs FoldMatch's native kernels, which "
+                           f"cannot be used here: {exc}") from exc
+
+
+def _structure_query_computer(store, *, min_res: int, max_res: Optional[int], accelerator):
+    """The query side of the structural Stage 2 for ``store``'s system (its bundle and the native kernels refused
+    before ESM3 is loaded)."""
+    from foldmatch.structural.search import StructureQueryComputer
+    with _refusals():
+        _check_structural_kernels()
+        return StructureQueryComputer(store.check_compatible(), min_res=min_res, max_res=max_res,
+                                      accelerator=accelerator)
+
+
+def _load_embedding_database(db_path: str, *, use_gpu_index: bool, nprobe: Optional[int]):
     logging.info("Loading database...")
     from foldmatch.search.embedding_database import EmbeddingDatabase
     embedding_db = EmbeddingDatabase(
@@ -1009,6 +1372,13 @@ def query_database_from_structure(
         use_gpu_for_search=use_gpu_index
     )
     embedding_db.load(nprobe=nprobe)
+    return embedding_db
+
+
+def _embedding_search(db_path: str, embedding_batches, *, top_k: int, threshold: Optional[float],
+                      use_gpu_index: bool, nprobe: Optional[int], output_file: str, format_mode: FormatMode):
+    """Stage 1 only: the embedding search and its threshold, ``query, target, embscore`` rows."""
+    embedding_db = _load_embedding_database(db_path, use_gpu_index=use_gpu_index, nprobe=nprobe)
     results = embedding_db.search_by_embeddings(
         embedding_batches=embedding_batches,
         top_k=top_k
@@ -1018,6 +1388,34 @@ def query_database_from_structure(
     results = _filter_results_by_threshold(results, threshold)
 
     write_embedding_results(results, output_file, format_mode)
+
+
+def _structural_search(store, db_path: str, embedding_batches, queries, *, granularity, top_k: int,
+                       min_tm: Optional[float], on_error: str, use_gpu_index: bool, nprobe: Optional[int],
+                       output_file: str, format_mode: FormatMode):
+    """Stage 1 (no threshold), then the structural Stage 2 of every hit, failed pairs handled by ``on_error``:
+    ``STRUCTURE_OUTPUT_FIELDS`` rows (chain path) or ``ASSEMBLY_STRUCTURE_OUTPUT_FIELDS`` rows (assembly path)."""
+    embedding_db = _load_embedding_database(db_path, use_gpu_index=use_gpu_index, nprobe=nprobe)
+    with _refusals():
+        faiss_entries = store.manifest().get("faiss_entries")
+        n = len(embedding_db.db.chain_ids)
+        if faiss_entries != n:
+            raise RefusalError(f"{store.manifest_path} was built for {faiss_entries} database entries, the index "
+                               f"has {n}: rebuild the database")
+    results = embedding_db.search_by_embeddings(embedding_batches=embedding_batches, top_k=top_k)
+    logging.info(f"Structural Stage 2: {sum(len(t) for t, _ in results.values())} candidate(s) of "
+                 f"{len(results)} quer{'y' if len(results) == 1 else 'ies'}")
+    system = store.check_compatible()
+    if Granularity(granularity) is Granularity.assembly:
+        from foldmatch.search.output import write_assembly_structure_results
+        from foldmatch.structural.search import rerank_assemblies
+        hits = rerank_assemblies(queries, results, store, system, min_tm=min_tm, on_error=on_error)
+        write_assembly_structure_results(hits, output_file, format_mode)
+    else:
+        from foldmatch.search.output import write_structure_results
+        from foldmatch.structural.search import rerank_chains
+        hits = rerank_chains(queries, results, store, system, min_tm=min_tm, on_error=on_error)
+        write_structure_results(hits, output_file, format_mode)
 
 
 @query_db_app.command(
@@ -1945,6 +2343,7 @@ def _check_comp_bias_corr_scale(scale: float):
 # present refuses the build before ESM3 (create_db and SequenceStore.create
 # would only refuse it after the whole pass).
 _INDEX_SUFFIXES = (".index", ".metadata", ".invlists")
+_STRUCTURE_STORE_GLOB = ".structures.*"
 _SEQUENCE_DB_SUFFIXES = _INDEX_SUFFIXES + (".sequences",)
 
 

@@ -1,6 +1,6 @@
 # FoldMatch
 
-**Version** 0.16.0
+**Version** 0.17.0
 
 
 ## Overview
@@ -21,6 +21,7 @@ If you are interested in training a new model with a new structure dataset, visi
 - **Structure-level embeddings** aggregated via a transformer-based aggregator network 
 - **Fast and efficient** FAISS-based similarity search
 - **Two-stage sequence search** — an embedding prefilter followed by exact pairwise Smith-Waterman alignment on FoldMatch's native SIMD kernel, reporting sequence identity, coverage, and calibrated E-values over selectable output columns
+- **Structural search (TM-score)** — an embedding prefilter followed by a structural alignment of each hit from a structure store built with the database: chains by Smith-Waterman of ESM3 structure codes and the TM-score of the aligned residues, assemblies by relating, mapping and superposing their chains and a bounded TM-score
 - **Structural clustering**: Leiden on the similarity graph (python-igraph, or NetworKit's multithreaded ParallelLeiden as an optional backend), greedy representatives in one streamed pass, or greedy representatives then Leiden on the representatives' graph (`--method greedy-leiden`), resumable from a work folder, for collections whose direct graph does not fit in memory; FAISS search on the CPU or on every visible GPU
 - **Command-line interface** implemented with Typer for high-throughput inference workflows  
 - **Python API** for interactive embedding computation and integration into analysis pipelines  
@@ -53,12 +54,14 @@ pip install -e .
 - Biotite 1.7.1
 - FAISS 1.15.1 (the `faiss-cpu` wheel)
 - igraph 1.0.0
+- SciPy 1.18.1 (the structural Stage 2 of assemblies)
 - PyTorch with CUDA support (recommended for GPU acceleration)
 - A C compiler (GCC 12 or later, or Clang 14 or later) when FoldMatch is built from source (an install from the
-  sdist, `pip install -e .`): it compiles the native Smith-Waterman kernel of the sequence search's Stage 2. The
-  platform wheels (Linux x86_64 and aarch64, macOS arm64 and x86_64) include it. Without a compiler the install
-  still succeeds, with a warning, as a pure-Python package in which Stage 2 refuses to run and prints the reinstall
-  command; everything else works.
+  sdist, `pip install -e .`): it compiles two native libraries, the Smith-Waterman kernel of the sequence search's
+  Stage 2 and `_fmstruct`, the kernels of the structural search (`--scoring structure`). The platform wheels (Linux
+  x86_64 and aarch64, macOS arm64 and x86_64) include both. Without a compiler the install still succeeds, with a
+  warning, as a pure-Python package in which the sequence Stage 2 and the structural search refuse to run, before
+  ESM3 is loaded, and print the reinstall command; everything else works.
 
 **Optional Dependencies:**
 
@@ -212,6 +215,17 @@ fm-embedding from-sequences chain --fasta-file seqs.fasta --output-folder out/se
 fm-search build embeddings --embedding-folder out/seq-chain --output-db db/chains
 ```
 
+`from-structures chain` takes `--output-codes-folder FOLDER` too, and writes each chain's **structure codes**: the 8-byte esm-codes-s8 codes, computed from ESM3 with the chain's coordinates (the codes that `fm-search build structures --structure-store` stores; the sequence-only esm-codes-v1 codes are never computed from structures). Each row is one residue of the chain, in the order ESM3 reads it (row `i` is row `i + 1` of `from-structures residue`'s embeddings), with its chain (`label_asym_id` for mmCIF, the chain id for PDB files), residue number (`label_seq_id` for mmCIF, the author number for PDB files) and insertion code, so that the codes are matched to the structure by residue, never by position; `--include-ca` adds the residue's CA coordinates (float32 as parsed; empty in csv, NaN in pt, null in json, NaN in parquet for a residue without a CA atom). Files and checks are those of the sequence codes, with these layouts:
+
+| Format | Structure-code files | Layout |
+|---|---|---|
+| `csv` | `<id>.csv` (`<structure>.<chain>`) | a header `chain,res_id,ins_code,code_0,...,code_7[,ca_x,ca_y,ca_z]`, then one line per residue |
+| `pt` | `<id>.pt` | a dict `{"codes": uint8 [L, 8], "chain": [L str], "res_id": int32 [L], "ins_code": [L str], "ca": float32 [L, 3]}` (`ca` with `--include-ca`) |
+| `parquet` | `<output-codes-name>-<rank>.parquet` | columns `id`, `residue_codes`, `seq_sha1`, `chain` (`list<string>`), `res_id` (`list<int32>`), `ins_code` (`list<string>`), `ca` (`list<fixed_size_list<float32, 3>>`, with `--include-ca`); the metadata names esm-codes-s8 |
+| `json` | `<output-codes-name>-<rank>.json.gz` | records `{"id", "residue_codes", "chain", "res_id", "ins_code"[, "ca"]}` |
+
+`from-structures assembly` takes `--output-codes-folder` (and `--output-codes-name`, `--include-ca`) too: one table per assembly (`<name>-<assembly ID>`, or `<name>-0` for a file that lists no assemblies) with the rows of every protein chain of the assembly in order, whatever `--min-res-n` (which still chooses the chains of the assembly embedding), the codes that `fm-search build structures --granularity assembly --structure-store` stores. The layouts are those above with a `copy` column after `chain` (the chain's copy in the assembly, 0 for the first or only one; `int32` in pt and parquet); `--max-res-n` is refused with it. `from-structures residue` has no codes option.
+
 Run `fm-embedding [from-structures|from-sequences] [command] --help` for full options (batch size, accelerator, devices, output format, distributed settings, etc.).
 
 ### `fm-search` — build and query FAISS databases
@@ -224,6 +238,7 @@ fm-search build embeddings  --embedding-folder out/chain --output-db dbs/my_db
 
 # Query the database (--output-file is required)
 fm-search query structure   --db-path dbs/my_db --query-structure q.cif --output-file hits.tsv
+fm-search query structures  --db-path dbs/my_db --structure-folder queries/ --output-file hits.tsv
 fm-search query sequences   --db-path dbs/my_db --fasta-file q.fasta --tmp-embedding-folder tmp --output-file hits.tsv
 fm-search query embedding   --db-path dbs/my_db --embedding-folder out/chain --output-file hits.tsv
 fm-search query db          --query-db-path dbs/queries --subject-db-path dbs/my_db --output-file hits.tsv
@@ -301,13 +316,13 @@ The header always names the columns actually emitted, in the order emitted — f
 sequence-identity search that is your `--format-output` selection. `--format-mode`
 controls only the file's shape; `--format-output` controls which columns it holds.
 
-An **embedding-only** search — `query structure`, `query embedding`, or any query whose database has no sequence store — emits three columns:
+An **embedding-only** search — `query structure` and `query structures` (default scoring), `query embedding`, or any query whose database has no sequence store — emits three columns:
 
 ```
 query   target   embscore
 ```
 
-A **sequence-identity** search (Stage 2, below) emits the columns chosen with `--format-output`, which default to those same three followed by the alignment statistics.
+A **structural** search (`--scoring structure`, below) emits `query target embscore tm qtm ttm n_aligned status`, and with `--granularity assembly` `query target embscore tm qtm ttm n_aligned n_chain_pairs status`. A **sequence-identity** search (Stage 2, below) emits the columns chosen with `--format-output`, which default to those same three followed by the alignment statistics.
 
 `cluster` uses the same convention with its own columns:
 
@@ -324,6 +339,51 @@ chain_id   cluster_id   cluster_size   representative
 Under `greedy` the cluster is the representative's greedy cluster. Under `greedy-leiden` `cluster_id` and `cluster_size` are the final cluster (the Leiden cluster of the chain's representative, counted in chains), and `representative` is still the greedy representative, so the chains of one greedy cluster share a `cluster_id`. `cluster_id` 0 is the largest cluster, under every method (ties under greedy in representative order, under `leiden` and `greedy-leiden` by the smallest chain index). Rows are in database order; `--min-cluster-size` drops the rows of smaller clusters (under `greedy-leiden`, by the final size).
 
 (`similarity-graph` is the one exception: GraphML is a graph format, not tabular.)
+
+#### Structural search (TM-score)
+
+`query structure` and `query structures` take `--scoring structure`: the embedding search's top `--top-k` hits per query (default 500 under this scoring) are re-scored by a structural alignment and sorted by its TM-score. The database needs a structure store built at the query's `--granularity` (`fm-search build structures --structure-store`); a database without one, or with a store of the other granularity, is refused before ESM3 is loaded. A structure store of an earlier format (manifest version 1, written before the assembly path) is refused too: rebuild the database.
+
+**Chains** (`--granularity chain`, the default). The query chain's structure codes (esm-codes-s8: ESM3 with the chain's coordinates, then the S8 encoder) are aligned to each hit's stored codes by Smith-Waterman (offset 0.25, gap open 5, gap extend 0.5); the aligned residues that have a CA atom on both sides are superposed and scored by the TM-score of those fixed pairs (US-align's convention, at most 20 refinements from the Kabsch superposition; fewer than 3 pairs score 0).
+
+**Assemblies** (`--granularity assembly`). Every protein chain takes part: on the query side those of the whole file, or of the assembly given by `--assembly-id`; on the target side every protein chain the build stored for the entry (`--min-res` only decides which chains enter the assembly embedding of Stage 1). Per pair, the chains are first related: chains of identical sequence directly; of the others, those whose chain vectors have a cosine of at least 0.25 are aligned by Smith-Waterman of their S8 codes, and the TM-score of the aligned CA pairs decides. The related chains are then mapped onto each other, superposed together and refined, and the final residue pairs are scored by a bounded TM-score, normalised by all the CA residues of the query (`qtm`) or of the target (`ttm`); `tm = max(qtm, ttm)`.
+
+**Accuracy and speed.** On 4,516 PDB assemblies searched all against all (relatives: a reference TM-score, normalised by the smaller assembly, of at least 0.6, 0.7 or 0.8; non-relatives: below 0.5), the assembly path gives a mean AUC1 of 0.914 / 0.951 / 0.967 when every candidate is scored, and 0.900 / 0.942 / 0.958 with the default `--top-k 500`. On 7,897 PDB chains (TM-align scores as the reference) the chain path gives 0.945 / 0.991 / 1.000 with every candidate scored. Scoring a query's 500 assembly candidates took 3.4 s at the median and 10.8 s at the 99th percentile (64 sampled queries, one core of an AMD EPYC 7763, after the query's ESM3 pass); a chain pair takes about 0.7 ms.
+
+```bash
+# chains
+fm-search build structures --structure-folder data/pdb --output-db dbs/my_db --tmp-embedding-folder tmp --structure-store
+fm-search query structure  --db-path dbs/my_db --query-structure q.cif --output-file hits.tsv --scoring structure
+fm-search query structures --db-path dbs/my_db --structure-folder queries/ --output-file hits.tsv \
+    --scoring structure --min-tm 0.5
+
+# assemblies
+fm-search build structures --structure-folder data/pdb --output-db dbs/asm_db --tmp-embedding-folder tmp \
+    --granularity assembly --structure-store
+fm-search query structure  --db-path dbs/asm_db --query-structure q.cif --output-file hits.tsv \
+    --granularity assembly --scoring structure --assembly-id 1 --on-pair-error warn
+```
+
+| Column | Meaning |
+|---|---|
+| `embscore` | the embedding score of the hit (Stage 1) |
+| `tm` | `max(qtm, ttm)`, the sort key (descending; ties by `embscore`, then target id) |
+| `qtm`, `ttm` | the TM-score normalised by the query's / the target's number of CA residues |
+| `n_aligned` | chains: the aligned residue pairs with a CA on both sides; assemblies: the residue pairs of the final superposition |
+| `n_chain_pairs` | assemblies only: the chain pairs of the final chain mapping |
+| `status` | chains: `ok`, `skipped` (too large for the alignment kernel), `error`; assemblies: `ok`, `empty` (no chain pair to align), `timeout`, `error` |
+
+A row that is not `ok` scores 0 (`tm`, `qtm`, `ttm` 0.0000, `n_aligned` and `n_chain_pairs` 0), except a `skipped` chain pair (query length x target length over 2^28), whose `tm`, `qtm`, `ttm` and `n_aligned` are empty and which is listed after the scored hits. Each kind is counted in a summary in the log.
+
+- **Thresholds.** The embedding `--threshold` (default 0.8 under `--scoring embedding`) is refused under `--scoring structure`: structurally similar entries often score far below it, so it would remove them before they are scored. `--min-tm` keeps the hits with `tm` at least its value: it drops the `skipped` rows and, above 0, the rows scored 0 (the summaries still count them).
+- **Failures.** `--on-pair-error` decides what a failure while scoring one query-target pair does: `raise` (the default) stops the run with the error, which is a FoldMatch bug (please report it); `warn` gives the pair status `error`, logs a warning naming the pair and the error, and goes on. A query that cannot be prepared is refused either way (`query structures` skips its file).
+- **Time limit.** An assembly pair has a time limit: 600 s when both sides have at most 24 chains with a CA atom, else 3,600 s; a pair past it gets status `timeout` and a warning. There is no command-line option for it: from Python, `rerank_assemblies`, `score_assemblies` and `align_assemblies` take `time_limit` (seconds, `math.inf` for none).
+- **Granularity options.** `--chain-id` is refused with `--granularity assembly --scoring structure`, and `--assembly-id` with `--granularity chain --scoring structure`.
+- **Assembly ids.** A build names an entry `<file stem>-<assembly ID>`, or `<file stem>-0` (the whole file) for a file that lists no assemblies. A query without `--assembly-id` is the whole file, `<file stem>-0`, so a query file that lists assemblies does not find its own entries by id; give `--assembly-id` to query one of them.
+- **Threads.** The structural scoring (the reranks, `score_chains`, `score_assemblies`, `align_chains`, `align_assemblies` and the construction of an `AssemblyRecord`) runs BLAS at one thread (threadpoolctl) while it runs, process-wide: other threads of the process (torch, FAISS) run BLAS at one thread meanwhile, and so does an OpenMP BLAS's runtime. The thread counts are restored afterwards. threadpoolctl cannot limit Apple Accelerate (numpy's BLAS on macOS). A worker process forked after a structural call reuses its parent's list of BLAS libraries instead of listing them again, which crashes a forked child with libffi 3.5 or later (Linux); a child whose parent called threadpoolctl directly can still crash that way, so start such workers with `spawn`.
+- **From Python.** The per-pair alignment of the chain path is `foldmatch.structural.chain.align_chains` (residue pairs and superposition). That of the assembly path is `foldmatch.structural.assembly.align_assemblies`, which returns the pair's row (`score`), the final chain mapping (`chain_pairs`: query chain, target chain and their number of residue pairs, a chain being a `(chain, copy)` key), the residue pairs of the final score in order (`query_keys`, `target_keys`), which of them lie within d8 (`within_d8`) and the superposition of `max(qtm, ttm)` (`transform`: `(R, t)` with `x_target = R @ x_query + t`). A residue key is `(chain, copy, res_id, ins_code)`: the chain (`label_asym_id` for mmCIF, the chain id for PDB files), its copy in the assembly (0 for the first or only one), the residue number (`label_seq_id` for mmCIF, the author number for PDB files) and the insertion code (`""` for none). A pair that is not `ok` has empty fields and `transform` `None`.
+
+`query structures` searches with every structure file of `--structure-folder` (`--file-extension`, default by format) in one run: the models are loaded once, and each protein chain of each file is a query named `<file stem>.<chain>`, as the build names it; with `--granularity assembly` each file's whole structure is one query, `<file stem>-0`. A file without a chain to embed, or longer than `--max-res`, is skipped with a warning.
 
 #### Two-stage sequence search (exact identity)
 
@@ -747,6 +807,8 @@ After installation, run the test suite:
 pytest
 ```
 
+`tests/test_structure_assembly_engine.py` compares the assembly path with goldens scored by the research engine. It compares them bit for bit only on Linux x86-64 with the goldens' numpy, scipy and numpy BLAS build and numpy SIMD extensions (AVX2 and FMA3, no AVX-512); elsewhere it compares the discrete fields exactly and the scores within a tolerance.
+
 ### macOS notes
 
 **The problem.** PyPI wheels for `faiss-cpu` and `torch` (pulled in via `lightning`) each bundle their own copy of `libomp.dylib`. On macOS, both copies get loaded into the same Python process. Whenever FAISS enters an OpenMP-parallel section (batched search with more than one query vector, `IndexHNSWFlat` graph construction, IVF-PQ training) the second OpenMP runtime fails to `pthread_mutex_init` and the call deadlocks — the CLI appears to hang indefinitely — or the process crashes (a segmentation fault at `OMP_NUM_THREADS=4` on an M1 Max, with torch 2.11 and `faiss-cpu` 1.13.2 or 1.15.1). Linux installs are unaffected: there the copies are GNU `libgomp` builds, which can be loaded together, and FoldMatch's commands, which load torch first, run FAISS on torch's copy.
@@ -791,3 +853,5 @@ Segura, J., et al. (2026). *Multi-scale structural similarity embedding search a
 ## License
 
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+
+The structural kernels in `src/foldmatch/_native/fmstruct` include ports of [US-align](https://github.com/pylelab/USalign) code; its notice, references and license are in [`LICENSE-USalign.txt`](src/foldmatch/_native/fmstruct/LICENSE-USalign.txt), which ships with them.

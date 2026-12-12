@@ -137,8 +137,9 @@ DOWNLOAD_MODELS_HELP = (
     "no GPU is used.")
 
 DOWNLOAD_MODELS_SYSTEM_HELP = (
-    "Fetch only this esm-codes scoring system's bundle (repeatable). Default: the bundles of every registered "
-    "system. ESM3 and the aggregator are always fetched.")
+    "Fetch only this residue-code system's bundle (repeatable; an esm-codes scoring system such as esm-codes-v1 or "
+    "a structure-code system such as esm-codes-s8). Default: the bundles of every registered system. ESM3 and the "
+    "aggregator are always fetched.")
 
 
 def download_models_command(systems=None):
@@ -149,20 +150,32 @@ def download_models_command(systems=None):
     before anything is downloaded."""
     import typer
     from foldmatch.search import scoring_system
+    from foldmatch.structural import system as structure_system
     from foldmatch.utils import model
     from foldmatch.utils.esm import loaders
-    known = scoring_system.known_names()
+    known_v = scoring_system.known_names()
+    known_s = structure_system.known_names()
+    known = known_v + known_s
     names = list(dict.fromkeys(systems)) if systems else list(known)
     for name in names:
         if name not in known:
-            raise typer.BadParameter(f"unknown esm-codes scoring system {name!r}; this FoldMatch knows: "
+            raise typer.BadParameter(f"unknown residue-code system {name!r}; this FoldMatch knows: "
                                      f"{', '.join(known) or 'none'}", param_hint="--system")
     snapshot = loaders.download_esm3_snapshot()
     typer.echo(f"ESM3: {loaders.ESM_REPO_ID}@{loaders.ESM_REVISION}, weights sha256 verified, in {snapshot}")
     aggregator = model.download_aggregator_weights()
     typer.echo(f"aggregator: {model.REPO_ID}@{model.REVISION}, sha256 verified, in {aggregator.parent}")
-    for name, files in model.download_esm_codes_bundles(names).items():
-        s = scoring_system.get(name)
-        folder = Path(files[scoring_system.BUNDLE_JSON]).parent
-        typer.echo(f"esm-codes bundle {name}: {s.bundle_repo}@{s.bundle_revision}, {len(files)} files, sha256 "
-                   f"verified, in {folder}")
+    v_names = [n for n in names if n in known_v]
+    if v_names:
+        for name, files in model.download_esm_codes_bundles(v_names).items():
+            s = scoring_system.get(name)
+            folder = Path(files[scoring_system.BUNDLE_JSON]).parent
+            typer.echo(f"esm-codes bundle {name}: {s.bundle_repo}@{s.bundle_revision}, {len(files)} files, sha256 "
+                       f"verified, in {folder}")
+    s_names = [n for n in names if n in known_s]
+    if s_names:
+        for name, files in structure_system.download_bundles(s_names).items():
+            s = structure_system.get(name)
+            folder = Path(files[s.bundle_json]).parent
+            typer.echo(f"structure-code bundle {name}: {s.bundle_repo}@{s.bundle_revision}, {len(files)} files, "
+                       f"sha256 verified, in {folder}")

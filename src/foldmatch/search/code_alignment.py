@@ -89,6 +89,7 @@ from foldmatch.search.alignment import (
     _BIOTITE_ALPHABET, AlignmentMetrics, Hit, _expand_cpu_affinity,
 )
 from foldmatch.utils.sequence import STANDARD_AMINO_ACIDS, normalize_sequence, seq_sha1
+from foldmatch.utils import threadpools
 
 logger = logging.getLogger(__name__)
 
@@ -253,12 +254,9 @@ def _blas_limit_available() -> bool:
 
 
 def _limit_blas_threads():
-    """threadpoolctl's limiter of the BLAS pools to 1 thread, or None when threadpoolctl is not installed."""
-    try:
-        import threadpoolctl
-    except ImportError:
-        return None
-    return threadpoolctl.threadpool_limits(limits=1, user_api="blas")
+    """threadpoolctl's limiter of the BLAS pools to 1 thread (:func:`foldmatch.utils.threadpools.limit`, safe in a
+    forked child), or None when threadpoolctl is not installed."""
+    return threadpools.limit(1, "blas")
 
 
 _BLAS_CONTROL_NOTED = False
@@ -267,11 +265,7 @@ _BLAS_CONTROL_NOTED = False
 def _blas_controllable() -> bool:
     """Whether threadpoolctl finds a BLAS it can limit in this process. It cannot see every BLAS: Apple Accelerate
     (numpy's BLAS on macOS) is not one it supports, so a limit there has no effect."""
-    try:
-        import threadpoolctl
-    except ImportError:
-        return False
-    return any(info.get("user_api") == "blas" for info in threadpoolctl.threadpool_info())
+    return any(info.get("user_api") == "blas" for info in threadpools.info())
 
 
 def _note_uncontrolled_blas() -> None:
@@ -504,9 +498,10 @@ def _openmp_thread_counts() -> list:
     """``(controller, threads)`` for every OpenMP runtime threadpoolctl finds in this process; empty without
     threadpoolctl, or when it cannot list them."""
     try:
-        import threadpoolctl
-        return [(lib, lib.num_threads)
-                for lib in threadpoolctl.ThreadpoolController().select(user_api="openmp").lib_controllers]
+        listing = threadpools.controller()
+        if listing is None:
+            return []
+        return [(lib, lib.num_threads) for lib in listing.select(user_api="openmp").lib_controllers]
     except Exception:  # noqa: BLE001  (nothing to set back then: threadpoolctl's own restore only)
         return []
 
@@ -2201,9 +2196,8 @@ def _numpy_blas_limited() -> bool:
     with Apple Accelerate (threadpoolctl cannot limit it) and whenever numpy's BLAS cannot be identified. numpy loads
     its BLAS when it is imported, so the answer is fixed for the process (cached)."""
     try:
-        import threadpoolctl
-        infos = [i for i in threadpoolctl.threadpool_info() if i.get("user_api") == "blas"]
-    except Exception:  # noqa: BLE001  (no threadpoolctl, or it cannot list the libraries)
+        infos = [i for i in threadpools.info() if i.get("user_api") == "blas"]
+    except Exception:  # noqa: BLE001  (threadpoolctl cannot list the libraries; none listed without threadpoolctl)
         return False
     if not infos:
         return False

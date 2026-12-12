@@ -10,6 +10,7 @@ from foldmatch.dataset.utils import STRUCTURE_LIST_DEFAULT_NAME, get_structure_l
     read_structure_list, refuse_repeated_names, refuse_shared_names
 from foldmatch.types.api_types import StructureLocation, StructureFormat, SrcLocation, FileOrStreamTuple
 from foldmatch.utils.data import stringio_from_url
+from foldmatch.structural.records import chain_geometry
 from foldmatch.utils.structure_parser import protein_chain_iter, rename_atom_attr, filter_residues
 from foldmatch.utils.structure_provider import StructureProvider
 
@@ -29,10 +30,13 @@ class EsmProtFromStructure(IterableDataset):
             src_location: SrcLocation = SrcLocation.file,
             structure_format: StructureFormat = StructureFormat.mmcif,
             min_res_n: int = 0,
-            structure_provider: StructureProvider = None
+            structure_provider: StructureProvider = None,
+            geometry: bool = False,
     ):
         super().__init__()
         self.min_res_n = min_res_n
+        # Also yield each chain's geometry (foldmatch.structural.records.ChainGeometry), for structure records.
+        self.geometry = bool(geometry)
         self.src_location = src_location
         self.structure_format = structure_format
         self.__structure_provider = structure_provider if structure_provider is not None else StructureProvider()
@@ -96,15 +100,21 @@ class EsmProtFromStructure(IterableDataset):
             # Each protein chain of the structure once, its pieces joined
             for atom_ch in protein_chain_iter(structure, self.min_res_n):
                 chain_id = atom_ch.chain_id[0]
+                geometry = None
                 try:
                     atom_ch = filter_residues(atom_ch)
-                    atom_ch = rename_atom_attr(atom_ch)
-                    protein_chain = ProteinChain.from_atomarray(atom_ch)
-                    protein_chain = ESMProtein.from_protein_chain(protein_chain)
+                    chain = ProteinChain.from_atomarray(rename_atom_attr(atom_ch))
+                    if self.geometry:
+                        # Keyed by residue: chain_geometry refuses a ProteinChain whose residues are not atom_ch's
+                        geometry = chain_geometry(atom_ch, chain, str(chain_id))
+                    protein_chain = ESMProtein.from_protein_chain(chain)
                 except Exception as e:
                     raise IOError(f"Error while creating ESMProtein from structure chain {src_name}.{chain_id}: {e}")
 
                 if len(protein_chain) == 0:
                     raise IOError(f"No atoms were found in structure chain {src_name}.{chain_id}")
 
-                yield protein_chain, f"{item_name}.{chain_id}"
+                if self.geometry:
+                    yield protein_chain, f"{item_name}.{chain_id}", geometry
+                else:
+                    yield protein_chain, f"{item_name}.{chain_id}"

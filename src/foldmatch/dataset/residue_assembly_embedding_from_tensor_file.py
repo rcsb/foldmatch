@@ -10,7 +10,7 @@ from foldmatch.dataset.utils import ASSEMBLY_LIST_DEFAULT_NAME, get_structure_lo
 from foldmatch.types.api_types import StructureLocation, StructureFormat, SrcLocation, ResEmbeddingFormat, \
     FileOrStreamTuple
 from foldmatch.utils.data import stringio_from_url, concatenate_tensors
-from foldmatch.utils.structure_parser import get_protein_chains
+from foldmatch.utils.structure_parser import WHOLE_FILE_ASSEMBLY_ID, get_protein_chains
 from foldmatch.utils.structure_provider import StructureProvider
 
 
@@ -68,8 +68,9 @@ class ResidueAssemblyEmbeddingFromTensorFile(Dataset):
     def __getitem__(self, idx):
         src_name = self.data.iloc[idx][ResidueAssemblyEmbeddingFromTensorFile.STREAM_NAME_ATTR]
         src_structure = self.data.iloc[idx][ResidueAssemblyEmbeddingFromTensorFile.STREAM_ATTR]
-        assembly_id = self.data.iloc[idx][ResidueAssemblyEmbeddingFromTensorFile.ASSEMBLY_ATTR]
         item_name = self.data.iloc[idx][ResidueAssemblyEmbeddingFromTensorFile.ITEM_NAME_ATTR]
+        assembly_id = self._assembly_id(self.data.iloc[idx][ResidueAssemblyEmbeddingFromTensorFile.ASSEMBLY_ATTR],
+                                        item_name)
         structure = self.__structure_provider.get_structure(
             src_name=src_name,
             src_structure=self.__source(src_structure),
@@ -80,8 +81,13 @@ class ResidueAssemblyEmbeddingFromTensorFile(Dataset):
             f"{self.res_embedding_location}/{src_name}.{ch}.{self.res_embedding_format.value}" for ch in get_protein_chains(structure, self.min_res_n)
         ]
         if len(residue_embedding_files) == 0:
-            raise ValueError(f"No chains found for {src_name}-{assembly_id} in structure {src_structure}.")
+            key = WHOLE_FILE_ASSEMBLY_ID if assembly_id is None else assembly_id
+            raise ValueError(f"No chains found for {src_name}-{key} in structure {src_structure}.")
         return concatenate_tensors(residue_embedding_files, self.max_res_n, res_embedding_format=self.res_embedding_format), item_name
+
+    def _assembly_id(self, assembly_id, item_name):
+        """The assembly a row reads: its assembly ID as listed (None = the whole file, for a subclass's rows only)."""
+        return assembly_id
 
 
 if __name__ == "__main__":

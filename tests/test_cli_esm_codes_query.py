@@ -234,9 +234,15 @@ class OptionTest(unittest.TestCase):
         self.assertEqual(param.opts, ["--scoring"])
         self.assertEqual(list(param.type.choices), ["blosum62", "esm-codes"])
         self.assertIs(param.default, ScoringChoice.blosum62)
-        for path in (("query", "db"), ("query", "structure"), ("query", "embedding")):
+        for path in (("query", "db"), ("query", "embedding")):
             with self.subTest(command=" ".join(path)):
                 self.assertNotIn("scoring", [p.name for p in self._command(*path).params])
+        # P11: structure queries choose between embedding and structural scoring (tests/test_structure_chain_search.py)
+        for path in (("query", "structure"), ("query", "structures")):
+            with self.subTest(command=" ".join(path)):
+                param = self._param(path, "scoring")
+                self.assertEqual(list(param.type.choices), ["embedding", "structure"])
+                self.assertEqual(param.default.value, "embedding")
 
     def test_align_workers_help_gives_each_scorings_default(self):
         """The esm-codes pool default (P7.2d, P7.2j) is not the BLOSUM62 one; query db is BLOSUM62 only."""
