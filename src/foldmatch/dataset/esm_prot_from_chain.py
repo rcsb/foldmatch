@@ -2,9 +2,8 @@ import argparse
 
 import torch
 from esm.models.esm3 import ESM3
-from esm.sdk.api import ESMProtein, SamplingConfig
+from esm.sdk.api import SamplingConfig
 from esm.utils.constants.models import ESM3_OPEN_SMALL
-from esm.utils.structure.protein_chain import ProteinChain
 from torch.utils.data import Dataset, DataLoader
 import pandas as pd
 
@@ -12,7 +11,8 @@ from foldmatch.dataset.utils import CHAIN_LIST_DEFAULT_NAME, get_structure_locat
     refuse_repeated_names, refuse_shared_names
 from foldmatch.types.api_types import StructureFormat, StructureLocation, SrcLocation, FileOrStreamTuple
 from foldmatch.utils.data import stringio_from_url
-from foldmatch.utils.structure_parser import rename_atom_attr, filter_residues, protein_chain_iter
+from foldmatch.utils.esm.chain_parser import parse_chain
+from foldmatch.utils.structure_parser import protein_chain_iter
 from foldmatch.utils.structure_provider import StructureProvider
 
 
@@ -73,10 +73,7 @@ class EsmProtFromChain(Dataset):
         if atom_ch is None:
             raise IOError(f"No protein chain found for {src_name}.{chain_id} in structure {src_structure}.")
         try:
-            atom_ch = filter_residues(atom_ch)
-            atom_ch = rename_atom_attr(atom_ch)
-            protein_chain = ProteinChain.from_atomarray(atom_ch)
-            protein_chain = ESMProtein.from_protein_chain(protein_chain)
+            _, protein_chain = parse_chain(atom_ch)
         except Exception as e:
             raise IOError(f"Error while creating ESMProtein from structure chain {src_name}.{chain_id}: {e}")
 

@@ -80,7 +80,8 @@ _OUTPUT_ASSEMBLY_CODES_FOLDER_HELP = (
     "with status 1 once every file is written. The esm-codes-s8 bundle (~26 MB) is downloaded once; on several nodes, "
     "or under srun or torchrun, run 'fm-embedding download-models' first."
 )
-_INCLUDE_CA_HELP = "With --output-codes-folder: also write each residue's CA coordinates (float32, as parsed)."
+_INCLUDE_CA_HELP = ("With --output-codes-folder: also write each residue's CA coordinates (float32, as ESM3 reads "
+                    "them: rounded to 0.001 Å).")
 _OUTPUT_CODES_NAME_HELP = (
     "File name for storing residue codes, with --output-codes-folder. Used when output-format is parquet or json: "
     "<name>-<rank>.parquet or <name>-<rank>.json.gz (default <output-name>-codes)."

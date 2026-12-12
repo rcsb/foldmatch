@@ -2,8 +2,9 @@
 
 Each chain's table (:func:`foldmatch.structural.records.code_table`) holds, row by row (row ``i`` = residue ``i`` of
 the ESM3 input, row ``i + 1`` of ``from-structures residue``'s embeddings): the structure-code system's 8 code bytes,
-the chain, the residue number and insertion code and, with ``--include-ca``, the CA coordinates (float32 as parsed;
-missing for a residue without a CA atom). A chain whose codes could not be computed gets an empty table.
+the chain, the residue number and insertion code and, with ``--include-ca``, the CA coordinates (float32, as ESM3
+reads them: rounded to 0.001 Å; missing for a residue without a CA atom). A chain whose codes could not be computed
+gets an empty table.
 
 An assembly's table (``from-structures assembly``, record kind ``assembly_structure_record``;
 :func:`foldmatch.structural.records.assembly_code_table`) is its chains' tables one after the other, in entry order

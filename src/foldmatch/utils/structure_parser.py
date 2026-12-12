@@ -11,7 +11,7 @@ import numpy as np
 from biotite import DeserializationError, InvalidFileError
 from biotite.file import is_binary, is_text
 from biotite.structure import filter_amino_acids, filter_polymer, get_chain_starts, get_residue_count, \
-    filter_peptide_backbone, residue_iter, array, BadStructureError
+    filter_peptide_backbone, residue_iter, BadStructureError
 from biotite.structure.io.pdb import PDBFile, get_structure as get_pdb_structure, get_assembly as get_pdb_assembly, list_assemblies as list_pdb_assemblies
 from biotite.structure.io.pdbx import CIFFile, get_structure, get_assembly, BinaryCIFFile, list_assemblies
 
@@ -197,11 +197,9 @@ def assembly_ids(structure, structure_format="mmcif"):
         return tuple(list_assemblies(cif_file).keys())
 
 
-def rename_atom_attr(atom_ch):
-    return array([__rename_atom(a) for a in atom_ch])
-
-
 def filter_residues(atom_ch):
+    """The amino-acid atoms of a chain (a new AtomArray). The ESM3 input of a protein chain is made by
+    :func:`foldmatch.utils.esm.chain_parser.parse_chain`."""
     return atom_ch[filter_amino_acids(atom_ch)]
 
 
@@ -305,14 +303,6 @@ def _number_pdb_copies(assembly):
         assembly.set_annotation("sym_id", np.repeat(np.arange(len(starts) - 1), np.diff(starts)))
         assembly.del_annotation("au_index")
     return assembly
-
-
-def __rename_atom(atom):
-    atom.chain_id = "A"
-    atom.hetero = False
-    if len(atom.res_name) > 3:
-        atom.res_name = 'UNK'
-    return atom
 
 
 def _check_format(structure_format):

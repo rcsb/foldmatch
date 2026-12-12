@@ -5,10 +5,11 @@ structure`` / ``query structures --granularity assembly --scoring structure`` (r
 :func:`~foldmatch.structural.assembly.score_assemblies` on the store's records; ``query structures`` equal to one
 ``query structure`` per file), the refusals before ESM3 (a store of the other granularity, exit status 1;
 ``--chain-id`` with assemblies, ``--assembly-id`` with chains, ``--on-pair-error`` without ``--scoring structure``,
-``--threshold``, exit status 2), the queries that cannot be prepared (non-finite query encodings, no CA atom: refused
-by ``query structure``, skipped by ``query structures``) and ``--on-pair-error`` on both paths and both commands
-(``raise``: the :class:`~foldmatch.errors.PairScoringError` traceback, exit status 1, no output file, no file reported
-skipped; ``warn``: status ``error``, tm ``0.0000``, a warning naming the pair, the summary, exit status 0).
+``--threshold``, exit status 2), the queries that cannot be prepared (non-finite query encodings, no CA atom, a chain
+the structure parse refuses: refused by ``query structure``, skipped by ``query structures``) and ``--on-pair-error``
+on both paths and both commands (``raise``: the :class:`~foldmatch.errors.PairScoringError` traceback, exit status 1,
+no output file, no file reported skipped; ``warn``: status ``error``, tm ``0.0000``, a warning naming the pair, the
+summary, exit status 0).
 
 The library-level tests of the query side and the rerank are in tests/test_structure_assembly_search.py. Two small
 databases are built on fake ESM3 rows and the fake aggregator (tests/structure_fakes.py) with the real esm-codes-s8 head
@@ -35,6 +36,8 @@ from typer.testing import CliRunner
 from foldmatch.errors import PairScoringError, RefusalError
 from foldmatch.search.scoring_system import BundleUnavailableError
 from foldmatch.structural import system as S
+from foldmatch.utils.esm.chain_parser import ChainParseError
+from chain_parser_cases import FAR_REASON, far_file
 from structure_fakes import fake_models
 from test_assembly_structures import _asymmetric_unit, _no_assemblies, _two_copies
 
@@ -372,6 +375,28 @@ class UnusableQueryCliTest(_Databases):
         self.assertEqual({row[0] for row in _read(out)[1:]}, {"1acb-0"})
         self.assertIn(f"{self.no_ca.name}: skipped", _text(r))
 
+
+    def test_x21_chain_the_parse_refuses(self):
+        # far.cif: 1acb with a coordinate of chain B beyond 1e5 Å: the parse's ChainParseError (assemblies: the
+        # query's RefusalError naming it)
+        folder = self.tmp / "with_far"
+        folder.mkdir(exist_ok=True)
+        far = far_file(folder)
+        shutil.copy(_PDB / "1acb.cif", folder / "1acb.cif")
+        reason = f"Protein chain B refused: {FAR_REASON}"
+        for granularity, run, kept, error in (("assembly", self._asm, {"1acb-0"}, RefusalError),
+                                              ("chain", self._chain, {"1acb.A", "1acb.B"}, ChainParseError)):
+            with self.subTest(granularity=granularity):
+                r, out = run("structure", where=far)
+                self.assertEqual(r.exit_code, 1, r.output)
+                self.assertIsInstance(r.exception, error)
+                self.assertIn(reason, str(r.exception))
+                self.assertFalse(out.exists())
+                r, out = run("structures", where=folder)
+                self.assertEqual(r.exit_code, 0, r.output)
+                self.assertEqual({row[0] for row in _read(out)[1:]}, kept)
+                self.assertIn("far.cif: skipped (", _text(r))
+                self.assertIn("1 of 2 structure file(s) were skipped", _text(r))
 
     def test_x21_file_without_a_chain_to_embed_is_skipped_with_a_warning(self):
         # --min-res 200 keeps 1acb's chain A (241 residues) and no chain of 2uzi (104, 114, 166)

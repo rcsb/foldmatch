@@ -2,8 +2,6 @@ import logging
 
 import pandas as pd
 import torch
-from esm.sdk.api import ESMProtein
-from esm.utils.structure.protein_chain import ProteinChain
 from torch.utils.data import IterableDataset, get_worker_info
 
 from foldmatch.dataset.utils import STRUCTURE_LIST_DEFAULT_NAME, get_structure_location, list_source, \
@@ -12,8 +10,8 @@ from foldmatch.types.api_types import StructureLocation, StructureFormat, SrcLoc
 from foldmatch.structural.failures import chain_label
 from foldmatch.structural.records import assembly_chains
 from foldmatch.utils.data import stringio_from_url
-from foldmatch.utils.structure_parser import WHOLE_FILE_ASSEMBLY_ID, assembly_ids, protein_chain_iter, \
-    rename_atom_attr, filter_residues
+from foldmatch.utils.esm.chain_parser import parse_chain
+from foldmatch.utils.structure_parser import WHOLE_FILE_ASSEMBLY_ID, assembly_ids, protein_chain_iter
 from foldmatch.utils.structure_provider import StructureProvider
 
 logger = logging.getLogger(__name__)
@@ -127,10 +125,7 @@ class EsmAssemblyFromStructure(IterableDataset):
         for atom_ch in protein_chain_iter(structure, self.min_res_n):
             chain_id = atom_ch.chain_id[0]
             try:
-                atom_ch = filter_residues(atom_ch)
-                atom_ch = rename_atom_attr(atom_ch)
-                protein_chain = ProteinChain.from_atomarray(atom_ch)
-                protein_chain = ESMProtein.from_protein_chain(protein_chain)
+                _, protein_chain = parse_chain(atom_ch)
             except Exception as e:
                 raise IOError(f"Error while creating ESMProtein from structure chain {src_name}.{chain_id}: {e}")
 

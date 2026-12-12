@@ -100,22 +100,26 @@ class RecordsTest(unittest.TestCase):
             pack(np.zeros((5, 8), np.uint8), geometry, "ACDEFG")
 
     def test_chain_geometry_is_keyed_by_residue(self):
-        from esm.utils.structure.protein_chain import ProteinChain
+        from foldmatch.utils.esm.chain_parser import parse_chain
         from foldmatch.utils.structure_parser import (filter_residues, get_structure_from_src,
-                                                      protein_chains_with_sizes, rename_atom_attr)
+                                                      protein_chains_with_sizes)
         structure = get_structure_from_src(str(_PDB / "1acb.cif"), "mmcif")
         atom_ch = filter_residues(next(iter(protein_chains_with_sizes(structure, 0)))[0])
-        pc = ProteinChain.from_atomarray(rename_atom_attr(atom_ch.copy()))
-        geometry = chain_geometry(atom_ch, pc, "A")
+        pc, _ = parse_chain(atom_ch)
+        geometry = chain_geometry(pc, "A")
         self.assertEqual(len(geometry), len(pc.sequence))
         ca = atom_ch[atom_ch.atom_name == "CA"]
         has = np.isfinite(geometry.ca).all(1)
         np.testing.assert_array_equal(geometry.ca[has], ca.coord)
         np.testing.assert_array_equal(geometry.res_id[has], ca.res_id)
-        shifted = Mock(residue_index=np.asarray(pc.residue_index) + 1, insertion_code=pc.insertion_code,
+        # The keys are the ProteinChain's own: residue numbers as they are, never by position
+        shifted = Mock(residue_index=np.asarray(pc.residue_index) + 20000, insertion_code=pc.insertion_code,
                        atom37_positions=pc.atom37_positions)
-        with self.assertRaises(StructureRecordError):
-            chain_geometry(atom_ch, shifted, "A")
+        np.testing.assert_array_equal(chain_geometry(shifted, "A").res_id, geometry.res_id + 20000)
+        spread = Mock(residue_index=np.asarray(pc.residue_index) * 10000, insertion_code=pc.insertion_code,
+                      atom37_positions=pc.atom37_positions)
+        with self.assertRaisesRegex(StructureRecordError, "^chain A: residue numbers from .* span more than"):
+            chain_geometry(spread, "A")
 
 
 class StoreTest(unittest.TestCase):
@@ -318,13 +322,11 @@ class BuildEndToEndTest(unittest.TestCase):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
     def test_store_matches_the_index_and_a_direct_computation(self):
-        from esm.sdk.api import ESMProtein
-        from esm.utils.structure.protein_chain import ProteinChain
         from foldmatch.search.embedding_database import EmbeddingDatabase
+        from foldmatch.utils.esm.chain_parser import parse_chain
         from foldmatch.utils.esm.loaders import per_residue_embedding
         from foldmatch.utils.model import get_residue_model
-        from foldmatch.utils.structure_parser import (filter_residues, get_structure_from_src, protein_chain_iter,
-                                                      rename_atom_attr)
+        from foldmatch.utils.structure_parser import filter_residues, get_structure_from_src, protein_chain_iter
         self.assertEqual(list(self.tmp.glob("emb_*.parquet")), [])
         db = EmbeddingDatabase(str(self.tmp / "db"))
         db.load()
@@ -340,8 +342,8 @@ class BuildEndToEndTest(unittest.TestCase):
                 key = f"{path.stem}.{atom_ch.chain_id[0]}"
                 with self.subTest(chain=key):
                     (rec,) = records[key]
+                    _, prot = parse_chain(atom_ch)
                     atom_ch = filter_residues(atom_ch)
-                    prot = ESMProtein.from_protein_chain(ProteinChain.from_atomarray(rename_atom_attr(atom_ch.copy())))
                     with torch.inference_mode():
                         rows = per_residue_embedding(esm, prot)
                         codes = head.encode_target(rows[1:-1].float()).numpy()

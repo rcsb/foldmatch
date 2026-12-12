@@ -487,16 +487,16 @@ class AssemblyRecordsDatasetTest(unittest.TestCase):
 
     def test_a_chain_that_cannot_be_recorded_stops_the_pass(self):
         """X32: an IOError naming the entry and the chain."""
-        from esm.utils.structure.protein_chain import ProteinChain
+        from foldmatch.utils.esm import chain_parser
         calls = []
-        original = ProteinChain.from_atomarray
+        original = chain_parser.parse_chain
 
         def fail_on_fourth(*args, **kwargs):
             calls.append(1)
             if len(calls) == 4:
                 raise RuntimeError("boom")
             return original(*args, **kwargs)
-        with mock.patch.object(ProteinChain, "from_atomarray", side_effect=fail_on_fourth):
+        with mock.patch.object(chain_parser, "parse_chain", side_effect=fail_on_fourth):
             with self.assertRaisesRegex(IOError, r"1acb-1: chain B:1: .*boom"):
                 self.items(True)
 

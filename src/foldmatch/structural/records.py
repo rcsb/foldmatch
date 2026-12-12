@@ -1,14 +1,16 @@
 """Per-chain structure records: what the structural Stage 2 needs of a chain, and their byte layout in a build's shards.
 
 A chain's ESM3 pass with coordinates gives ``L + 2`` rows; rows ``1..L`` are its residues in the order of the
-:class:`~esm.utils.structure.protein_chain.ProteinChain` FoldMatch builds from the chain's AtomArray (one residue per
-biotite residue of the filtered chain, CA or not). A record keeps, per chain:
+:class:`~esm.utils.structure.protein_chain.ProteinChain` FoldMatch builds from the chain's AtomArray
+(:func:`foldmatch.utils.esm.chain_parser.parse_chain`: one residue per biotite residue of the filtered chain with an
+atom of finite coordinates, CA or not). A record keeps, per chain:
 
 * ``codes``: the structure-code system's target codes of rows ``1..L``, ``uint8 [L, code_bytes]``;
 * ``row_ca``: for every row, the index of its residue among the residues WITH a CA atom, ``-1`` for a residue without
-  one, ``int32 [L]``. Built by residue key (residue number, insertion code), never by position: the keys of the ESM3
-  input are compared with the AtomArray's before anything is recorded (:func:`chain_geometry`);
-* ``ca``: the CA coordinates of the residues with one, ``float32 [n_ca, 3]`` (biotite parses float32: exact);
+  one, ``int32 [L]``. Built by residue key (residue number, insertion code), never by position: every row carries the
+  key its residue has in the structure, as the parse read it (:func:`chain_geometry`);
+* ``ca``: the CA coordinates of the residues with one, as ESM3 reads them (the parse's, on the 0.001 Å grid),
+  ``float32 [n_ca, 3]``;
 * ``res_id``: every row's residue number (``label_seq_id`` for mmCIF and BinaryCIF input, the author residue number
   for PDB input), ``int32 [L]``, and ``ins_code``: every row's insertion code, one character each (``" "`` = none);
 * ``sequence``: the one-letter sequence of the ``L`` rows (ESM3's input sequence);
@@ -53,6 +55,9 @@ _ASSEMBLY_HEADER = struct.Struct("<4sIII")
 _ASSEMBLY_CHAIN = struct.Struct("<IIII")
 _SHA1_BYTES = 20
 _U32_MAX = 2 ** 32 - 1
+#: The largest residue-number span (max - min) of a chain with a structure record: the structural Stage 2 maps residue
+#: numbers through a table of max - min + 1 entries per chain (structural.mapper._pos2idx)
+MAX_RESIDUE_SPAN = 1_000_000
 
 
 class StructureRecordError(ValueError):
@@ -139,16 +144,13 @@ def assembly_chains(structure, entities: "EntityInfo", min_res_n: int
     :class:`AssemblyChainInfo`: the one enumeration of the chains of an assembly entry, for its build and its query.
     ``entities`` is the EntityInfo read with the structure (get_structure_from_src(..., entities=True)).
 
-    Per chain: filter_residues, ProteinChain.from_atomarray(rename_atom_attr(...)), :func:`chain_geometry`, then
-    ESMProtein.from_protein_chain; entity and entity_seq_id from ``entities.chain_entity(chain id, sequence)``. The
-    chains with ``embedded`` are, in order, protein_chain_iter(structure, min_res_n)'s. A chain whose ESM3 input
-    cannot be made (its residue keys differ from the structure's, or the conversion fails) is refused:
-    :class:`StructureRecordError` naming the chain (``name`` or ``name:copy``), the cause chained; a MemoryError
-    propagates unchanged."""
-    from esm.sdk.api import ESMProtein
-    from esm.utils.structure.protein_chain import ProteinChain
-
-    from foldmatch.utils.structure_parser import filter_residues, protein_chains_with_sizes, rename_atom_attr
+    Per chain: :func:`~foldmatch.utils.esm.chain_parser.parse_chain` (the ProteinChain and the ESMProtein), then
+    :func:`chain_geometry`; entity and entity_seq_id from ``entities.chain_entity(chain id, sequence)``. The chains
+    with ``embedded`` are, in order, protein_chain_iter(structure, min_res_n)'s. A chain whose ESM3 input or geometry
+    cannot be made (the parse refuses it, or its geometry is refused) is refused: :class:`StructureRecordError` naming
+    the chain (``name`` or ``name:copy``), the cause chained; a MemoryError propagates unchanged."""
+    from foldmatch.utils.esm import chain_parser
+    from foldmatch.utils.structure_parser import protein_chains_with_sizes
 
     copies = "sym_id" in structure.get_annotation_categories()
     out = []
@@ -157,10 +159,8 @@ def assembly_chains(structure, entities: "EntityInfo", min_res_n: int
         copy = int(atom_ch.sym_id[0]) if copies else 0
         label = name if copy == 0 else f"{name}:{copy}"
         try:
-            atom_ch = filter_residues(atom_ch)
-            protein_chain = ProteinChain.from_atomarray(rename_atom_attr(atom_ch))
-            geometry = chain_geometry(atom_ch, protein_chain, name)
-            protein = ESMProtein.from_protein_chain(protein_chain)
+            protein_chain, protein = chain_parser.parse_chain(atom_ch, label)
+            geometry = chain_geometry(protein_chain, name)
         except (StructureRecordError, MemoryError):
             raise
         except Exception as e:
@@ -172,23 +172,21 @@ def assembly_chains(structure, entities: "EntityInfo", min_res_n: int
     return out
 
 
-def chain_geometry(atom_array, protein_chain, name: str) -> ChainGeometry:
-    """The geometry of a chain, from the filtered AtomArray ESM3's ProteinChain was built from and that ProteinChain.
+def chain_geometry(protein_chain, name: str) -> ChainGeometry:
+    """The geometry of a chain, from the ProteinChain of its ESM3 input
+    (:func:`~foldmatch.utils.esm.chain_parser.parse_chain`): row by row, the residue's key in the structure
+    (``residue_index``: its true residue number; ``insertion_code``) and its CA (atom37 slot 1, NaN without one). Rows
+    are mapped to residues by these keys, never by position.
 
-    The ProteinChain's residue keys (``residue_index``, ``insertion_code``) must be the AtomArray's
-    (``res_id``, ``ins_code`` at each residue start), in the same order: rows are mapped to residues by key, and a
-    chain whose keys differ is refused (:class:`StructureRecordError`)."""
-    from biotite.structure import get_residue_starts
-    starts = get_residue_starts(atom_array)
-    keys = list(zip(np.asarray(atom_array.res_id[starts]).tolist(), [str(c) for c in atom_array.ins_code[starts]]))
-    pc_keys = list(zip(np.asarray(protein_chain.residue_index).tolist(),
-                       [str(c) for c in protein_chain.insertion_code]))
-    if keys != pc_keys:
-        raise StructureRecordError(f"chain {name}: the residue keys of the ESM3 input differ from the structure's "
-                                   f"({len(pc_keys)} vs {len(keys)} residues)")
+    Refused (:class:`StructureRecordError`, naming the chain): residue numbers outside int32, or spanning more than
+    ``MAX_RESIDUE_SPAN`` (the structural Stage 2 allocates a table of max - min + 1 entries per chain); an insertion
+    code that is not one ASCII character."""
     res_id = np.asarray(protein_chain.residue_index)
     if res_id.size and (res_id.min() < np.iinfo(np.int32).min or res_id.max() > np.iinfo(np.int32).max):
         raise StructureRecordError(f"chain {name}: residue numbers outside int32")
+    if res_id.size and int(res_id.max()) - int(res_id.min()) > MAX_RESIDUE_SPAN:
+        raise StructureRecordError(f"chain {name}: residue numbers from {int(res_id.min())} to {int(res_id.max())} "
+                                   f"span more than {MAX_RESIDUE_SPAN:,}")
     ins = [c if c else NO_INS_CODE for c in (str(c) for c in protein_chain.insertion_code)]
     if any(len(c) != 1 or not c.isascii() for c in ins):
         raise StructureRecordError(f"chain {name}: an insertion code is not one ASCII character")
