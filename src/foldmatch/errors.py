@@ -9,7 +9,57 @@ The command-line exit codes follow one rule:
 Dependency-free, so any module (and Stage-2 workers) can import it.
 """
 
+import sys
 from typing import Optional
+
+
+def http_errors() -> tuple:
+    """The exception types of a failed HTTP request that are not ``OSError``s: ``(httpx.HTTPError,)``, or ``()`` in a
+    process that has not imported httpx (none of its errors can exist there).
+
+    huggingface_hub 1.x raises httpx's errors when a request fails past its retries (a connection that drops during a
+    download, a timeout, a proxy that refuses the request); its own ``HfHubHTTPError`` is both kinds. huggingface_hub
+    before 1.0 raised requests' errors, which are ``OSError``s. For ``except (OSError, *http_errors())``: an ``except``
+    clause evaluates its types only when an exception reaches it, and this imports nothing.
+    """
+    httpx = sys.modules.get("httpx")
+    error = getattr(httpx, "HTTPError", None)
+    return (error,) if isinstance(error, type) else ()
+
+
+def one_line(text) -> str:
+    """``text`` (a string or an exception) on one line: its lines stripped, the blank ones dropped, the others joined
+    by single spaces. For a Hugging Face Hub error, whose message may span lines (``"Got: ConnectError: ...\\nAn error
+    happened ..."``, an HTTP error's server message under its status line), inside a one-line refusal."""
+    lines = [line.strip() for line in str(text).splitlines()]
+    return " ".join(line for line in lines if line)
+
+
+def hub_client_closed(exc: BaseException) -> bool:
+    """True for the error that ends a Hugging Face Hub download, under huggingface_hub 1.x (1.8.0 to at least
+    1.23.0; 2.x fixed it), when the Hub cannot be reached: on a connection error (refused, a failed DNS lookup, TLS)
+    its retry loop closes its shared httpx client, then retries on that closed client, which raises httpx's
+    ``RuntimeError("Cannot send a request, as the client has been closed.")`` instead of what the Hub means
+    (``LocalEntryNotFoundError`` for a file that is not cached). The other threads of a ``snapshot_download`` that
+    share the client can end in it too."""
+    return isinstance(exc, RuntimeError) and "client has been closed" in str(exc)
+
+
+def refusal_message(exc: BaseException) -> str:
+    """The text of the one-line refusal of ``exc``: its message, except for an httpx error that is not an ``OSError``
+    (:func:`http_errors`), whose own message is often the operating system's alone (``[Errno 8] nodename nor servname
+    provided, or not known``): then its type, its message and the request it failed on. The message of an exception
+    of huggingface_hub or httpx is put on one line (:func:`one_line`); FoldMatch's own messages are kept as they are
+    (a launch check's advice puts its command on a line of its own)."""
+    if isinstance(exc, OSError) or not isinstance(exc, http_errors()):
+        text = str(exc)
+    else:
+        try:
+            request = f" ({exc.request.method} {exc.request.url})"
+        except RuntimeError:  # raised without its request (httpx's .request then raises)
+            request = ""
+        text = f"{type(exc).__name__}: {exc}{request}"
+    return one_line(text) if type(exc).__module__.partition(".")[0] in ("huggingface_hub", "httpx") else text
 
 
 class RefusalError(ValueError):

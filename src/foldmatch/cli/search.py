@@ -17,7 +17,7 @@ from typing import Annotated, Any, List, Mapping, Optional, Tuple
 from foldmatch import __version__
 from foldmatch.cli.args_utils import DOWNLOAD_MODELS_HELP, DOWNLOAD_MODELS_SYSTEM_HELP, arg_devices, \
     download_models_command, set_log_level
-from foldmatch.errors import RefusalError
+from foldmatch.errors import RefusalError, http_errors, refusal_message
 from foldmatch.search.db_path import parse_db_path
 from foldmatch.search.output import (
     ASSEMBLY_STRUCTURE_OUTPUT_FIELDS,
@@ -2433,8 +2433,10 @@ def _refusals(note: Optional[str] = None):
     """Report a refused check of the block as a :class:`RefusalError` (D20: exit status 1).
 
     The check's own exception (a ``ValueError``, an ``OSError`` such as a
-    missing or existing file or a full disk, or an SQLite file that is not a
-    database) becomes its ``__cause__``; ``note`` is appended to the message.
+    missing or existing file or a full disk, an SQLite file that is not a
+    database, or an httpx error of a Hugging Face Hub download,
+    :func:`~foldmatch.errors.http_errors`) becomes its ``__cause__``; ``note``
+    is appended to the message.
     """
     try:
         yield
@@ -2442,8 +2444,9 @@ def _refusals(note: Optional[str] = None):
         if note is None:
             raise
         raise RefusalError(f"{exc} {note}") from exc
-    except (ValueError, OSError, sqlite3.DatabaseError) as exc:
-        raise RefusalError(str(exc) if note is None else f"{exc} {note}") from exc
+    except (ValueError, OSError, sqlite3.DatabaseError, *http_errors()) as exc:
+        message = refusal_message(exc)
+        raise RefusalError(message if note is None else f"{message} {note}") from exc
 
 
 @dataclass(frozen=True)
@@ -4275,11 +4278,12 @@ def _is_rank_zero():
 
 
 def main():
-    """Entry point that renders expected errors as clean messages (no traceback)."""
+    """Entry point that renders expected errors as clean messages (no traceback): a ``ValueError``, a missing or an
+    existing file, and an httpx error of a Hugging Face Hub download (:func:`~foldmatch.errors.http_errors`)."""
     try:
         app()
-    except (ValueError, FileNotFoundError, FileExistsError) as exc:
-        typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
+    except (ValueError, FileNotFoundError, FileExistsError, *http_errors()) as exc:
+        typer.secho(f"Error: {refusal_message(exc)}", fg=typer.colors.RED, err=True)
         raise SystemExit(1)
 
 

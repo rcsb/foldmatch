@@ -87,9 +87,9 @@ def set_log_level(level: LogLevel, *, defer_lightning: bool = False):
 
     Lightning is imported first (:func:`_import_lightning`), so that the levels set here for its loggers, and at
     ``info`` the filter that ignores every warning, come after those its import sets. Its import also brings torch
-    and (through torchmetrics and transformers) scikit-learn, which sets ``KMP_DUPLICATE_LIB_OK``: the commands rely
-    on that state, as on torch being loaded before FAISS (on macOS a process that runs both, each with its own
-    libomp, aborts or crashes otherwise).
+    and (through torchmetrics and transformers) scikit-learn, which sets ``KMP_DUPLICATE_LIB_OK`` (on macOS
+    ``import foldmatch`` has set it already, to the same value): the commands rely on that state, as on torch being
+    loaded before FAISS (on macOS a process that runs both, each with its own libomp, aborts or crashes otherwise).
 
     ``defer_lightning=True`` sets up the same logging without importing Lightning or anything that imports torch, for
     a command whose refusals should come within seconds of its launch (``build sequences-index`` and ``build

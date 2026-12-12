@@ -122,7 +122,7 @@ class EsmWeightsPinTest(unittest.TestCase):
         finally:
             loaders.DataRoot._instance = saved
         lookup.assert_called_once_with(loaders.ESM_REPO_ID, loaders.ESM_WEIGHTS_FILE, revision=loaders.ESM_REVISION)
-        download.assert_called_once_with(repo_id=loaders.ESM_REPO_ID, revision=loaders.ESM_REVISION)
+        download.assert_called_once_with(repo_id=loaders.ESM_REPO_ID, revision=loaders.ESM_REVISION, cache_dir=None)
         self.assertEqual(path, snapshot)
         return verify
 
@@ -273,8 +273,9 @@ class TorchLoadWeightsOnlyTest(unittest.TestCase):
                 load_residue_embedding(path)
 
 
-# Hugging Face calls that take a revision; esm's own from_pretrained fetches EvolutionaryScale
-# repositories at whatever revision main points to, so the package must not call it.
+# Hugging Face calls that take a revision; esm's own from_pretrained fetches the upstream ESM3 repositories
+# (EvolutionaryScale's in esm 3.2.3, biohub's in 3.5.1) at whatever revision main points to, so the package must not
+# call it.
 _HF_FETCHES = {"snapshot_download", "hf_hub_download", "try_to_load_from_cache", "hf_hub_url"}
 _UNPINNED_FETCHES = {"from_pretrained"}
 _COMMIT = re.compile(r"[0-9a-f]{40}")

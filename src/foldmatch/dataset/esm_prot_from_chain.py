@@ -1,10 +1,4 @@
-import argparse
-
-import torch
-from esm.models.esm3 import ESM3
-from esm.sdk.api import SamplingConfig
-from esm.utils.constants.models import ESM3_OPEN_SMALL
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import Dataset
 import pandas as pd
 
 from foldmatch.dataset.utils import CHAIN_LIST_DEFAULT_NAME, get_structure_location, list_source, read_chain_list, \
@@ -82,34 +76,3 @@ class EsmProtFromChain(Dataset):
 
         return protein_chain, item_name
 
-
-if __name__ == '__main__':
-
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--file_list', type=argparse.FileType('r'), required=True)
-    args = parser.parse_args()
-
-    dataset = EsmProtFromChain(
-        src_stream=args.file_list,
-        src_location=SrcLocation.file,
-        structure_format=StructureFormat.bciff,
-    )
-
-    esm3 = ESM3.from_pretrained(
-        ESM3_OPEN_SMALL,
-        torch.device("cpu")
-    )
-
-    dataloader = DataLoader(
-        dataset,
-        batch_size=2,
-        collate_fn=lambda _: _
-    )
-
-    for _batch in dataloader:
-        for esm_prot, prot_name in _batch:
-            protein_tensor = esm3.encode(esm_prot)
-            embeddings = esm3.forward_and_sample(
-                protein_tensor, SamplingConfig(return_per_residue_embeddings=True)
-            ).per_residue_embedding
-            print(prot_name, embeddings.shape)

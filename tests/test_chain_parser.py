@@ -2,8 +2,9 @@
 against esm 3.2.3's (``ProteinChain.from_atomarray`` of FoldMatch 0.17.0's renamed chain, a PDB text round trip),
 frozen as goldens in ``tests/resources/esm323_parse`` (README there; esm 3.2.3 is not needed to run these tests).
 
-* Every chain esm 3.2.3 parsed: the same ProteinChain, field for field and bit for bit, and its ESMProtein; residue
-  numbers of 10,000 and more are the one designed difference (true numbers; esm 3.2.3 wrapped them).
+* Every chain esm 3.2.3 parsed: the same ProteinChain, field for field and bit for bit, and its ESMProtein as esm 3.5.1
+  makes it (esm 3.2.3's, with plddt set); residue numbers of 10,000 and more are the one designed difference (true
+  numbers; esm 3.2.3 wrapped them).
 * Every chain esm 3.2.3 refused: refused too (ChainParseError naming the chain and the reason), or parsed where only
   the PDB columns refused it (coordinates in (-1e5, -999.9995] and [10000, 1e5), NaN coordinates, residue numbers of
   -1,000 and less), with the expected result: the base chain's golden with the probe changed, the golden of the chain
@@ -15,6 +16,7 @@ frozen as goldens in ``tests/resources/esm323_parse`` (README there; esm 3.2.3 i
   tests/test_chain_pieces.py); FoldMatch refuses a query chain the parse refuses with its ChainParseError (the command
   line: tests/test_structure_assembly_cli.py).
 """
+import dataclasses
 import gzip
 import json
 import re
@@ -76,9 +78,17 @@ NEWLY_PARSED = {
     "resnum_m1000": "renumbered",
     "offgrid_assembly_A_2": "reference", "offgrid_assembly_B_2": "reference", "3hqv_A_0": "reference",
 }
-# The ESMProtein fields esm 3.2.3's from_protein_chain left unset (it set the sequence and the coordinates)
-UNSET = {"secondary_structure": None, "sasa": None, "function_annotations": None, "plddt": None, "ptm": None,
-         "pae": None, "potential_sequence_of_concern": False}
+# The ESMProtein of esm 3.5.1's from_protein_chain (FoldMatch's pinned esm): the sequence, the coordinates and the
+# plddt it sets (the chain's confidence, which is 1 for every residue of a parse; esm 3.2.3 left plddt unset, and
+# ESM3.encode reads neither version's), and these fields unset, the ones 3.5.1 added among them
+UNSET = {"secondary_structure": None, "sasa": None, "function_annotations": None, "ptm": None, "pae": None,
+         "crmsd": None, "globularity": None, "interface_annotations": None, "interface_ptm": None,
+         "pair_chains_iptm": None, "output_embedding_sequence": None, "output_embedding_pair_pooled": None,
+         "residue_index": None, "entity_id": None, "chains": None, "chain_plddt": None, "residue_metrics": None,
+         "potential_sequence_of_concern": False}
+# The ProteinChain fields the goldens do not hold (C.FIELDS are esm 3.2.3's but mmcif; esm 3.5.1 added
+# atom37_confidence, per-atom confidences): unset in every parse
+CHAIN_UNSET = {"mmcif": None, "atom37_confidence": None}
 # The chains esm 3.2.3 parsed whose residue numbers it wrapped (the PDB column holds 4 digits): FoldMatch keeps the
 # true numbers; every other field is the golden's (resnum_10000), or the base chain's (resnum_merge: esm 3.2.3 merged
 # two residues whose wrapped numbers were equal)
@@ -187,8 +197,9 @@ class GoldensTest(unittest.TestCase):
                 self.assertEqual(got[name].tobytes(), value.tobytes())
 
     def assertProtein(self, protein, expected):
-        """The ESMProtein esm 3.2.3 made of a chain whose ProteinChain fields are ``expected`` (``from_protein_chain``):
-        the sequence, the atom37 positions as a float32 tensor, every other field unset (:data:`UNSET`)."""
+        """The ESMProtein esm 3.5.1 makes of a chain whose ProteinChain fields are ``expected``
+        (``from_protein_chain``): the sequence, the atom37 positions as a float32 tensor, plddt all ones, every other
+        field unset (:data:`UNSET`)."""
         self.assertEqual(protein.sequence, str(expected["sequence"]))
         positions = expected["atom37_positions"]
         self.assertEqual((protein.coordinates.dtype, tuple(protein.coordinates.shape)),
@@ -196,8 +207,19 @@ class GoldensTest(unittest.TestCase):
         self.assertEqual(protein.coordinates.numpy().tobytes(), positions.tobytes())
         self.assertUnset(protein)
 
+    def assertChainUnset(self, chain):
+        """The ProteinChain's fields are :data:`C.FIELDS` (the goldens') and :data:`CHAIN_UNSET`, the latter unset."""
+        self.assertEqual({f.name for f in dataclasses.fields(ProteinChain)}, set(C.FIELDS) | set(CHAIN_UNSET))
+        for name, value in CHAIN_UNSET.items():
+            self.assertIs(getattr(chain, name), value, name)
+
     def assertUnset(self, protein):
-        self.assertEqual({f.name for f in attr.fields(ESMProtein)}, {"sequence", "coordinates"} | set(UNSET))
+        """The ESMProtein's fields besides the sequence and the coordinates: plddt a float32 tensor of ones, one per
+        residue, and the others unset (:data:`UNSET`)."""
+        self.assertEqual({f.name for f in attr.fields(ESMProtein)}, {"sequence", "coordinates", "plddt"} | set(UNSET))
+        n = len(protein.sequence)
+        self.assertEqual((protein.plddt.dtype, tuple(protein.plddt.shape)), (torch.float32, (n,)))
+        self.assertTrue(torch.equal(protein.plddt, torch.ones(n)))
         for name, value in UNSET.items():
             self.assertIs(getattr(protein, name), value, name)
 
@@ -232,6 +254,7 @@ class GoldensTest(unittest.TestCase):
                 chain, protein = parse_chain(atoms)
                 after = C.to_arrays(atoms)
                 self.assertTrue(all(np.array_equal(before[k], after[k], equal_nan=True) for k in before))
+                self.assertChainUnset(chain)
                 if case["mode"] == "digest":
                     got = {k: C.field_digest(v) for k, v in C.chain_fields(chain).items()}
                     digests = self.g.digests(case_id)
@@ -289,6 +312,7 @@ class GoldensTest(unittest.TestCase):
             with self.subTest(case=case_id, how=how):
                 atoms = self.g.atoms(case_id)
                 chain, protein = parse_chain(atoms)
+                self.assertChainUnset(chain)
                 if how == "probe":
                     expected = self.g.fields(case["base"])
                     probe = case["probe"]

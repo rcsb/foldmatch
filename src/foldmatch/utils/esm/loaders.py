@@ -14,8 +14,11 @@ import weakref
 from contextlib import contextmanager
 from pathlib import Path
 
+import httpx
 from huggingface_hub import hf_hub_download, snapshot_download, try_to_load_from_cache
 from huggingface_hub.errors import LocalEntryNotFoundError
+
+from foldmatch.errors import hub_client_closed, one_line
 
 ESM_REPO_ID = "rcsb/rcsb-esm"
 # Pinned: the aggregator and everything calibrated downstream read these weights as frozen
@@ -63,9 +66,22 @@ def _esm_snapshot():
     cached = isinstance(
         try_to_load_from_cache(ESM_REPO_ID, ESM_WEIGHTS_FILE, revision=ESM_REVISION), str
     )
-    path = Path(snapshot_download(repo_id=ESM_REPO_ID, revision=ESM_REVISION))
+    path = _snapshot()
     verify_esm_weights(path / ESM_WEIGHTS_FILE, full_hash=not cached)
     return path
+
+
+def _snapshot(*, cache_dir=None) -> Path:
+    """The pinned ESM3 snapshot folder (``ESM_REPO_ID`` at ``ESM_REVISION``) through ``snapshot_download``: the cached
+    one, else a download. Neither (offline, or the Hub unreachable) is a ``FileNotFoundError``."""
+    try:
+        return Path(snapshot_download(repo_id=ESM_REPO_ID, revision=ESM_REVISION, cache_dir=cache_dir))
+    except (LocalEntryNotFoundError, RuntimeError) as e:   # offline or Hub unreachable, and not cached
+        if isinstance(e, RuntimeError) and not hub_client_closed(e):
+            raise
+        reason = "the Hugging Face Hub is unreachable" if isinstance(e, RuntimeError) else one_line(e)
+        raise FileNotFoundError(f"ESM3 snapshot {ESM_REPO_ID}@{ESM_REVISION} is not in the Hugging Face cache and "
+                                f"could not be downloaded ({reason})") from e
 
 
 def verify_esm_weights(weights_path, full_hash=False):
@@ -122,11 +138,7 @@ def download_esm3_snapshot(*, cache_dir=None) -> Path:
     blob, whose name alone would pass) is downloaded once more (``force_download``); it is refused
     (:class:`EsmWeightsMismatchError`) if that fails or the fresh file still differs.
     """
-    try:
-        snapshot = Path(snapshot_download(repo_id=ESM_REPO_ID, revision=ESM_REVISION, cache_dir=cache_dir))
-    except LocalEntryNotFoundError as e:   # offline or Hub unreachable, and not cached
-        raise FileNotFoundError(f"ESM3 snapshot {ESM_REPO_ID}@{ESM_REVISION} is not in the Hugging Face cache and "
-                                f"could not be downloaded ({e})") from e
+    snapshot = _snapshot(cache_dir=cache_dir)
     weights = snapshot / ESM_WEIGHTS_FILE
     if not weights.is_file():
         raise FileNotFoundError(
@@ -141,8 +153,9 @@ def download_esm3_snapshot(*, cache_dir=None) -> Path:
     try:
         hf_hub_download(repo_id=ESM_REPO_ID, filename=ESM_WEIGHTS_FILE, revision=ESM_REVISION, cache_dir=cache_dir,
                         force_download=True)
-    except (OSError, ValueError) as e:  # offline, Hub unreachable (requests errors are OSErrors), a full disk
-        raise EsmWeightsMismatchError(f"{corrupt} Downloading it again failed ({type(e).__name__}: {e}).") from e
+    except (OSError, ValueError, httpx.HTTPError) as e:  # offline, Hub unreachable or a dropped download, a full disk
+        raise EsmWeightsMismatchError(f"{corrupt} Downloading it again failed ({type(e).__name__}: "
+                                      f"{one_line(e)}).") from e
     got = _sha256_once(Path(os.path.realpath(weights)))
     if got != ESM_WEIGHTS_SHA256:
         raise EsmWeightsMismatchError(
@@ -210,20 +223,23 @@ def esm_open(device: torch.device | str = "cpu"):
 
 
 def esm_to_device(model, device):
-    """Put ESM3 on ``device`` in the state ``esm``'s own ``ESM3.from_pretrained`` leaves it in: the state of the rows
-    FoldMatch's aggregator and residue-code heads were trained on (``curated-esm3``; S8's store).
+    """Put ESM3 on ``device`` in the state esm 3.2.3's ``ESM3.from_pretrained`` left it in: the state of the rows
+    FoldMatch's aggregator and residue-code heads were trained on (``curated-esm3``; S8's store). esm 3.5.1's
+    ``from_pretrained`` (which FoldMatch does not call) builds the model otherwise: its parameters on the meta device
+    and its buffers on the CPU, then moved, so on CUDA its rotary frequencies are the CPU's.
 
     * The rotary frequencies (``inv_freq``, a buffer the weights file does not hold) are recomputed: on CUDA on the
-      device itself, as ``from_pretrained`` builds the model there; elsewhere (CPU, MPS) on the CPU, then moved. torch
-      computes them differently on CPU and CUDA (and MPS), and a model keeps the values of the device it was built on,
-      so without this the Lightning commands (ESM3 built on the CPU, moved by Lightning) and the ``FoldMatch`` class
-      (built on the device) would differ. On MPS the CPU values keep the rows closest to the CPU's.
+      device itself, as esm 3.2.3's ``from_pretrained`` built the model there; elsewhere (CPU, MPS) on the CPU, then
+      moved. torch computes them differently on CPU and CUDA (and MPS), and a model keeps the values of the device it
+      was built on, so without this the Lightning commands (ESM3 built on the CPU, moved by Lightning) and the
+      ``FoldMatch`` class (built on the device) would differ. On MPS the CPU values keep the rows closest to the CPU's.
     * On CUDA, the weights are cast to bfloat16, as ``from_pretrained`` does there; ESM3's own forward also runs
       under bfloat16 autocast on CUDA. On the CPU and on MPS the model stays float32: ``from_pretrained`` casts on MPS
       too, but ESM3's forward enables autocast only on CUDA, so float32 inputs then reach bfloat16 layers and the MPS
       backend aborts the process.
-    * The structure encoder is built lazily on the model's device the first time coordinates are encoded, and stays
-      float32 (``from_pretrained`` casts before it exists). One already built is dropped, so the cast never reaches it.
+    * The structure encoder is built lazily on the model's device the first time coordinates are encoded
+      (:func:`structure_encoder`, from its float32 weights), after the cast, so it stays float32, as in
+      ``from_pretrained``. One already built is dropped, so the cast never reaches it.
 
     Called by :func:`esm_open` and, for the Lightning commands (which build ESM3 on the CPU and let Lightning move it),
     by each module's ``on_predict_start``. Anything that is not a ``torch.nn.Module`` (a test stand-in) is returned

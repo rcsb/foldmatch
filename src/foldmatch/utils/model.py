@@ -11,11 +11,13 @@ import hashlib
 from pathlib import Path
 from typing import Dict, Iterable, Optional
 
+import httpx
 from huggingface_hub import constants as hf_constants, hf_hub_download
 from huggingface_hub.errors import (
     EntryNotFoundError, LocalEntryNotFoundError, RepositoryNotFoundError, RevisionNotFoundError,
 )
 
+from foldmatch.errors import hub_client_closed, one_line
 from foldmatch.search import scoring_system
 from foldmatch.search.scoring_system import BundleMismatchError, BundleUnavailableError, EsmCodesSystem
 
@@ -36,11 +38,7 @@ class AggregatorWeightsMismatchError(ValueError):
 def get_aggregator_model(device=None):
     import torch
     from foldmatch.model.residue_embedding_aggregator import ResidueEmbeddingAggregator
-    model_path = hf_hub_download(
-        repo_id=REPO_ID,
-        filename=FILE_NAME,
-        revision=REVISION
-    )
+    model_path = _aggregator_file()
     if device is None:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     weights = torch.load(model_path, weights_only=True, map_location=device)
@@ -57,6 +55,19 @@ def get_residue_model(device=None):
     return esm_open(device)
 
 
+def _aggregator_file(*, cache_dir=None) -> Path:
+    """The pinned aggregator weights file (``REPO_ID``/``FILE_NAME`` at ``REVISION``) through ``hf_hub_download``: the
+    cached copy, else a download. Neither (offline, or the Hub unreachable) is a ``FileNotFoundError``."""
+    try:
+        return Path(hf_hub_download(repo_id=REPO_ID, filename=FILE_NAME, revision=REVISION, cache_dir=cache_dir))
+    except (LocalEntryNotFoundError, RuntimeError) as e:   # offline or Hub unreachable, and not cached
+        if isinstance(e, RuntimeError) and not hub_client_closed(e):
+            raise
+        reason = "the Hugging Face Hub is unreachable" if isinstance(e, RuntimeError) else one_line(e)
+        raise FileNotFoundError(f"aggregator weights {FILE_NAME} ({REPO_ID}@{REVISION}) are not in the Hugging Face "
+                                f"cache and could not be downloaded ({reason})") from e
+
+
 def download_aggregator_weights(*, cache_dir=None) -> Path:
     """``download-models``: fetch the pinned aggregator weights (``REPO_ID``/``FILE_NAME`` at ``REVISION``, the file
     :func:`get_aggregator_model` loads) into the Hugging Face cache (``cache_dir``, else ``HF_HUB_CACHE`` /
@@ -67,11 +78,7 @@ def download_aggregator_weights(*, cache_dir=None) -> Path:
     (:class:`AggregatorWeightsMismatchError`) if that fails or the fresh file still differs.
     """
     where = f"{REPO_ID}@{REVISION}"
-    try:
-        path = Path(hf_hub_download(repo_id=REPO_ID, filename=FILE_NAME, revision=REVISION, cache_dir=cache_dir))
-    except LocalEntryNotFoundError as e:   # offline or Hub unreachable, and not cached
-        raise FileNotFoundError(f"aggregator weights {FILE_NAME} ({where}) are not in the Hugging Face cache and "
-                                f"could not be downloaded ({e})") from e
+    path = _aggregator_file(cache_dir=cache_dir)
     got = _file_sha256(path)
     if got == AGGREGATOR_SHA256:
         return path
@@ -80,8 +87,9 @@ def download_aggregator_weights(*, cache_dir=None) -> Path:
     try:
         path = Path(hf_hub_download(repo_id=REPO_ID, filename=FILE_NAME, revision=REVISION, cache_dir=cache_dir,
                                     force_download=True))
-    except (OSError, ValueError) as e:  # offline, Hub unreachable (requests errors are OSErrors), a full disk
-        raise AggregatorWeightsMismatchError(f"{corrupt} Downloading it again failed ({type(e).__name__}: {e}).") from e
+    except (OSError, ValueError, httpx.HTTPError) as e:  # offline, Hub unreachable or a dropped download, a full disk
+        raise AggregatorWeightsMismatchError(f"{corrupt} Downloading it again failed ({type(e).__name__}: "
+                                             f"{one_line(e)}).") from e
     got = _file_sha256(path)
     if got != AGGREGATOR_SHA256:
         raise AggregatorWeightsMismatchError(
@@ -118,7 +126,9 @@ def _fetch_file(system: EsmCodesSystem, filename: str, *, cache_dir, local_files
     try:
         return hf_hub_download(repo_id=system.bundle_repo, filename=filename, revision=system.bundle_revision,
                                cache_dir=cache_dir, local_files_only=local_files_only, force_download=force_download)
-    except LocalEntryNotFoundError as e:
+    except (LocalEntryNotFoundError, RuntimeError) as e:  # not cached, and cached-only, offline or Hub unreachable
+        if isinstance(e, RuntimeError) and not hub_client_closed(e):
+            raise
         if local_files_only:
             mode = "cached-only use was requested (local_files_only=True)"
         elif hf_constants.HF_HUB_OFFLINE:
@@ -137,15 +147,15 @@ def _fetch_file(system: EsmCodesSystem, filename: str, *, cache_dir, local_files
             f"esm-codes bundle {where}: {filename} is not in the Hugging Face cache ({cache}) and the cache is not "
             f"writable ({e}). Run `fm-embedding download-models` with a writable HF_HOME / HF_HUB_CACHE; a read-only "
             "cache works once it holds the bundle.") from e
-    except OSError as e:          # HTTP errors (requests' exceptions are OSErrors), a full disk, ...
+    except (OSError, httpx.HTTPError) as e:  # HTTP and transport errors (httpx's, past the Hub's retries), a full disk
         raise BundleUnavailableError(f"esm-codes bundle {where}: {filename} could not be fetched into {cache} "
-                                     f"({type(e).__name__}: {e})") from e
+                                     f"({type(e).__name__}: {one_line(e)})") from e
     except ValueError as e:
         if not force_download:
             raise
         # hf_hub_download refuses a forced download offline and wraps a failed one in a ValueError
         raise BundleUnavailableError(f"esm-codes bundle {where}: {filename} could not be downloaded again into "
-                                     f"{cache} ({e})") from e
+                                     f"{cache} ({one_line(e)})") from e
 
 
 def get_esm_codes_bundle(system: EsmCodesSystem, *, cache_dir=None, local_files_only: bool = False,

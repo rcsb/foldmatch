@@ -21,6 +21,7 @@ import typer
 from typing import Annotated, Optional, List, Tuple
 
 from foldmatch import __version__
+from foldmatch.errors import http_errors, refusal_message
 from foldmatch.cli.args_utils import DOWNLOAD_MODELS_HELP, DOWNLOAD_MODELS_SYSTEM_HELP, arg_devices, \
     download_models_command, set_log_level
 from foldmatch.types.api_types import (
@@ -612,8 +613,8 @@ def _as_refusals():
         yield
     except RefusalError:
         raise
-    except (ValueError, OSError) as exc:
-        raise RefusalError(str(exc)) from exc
+    except (ValueError, OSError, *http_errors()) as exc:
+        raise RefusalError(refusal_message(exc)) from exc
 
 
 def _refuse_fasta_conflicts(fasta_file: Path, output_folder: Path, output_format: OutFormat, min_res_n: int,
@@ -692,11 +693,12 @@ def _app_callback(
 
 
 def main():
-    """Entry point that renders expected errors as clean messages (no traceback)."""
+    """Entry point that renders expected errors as clean messages (no traceback): a ``ValueError``, a missing or an
+    existing file, and an httpx error of a Hugging Face Hub download (:func:`~foldmatch.errors.http_errors`)."""
     try:
         app()
-    except (ValueError, FileNotFoundError, FileExistsError) as exc:
-        typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
+    except (ValueError, FileNotFoundError, FileExistsError, *http_errors()) as exc:
+        typer.secho(f"Error: {refusal_message(exc)}", fg=typer.colors.RED, err=True)
         raise SystemExit(1)
 
 

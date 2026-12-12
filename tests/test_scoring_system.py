@@ -687,13 +687,23 @@ class BundleLoaderTest(_CacheCase):
 
     def test_read_only_cache_without_the_bundle(self):
         """A reachable Hub but a cache that cannot be written: a bundle refusal naming download-models, not a raw
-        PermissionError (P4 review). Other OS / HTTP errors are refusals too."""
+        PermissionError (P4 review). Other OS / HTTP errors are refusals too, httpx's transport errors included
+        (huggingface_hub 1.x raises them past its retries; they are not OSErrors, P12 C2)."""
         s = self.register(_hub_system("esm-codes-a", "a" * 40, self.CONTENTS))
+        import httpx
         from huggingface_hub.errors import HfHubHTTPError
+        request = httpx.Request("GET", f"https://huggingface.co/{s.bundle_repo}/resolve/{s.bundle_revision}/f")
         errors = {"read-only": (PermissionError(13, "Permission denied", "/ro/hub/models--owner--bundle"),
                                 "the cache is not writable"),
                   "disk full": (OSError(28, "No space left on device"), "could not be fetched"),
-                  "server error": (HfHubHTTPError("500 Server Error"), "HfHubHTTPError")}
+                  "server error": (HfHubHTTPError("500 Server Error", response=httpx.Response(500, request=request)),
+                                   r"could not be fetched .*\(HfHubHTTPError: 500 Server Error\)$"),
+                  "connection lost": (httpx.ConnectError("[Errno 54] Connection reset by peer", request=request),
+                                      r"could not be fetched .*\(ConnectError: \[Errno 54\] Connection reset by "
+                                      r"peer\)$"),
+                  "body cut short": (httpx.RemoteProtocolError("peer closed connection without sending complete "
+                                                               "message body", request=request),
+                                     r"could not be fetched .*\(RemoteProtocolError: peer closed connection")}
         for label, (error, pattern) in errors.items():
             with self.subTest(case=label), mock.patch.object(model, "hf_hub_download", side_effect=error):
                 with self.assertRaisesRegex(BundleUnavailableError, pattern):
