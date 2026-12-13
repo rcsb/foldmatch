@@ -66,11 +66,13 @@ def _parsed_chains():
 
 
 def _research_pair(query: ChainQuery, target: ChainTarget, lib):
-    """One pair as sw_score.py's one_query scores it: (qtm, ttm, n_pairs, sw), NaN for a skipped pair."""
+    """One pair as sw_score.py's one_query scores it: (qtm, ttm, n_pairs, sw), NaN for a skipped pair. With BLAS at
+    one thread, as score_chains runs: the S6 product is bit-reproducible only at a fixed BLAS thread count (S16)."""
     kern = swkern.load()
     qp = swkern.query_prep(query.q16, kern)
-    r = swkern.align(qp, target.codes, np.array([0]), SYSTEM.setting_chain.params(),
-                     lengths=np.array([len(target.codes)]), kernel=kern)
+    with code_alignment._in_process_regime():
+        r = swkern.align(qp, target.codes, np.array([0]), SYSTEM.setting_chain.params(),
+                         lengths=np.array([len(target.codes)]), kernel=kern)
     if r.skipped[0]:
         return math.nan, math.nan, 0, math.nan
     path = np.asarray(r.path_of(0)).reshape(-1, 2)
