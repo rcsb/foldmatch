@@ -1,6 +1,7 @@
-"""P12 C4: esm_open's lean load. ESM3 is built on the meta device without initialisation, the weights file is
-memory-mapped and its tensors assigned; the model's state is the eager build's (59fab9a's esm_open: a randomly
-initialised float32 ESM3 on the device, the weights copied in, esm_to_device), every parameter and buffer, bit for bit.
+"""P12 C4: esm_open's lean load. ESM3 is built on the meta device without initialisation and the tensors of the
+weights file are assigned (the file memory-mapped on the CPU and MPS, read onto the device on CUDA); the model's state
+is the eager build's (59fab9a's esm_open: a randomly initialised float32 ESM3 on the device, the weights copied in,
+esm_to_device), every parameter and buffer, bit for bit.
 
 Weight-free tests use a tiny ESM3 (esm's class with small sizes, FoldMatch's tokenizers) whose weights are saved, like
 the real file, as bfloat16 tensors of its persistent state; ``esm.models.esm3.ESM3`` is replaced by that size for the
@@ -126,7 +127,7 @@ class LeanStateTest(_TinyWeights):
         with loaders._meta_build():
             lean = _tiny(structure_encoder_fn=None, structure_decoder_fn=None, function_decoder_fn=None,
                          tokenizers=None)
-        loaders._assign_weights(lean, self.weights)
+        loaders._assign_weights(lean, self.weights, torch.device("cpu"))
         eager = self.eager_open("cpu")
         for (name, a), (_, b) in zip(lean.named_parameters(), eager.to(torch.bfloat16).named_parameters()):
             self.assertEqual(a.dtype, torch.bfloat16)
@@ -145,43 +146,76 @@ class LeanLoadTest(_TinyWeights):
         return mock.patch.object(torch, "load", side_effect=load), calls
 
     def test_weights_are_memory_mapped_and_assigned_without_a_copy(self):
-        with loaders._meta_build():
-            model = _tiny(structure_encoder_fn=None, structure_decoder_fn=None, function_decoder_fn=None,
-                          tokenizers=None)
-        self.assertEqual({p.device.type for p in model.parameters()}, {"meta"})
-        spy, calls = self._loads()
-        with spy:
-            loaders._assign_weights(model, self.weights)
-        (args, kwargs, state_dict), = calls
-        self.assertEqual((args, kwargs), ((self.weights,), {"map_location": "cpu", "mmap": True,
-                                                            "weights_only": True}))
-        self.assertEqual(set(state_dict), {n for n, _ in model.named_parameters()})
-        for name, p in model.named_parameters():   # the file's tensors themselves: no second copy
-            self.assertIsInstance(p, torch.nn.Parameter)
-            self.assertTrue(p.requires_grad)
-            self.assertEqual(p.data_ptr(), state_dict[name].data_ptr(), name)
-            self.assertEqual(p.dtype, torch.bfloat16)
+        """Off CUDA (the CPU and MPS: the device is only passed along, nothing touches it) the file is memory-mapped
+        and its tensors themselves become the parameters."""
+        for device in ("cpu", "mps"):
+            with self.subTest(device):
+                with loaders._meta_build():
+                    model = _tiny(structure_encoder_fn=None, structure_decoder_fn=None, function_decoder_fn=None,
+                                  tokenizers=None)
+                self.assertEqual({p.device.type for p in model.parameters()}, {"meta"})
+                spy, calls = self._loads()
+                with spy:
+                    loaders._assign_weights(model, self.weights, torch.device(device))
+                (args, kwargs, state_dict), = calls
+                self.assertEqual((args, kwargs), ((self.weights,), {"map_location": "cpu", "mmap": True,
+                                                                    "weights_only": True}))
+                self.assertEqual(set(state_dict), {n for n, _ in model.named_parameters()})
+                for name, p in model.named_parameters():   # the file's tensors themselves: no second copy
+                    self.assertIsInstance(p, torch.nn.Parameter)
+                    self.assertTrue(p.requires_grad)
+                    self.assertEqual(p.data_ptr(), state_dict[name].data_ptr(), name)
+                    self.assertEqual(p.dtype, torch.bfloat16)
 
-    def test_cuda_gets_the_mapped_bfloat16_tensors(self):
-        """On CUDA, esm_open hands esm_to_device the memory-mapped file's bfloat16 tensors themselves, on the CPU: no
-        float32 copy for the move to put on the GPU. Any machine: esm_to_device is replaced by a recorder (nothing
-        before it touches CUDA)."""
-        seen = {}
+    def test_cuda_reads_the_file_onto_the_device(self):
+        """On CUDA, esm_open reads the weights file onto the device without a memory map (``torch.load(...,
+        map_location=device)``, as the eager build did) and hands esm_to_device the file's bfloat16 tensors
+        themselves: no float32 copy and no mapped file pages. The device is touched first (torch's own error if it is
+        missing). Any machine: the touch, torch.load (reading onto the CPU) and esm_to_device are replaced by recorders,
+        so nothing touches CUDA."""
+        real = torch.load
+        for device in ("cuda", "cuda:1"):
+            with self.subTest(device):
+                calls, seen = [], {}
 
-        def record(model, device):
-            seen["device"] = torch.device(device)
-            seen["parameters"] = dict(model.named_parameters())
-            return model
-        spy, calls = self._loads()
-        with spy, mock.patch.object(loaders, "esm_to_device", side_effect=record):
-            loaders.esm_open("cuda")
-        (_, kwargs, state_dict), = calls
-        self.assertTrue(kwargs.get("mmap"))
-        self.assertEqual(seen["device"], torch.device("cuda"))
-        self.assertEqual(set(seen["parameters"]), set(state_dict))
-        for name, p in seen["parameters"].items():
-            self.assertEqual((p.dtype, p.device.type), (torch.bfloat16, "cpu"), name)
-            self.assertEqual(p.data_ptr(), state_dict[name].data_ptr(), name)
+                def load(*args, **kwargs):
+                    calls.append(("load", args, kwargs))
+                    seen["state_dict"] = real(*args, map_location="cpu", weights_only=True)
+                    return seen["state_dict"]
+
+                def record(model, device):
+                    seen["device"] = torch.device(device)
+                    seen["parameters"] = dict(model.named_parameters())
+                    return model
+                with mock.patch.object(torch, "load", side_effect=load), \
+                        mock.patch.object(loaders, "_touch_cuda", side_effect=lambda d: calls.append(("touch", d))), \
+                        mock.patch.object(loaders, "esm_to_device", side_effect=record):
+                    loaders.esm_open(device)
+                self.assertEqual(calls, [("touch", torch.device(device)),
+                                         ("load", (self.weights,), {"map_location": torch.device(device),
+                                                                    "weights_only": True})])
+                self.assertEqual(seen["device"], torch.device(device))
+                self.assertEqual(set(seen["parameters"]), set(seen["state_dict"]))
+                for name, p in seen["parameters"].items():
+                    self.assertIsInstance(p, torch.nn.Parameter)
+                    self.assertEqual(p.dtype, torch.bfloat16, name)
+                    self.assertEqual(p.data_ptr(), seen["state_dict"][name].data_ptr(), name)
+
+    @unittest.skipIf(torch.cuda.is_available(), "a machine without CUDA")
+    def test_cuda_without_cuda_fails_as_before(self):
+        """Without CUDA, esm_open('cuda') fails with torch's own CUDA error, the eager build's, before reading the
+        weights file (torch.load's device check would advise another map_location instead)."""
+        for device in ("cuda", "cuda:1"):
+            with self.subTest(device):
+                spy, calls = self._loads()
+                with spy, self.assertRaises(Exception) as lean:
+                    loaders.esm_open(device)
+                with self.assertRaises(Exception) as eager:
+                    self.eager_open(device)
+                self.assertEqual((type(lean.exception), str(lean.exception)),
+                                 (type(eager.exception), str(eager.exception)))
+                self.assertEqual(calls, [])
+                self.assertNotIn("map_location", str(lean.exception))
 
     def test_no_meta_tensor_and_no_mapped_tensor_is_left(self):
         spy, calls = self._loads()
@@ -232,20 +266,22 @@ class LeanLoadTest(_TinyWeights):
             "an unexpected key": {**state, "extra.weight": torch.zeros(2, dtype=torch.bfloat16)},
             "a wrong shape": {**state, name: torch.zeros(3, 5, dtype=torch.bfloat16)},
         }
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
         for case, content in cases.items():
-            with self.subTest(case):
-                self.weights.unlink(missing_ok=True)
-                if isinstance(content, bytes):
-                    self.weights.write_bytes(content)
-                elif content is not None:
-                    torch.save(content, self.weights)
-                errors = []
-                for open_model in (loaders.esm_open, self.eager_open):
-                    with self.assertRaises(Exception) as failed:
-                        open_model("cpu")
-                    errors.append((type(failed.exception), str(failed.exception)))
-                self.assertEqual(errors[0], errors[1])
-                self.assertNotIn("mmap", errors[0][1])
+            for device in devices:
+                with self.subTest(case, device=device):
+                    self.weights.unlink(missing_ok=True)
+                    if isinstance(content, bytes):
+                        self.weights.write_bytes(content)
+                    elif content is not None:
+                        torch.save(content, self.weights)
+                    errors = []
+                    for open_model in (loaders.esm_open, self.eager_open):
+                        with self.assertRaises(Exception) as failed:
+                            open_model(device)
+                        errors.append((type(failed.exception), str(failed.exception)))
+                    self.assertEqual(errors[0], errors[1])
+                    self.assertNotIn("mmap", errors[0][1])
 
 
 class MetaBuildTest(unittest.TestCase):

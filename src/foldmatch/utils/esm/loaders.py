@@ -210,13 +210,14 @@ def get_model_tokenizers():
 def esm_open(device: torch.device | str = "cpu"):
     """ESM3 with the pinned weights (``ESM_WEIGHTS_FILE``) on ``device``, in :func:`esm_to_device`'s state.
 
-    Lean load: ESM3 is built on the meta device without initialising it (:func:`_meta_build`), the weights file is
-    memory-mapped and its tensors (bfloat16, as stored) become the model's parameters (``load_state_dict(...,
-    assign=True)``, strict); a tensor still on the meta device after that is refused (:func:`_refuse_meta_tensors`).
-    Off CUDA the weights are then cast to float32 once, on ``device``, whatever torch's default dtype (the eager build
-    followed ``torch.get_default_dtype()``); on CUDA they stay bfloat16 and :func:`esm_to_device` moves them, so the
-    GPU never holds the float32 copy (5.2 GiB) the eager build made next to them. Then :func:`esm_to_device`, as for
-    the eager build. No random number is drawn (the eager build's initialisation drew them from torch's generator).
+    Lean load: ESM3 is built on the meta device without initialising it (:func:`_meta_build`), and the tensors of the
+    weights file (bfloat16, as stored) become the model's parameters (:func:`_assign_weights`: read onto the GPU on
+    CUDA, memory-mapped elsewhere; ``load_state_dict(..., assign=True)``, strict); a tensor still on the meta device
+    after that is refused (:func:`_refuse_meta_tensors`). Off CUDA the weights are then cast to float32 once, on
+    ``device``, whatever torch's default dtype (the eager build followed ``torch.get_default_dtype()``); on CUDA they
+    stay bfloat16, so the GPU never holds the float32 copy (5.2 GiB) the eager build made next to them. Then
+    :func:`esm_to_device`, as for the eager build. No random number is drawn (the eager build's initialisation drew
+    them from torch's generator).
 
     With torch's default dtype float32 (torch's own default), the state is the eager build's (a randomly initialised
     float32 ESM3 on ``device``, the weights copied into it, then :func:`esm_to_device`), bit for bit: every parameter
@@ -246,7 +247,7 @@ def esm_open(device: torch.device | str = "cpu"):
             function_decoder_fn=lambda x: x,
             tokenizers=get_model_tokenizers(),
         ).eval()
-    _assign_weights(model, weights)
+    _assign_weights(model, weights, device)
     install_chunked_geometric_attention(model)  # per instance; esm_to_device and later moves keep it
     if device.type != "cuda":  # CPU and MPS run ESM3 in float32 (esm_to_device)
         model.to(device=device, dtype=torch.float32)
@@ -299,27 +300,48 @@ def _meta_build():
         yield
 
 
-def _assign_weights(model, weights):
+def _assign_weights(model, weights, device):
     """Make the tensors of the weights file ``weights`` the parameters and persistent buffers of ``model`` (built
-    by :func:`_meta_build`): the file memory-mapped (``torch.load(..., mmap=True)``: no copy in memory), its tensors
-    assigned as they are (``load_state_dict(..., assign=True)``, strict: the file holds exactly the model's
-    parameters and persistent buffers, with their shapes). Refuses a model with a tensor left on the meta device.
+    by :func:`_meta_build`), assigned as they are (``load_state_dict(..., assign=True)``, strict: the file holds
+    exactly the model's parameters and persistent buffers, with their shapes). Refuses a model with a tensor left on
+    the meta device. How the file is read depends on ``device``, the device ESM3 will run on:
 
-    A file that is missing or damaged fails as it did before the lean load (``torch.load`` without ``mmap``): a
-    file that is not a zip archive (empty, or overwritten) is read again without ``mmap``, for ``torch.load``'s own
-    error (``EOFError``, ``UnpicklingError``) rather than its ``mmap`` advice to save the file again in the zip format.
+    * CUDA: read onto ``device`` (``torch.load(..., map_location=device)``, as before the lean load), each tensor
+      through a host buffer of its own size. The tensors have to be copied to the GPU anyway, so a memory map would
+      save nothing there, and every page of the file read through it would count in the process's resident memory
+      until the copy ends.
+    * Elsewhere (CPU, MPS): memory-mapped (``torch.load(..., mmap=True)``: no copy in memory); the caller casts the
+      tensors to float32 once.
+
+    A file that is missing or damaged fails as it did before the lean load (``torch.load`` without ``mmap``). On
+    CUDA the file is read that way, so ``torch.load``'s own error stands; a missing CUDA or device index fails first
+    with torch's own error, as when the eager build created its first tensor there (``torch.load``'s device check
+    would instead advise passing another ``map_location``). Elsewhere a file that is not a zip archive (empty, or
+    overwritten) is read again without ``mmap``, for ``torch.load``'s own error (``EOFError``, ``UnpicklingError``)
+    rather than its ``mmap`` advice to save the file again in the zip format.
     """
     import torch
-    try:
-        state_dict = torch.load(weights, map_location="cpu", mmap=True, weights_only=True)
-    except RuntimeError:
-        with open(weights, "rb") as f:
-            if f.read(4) == b"PK\x03\x04":  # a zip archive (torch.save's format): torch.load's error stands
-                raise
-        state_dict = torch.load(weights, map_location="cpu", weights_only=True)
+    if device.type == "cuda":
+        _touch_cuda(device)
+        state_dict = torch.load(weights, map_location=device, weights_only=True)
+    else:
+        try:
+            state_dict = torch.load(weights, map_location="cpu", mmap=True, weights_only=True)
+        except RuntimeError:
+            with open(weights, "rb") as f:
+                if f.read(4) == b"PK\x03\x04":  # a zip archive (torch.save's format): torch.load's error stands
+                    raise
+            state_dict = torch.load(weights, map_location="cpu", weights_only=True)
     model.load_state_dict(state_dict, assign=True)
     del state_dict
     _refuse_meta_tensors(model, weights)
+
+
+def _touch_cuda(device):
+    """Create an empty tensor on the CUDA ``device``: without CUDA, or for a device index that does not exist, this
+    raises torch's own error, as the eager build's first tensor there did."""
+    import torch
+    torch.empty(0, device=device)
 
 
 def _refuse_meta_tensors(model, weights):
