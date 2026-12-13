@@ -322,7 +322,7 @@ class GoldensTest(unittest.TestCase):
                     self.assertEqual(str(base.atom_name[probe]), "CA")
                     positions = expected["atom37_positions"].copy()
                     positions[residue, _CA] = _round(atoms.coord[probe])
-                    self.assertFalse(np.array_equal(positions, expected["atom37_positions"]))
+                    self.assertFalse(np.array_equal(positions, expected["atom37_positions"], equal_nan=True))
                     expected = {**expected, "atom37_positions": positions}
                     self.assertFieldsEqual(chain, expected)
                 elif how == "ref":

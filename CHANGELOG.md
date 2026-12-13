@@ -56,7 +56,13 @@ change esm-codes and structural-search scores in their last printed digits
     (...)`, which loading ESM3 or the aggregator now also gives for a file
     that is neither cached nor downloadable (0.17.0 gave the Hub's own message
     there). Multi-line hub messages are put on one line; the hub still logs
-    its own retry warnings above it.
+    its own retry warnings above it. Breaking (API): that refusal is a plain
+    `FileNotFoundError` (still an `OSError`), raised by
+    `FoldMatch.load_models()` and the `FoldMatch` methods that load the models
+    on first use, by `get_aggregator_model` and by `esm_open`; 0.17.0 let the
+    Hub's `LocalEntryNotFoundError` through, which with hub 0.36 was also a
+    `ValueError`, so `except LocalEntryNotFoundError` and `except ValueError`
+    no longer catch it.
 - **Databases and results** are unchanged for every chain both versions embed
   on one torch build (on the CPU and Apple GPUs, chains over 2,000 residues
   aside: *Fixed*). On an A100 (bfloat16; both versions on torch 2.15.0 with
@@ -175,10 +181,13 @@ change esm-codes and structural-search scores in their last printed digits
   ms at 786 through the `FoldMatch` class, and 11.1 → 5.7 ms and 5.6 → 3.5 ms
   in Lightning passes; sequence input is unchanged.
   - Breaking (API): `per_residue_embedding` no longer calls
-    `ESM3.forward_and_sample` or `ESM3.logits`, so code that patched those no
-    longer reaches FoldMatch's forward. It still returns float32 rows with no
-    autograd history, now a copy made on leaving inference mode (inside an
-    enclosing inference mode, as in a Lightning pass, an inference tensor).
+    `ESM3.forward_and_sample`, `ESM3.logits`, ESM3 itself (`ESM3.forward`) or
+    its transformer stack: it runs the input encoder and the blocks directly.
+    Code that patched those, or registered forward hooks on the ESM3 module,
+    its stack, final norm or output heads, no longer reaches FoldMatch's
+    forward. It still returns float32 rows with no autograd history, now a
+    copy made on leaving inference mode (inside an enclosing inference mode,
+    as in a Lightning pass, an inference tensor).
   - Breaking (API): ESM3's structure encoder, which esm builds at the first
     structure input, is built under inference mode. Once FoldMatch has
     embedded a structure, encoding coordinates with the same ESM3 instance

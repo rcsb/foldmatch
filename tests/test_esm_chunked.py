@@ -532,6 +532,9 @@ class InstallTest(_TinyWeights):
                 tokens = model.encode(protein).structure
         self.assertEqual(spy["geom"].call_args.kwargs, {"rows_per_block": 7})
         self.assertEqual(spy["knn"].call_args.kwargs["rows_per_block"], 7 * 116 // 114)
+        # 7 * 116 // 114 is also 7: the shapes show that the trunk sees N + 2 positions and the k-NN N residues.
+        self.assertEqual(spy["geom"].call_args.args[1].shape[-2], len(protein) + 2)
+        self.assertEqual(spy["knn"].call_args.args[0].shape[-2], len(protein))
         trunk = model.transformer.blocks[0].geom_attn
         self.assertEqual((_calls_on(spy["esm_geom"], trunk), spy["esm_knn"].call_count), (0, 0))
         with _without_hooks(model):
