@@ -6,6 +6,292 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While the major version is `0`, breaking changes are released in a minor bump.
 
+## [0.18.0] - 2026-12-13
+
+ESM3 moves to esm 3.5.1. Structure queries and the `FoldMatch` class run it in
+less GPU memory, queries take less time, it loads faster on the CPU, and
+structure inputs over 2,000 residues need far less memory; GPU database builds
+are not faster. On one torch build, every chain that both 0.17.0 and 0.18.0
+embed gets bit-identical rows (ESM3's per-residue embeddings), residue codes,
+structure codes and vectors, except on the CPU and Apple GPUs for chains over
+2,000 residues, whose rows can differ in their last bits (*Fixed*), and on
+Apple GPUs for `FoldMatch.aggregator_embedding`; so existing databases stay
+valid (*Databases and results*, below). The torch that an upgrade installs can
+change esm-codes and structural-search scores in their last printed digits
+(*Across torch builds*).
+
+### Changed
+
+- **esm 3.5.1** (breaking for installs). The pins move to `esm==3.5.1` and
+  `huggingface-hub==1.8.0`, with two new ones: `transformers==5.17.0` and
+  `requests==2.32.5` (FoldMatch imports `requests` itself, and biotite is now
+  the only other package that installs it). esm 3.5.1 needs torch 2.11 or
+  later, which FoldMatch does not pin; `uv.lock` moves from torch 2.10.0 to
+  2.15.0, the version of the A100 checks below (the Mac checks used torch
+  2.11.0).
+  - On Linux, x86_64 and aarch64, torch 2.15.0 from PyPI comes with CUDA 13
+    libraries (0.17.0's lock: CUDA 12.8 on x86_64 and a CPU-only torch on
+    aarch64). A GPU host needs an NVIDIA driver for CUDA 13, release 580 or
+    later (NERSC Perlmutter's 580.196.11 runs it). With an older driver torch
+    finds no GPU and only warns: `--accelerator auto` (the default) and
+    `FoldMatch.load_models()` then run ESM3 on the CPU, and `--accelerator
+    gpu` fails. Check `torch.cuda.is_available()` after upgrading.
+  - On macOS, Apple silicon with macOS 14 or later, as for 0.17.0: its
+    `faiss-cpu` 1.15.1 has no wheel for earlier macOS, and neither has torch
+    2.15.0.
+  - torchvision and torchtext are no longer installed; accelerate, psutil,
+    rdkit (never imported by FoldMatch) and, on Linux, cuda-toolkit are. esm
+    3.2.3 required torchtext, whose 0.18.0 has no sdist and wheels for Python
+    3.12 only, not for Linux aarch64, so 0.17.0's lock installed neither on
+    Linux aarch64 nor on Python 3.13 or later. 0.18.0's lock has wheels for
+    both (not tested: the checks ran Python 3.12 on Linux x86_64 and on Apple
+    silicon).
+  - huggingface-hub 1.x raises httpx's errors, which are not `OSError`s, when
+    a request fails past its retries (a download that drops, a timeout, a
+    proxy that refuses it): the commands report them in one line naming the
+    error and its request (`Error: ConnectError: ... (GET https://...)`). When
+    the Hub cannot be reached, hub 1.8.0 ends in a `RuntimeError` (a retry on
+    the client it has just closed): FoldMatch turns it into the one-line
+    refusal `... is not in the Hugging Face cache and could not be downloaded
+    (...)`, which loading ESM3 or the aggregator now also gives for a file
+    that is neither cached nor downloadable (0.17.0 gave the Hub's own message
+    there). Multi-line hub messages are put on one line; the hub still logs
+    its own retry warnings above it.
+- **Databases and results** are unchanged for every chain both versions embed
+  on one torch build (on the CPU and Apple GPUs, chains over 2,000 residues
+  aside: *Fixed*). On an A100 (bfloat16; both versions on torch 2.15.0 with
+  CUDA 13.2), 0.18.0 matched 0.17.0 bit for bit on 300 sequences, 100 single
+  chains, 45 assemblies with copies off the 0.001 Å grid (121 copies), the 18
+  copies of 3HQV's assembly 1 that both versions embed, 376 CA-only chains and
+  14 chains of 2,004-3,303 residues: rows (930 of 930), structure tokens and
+  k-NN graphs (630), esm-codes-v1 target and query codes (930), esm-codes-s8
+  target and query codes (630), chain vectors (930) and assembly vectors (45).
+  Databases built by both versions from the same inputs (sequences with
+  `--residue-codes`; chains and assemblies with `--structure-store`) are
+  byte-identical except for the versions they record (`foldmatch_version`,
+  `build.esm`) and the build's time and run id. 39 query outputs were
+  byte-identical, 19 of them 0.18.0 queries of 0.17.0 databases (`query
+  structure(s)` of chains and assemblies with either scoring, `query
+  sequences` with BLOSUM62 and with esm-codes). On a Mac's CPU (torch 2.11.0),
+  the rows and vectors of 30 sequences and 20 chains and two structure queries
+  were identical too. Not compared: databases built on the CPU or an Apple
+  GPU, and IVF and IVF-PQ indexes (the checks built flat ones).
+- **Across torch builds.** The checks above compare the two versions on one
+  torch build. On 164 chains (structures of up to 980 residues, sequences of
+  up to 1,203), torch 2.11.0 (CUDA 13.0) and 2.15.0 (CUDA 13.2) gave the same
+  rows, structure tokens, target codes and chain vectors. The float16 query
+  encodings differ in their last bits (esm-codes-v1: 615 of 2,793,728 values;
+  esm-codes-s8: 261 of 870,016; at most 12 units in the last place, from the
+  exact-GELU kernel), so esm-codes and structural-search scores can change in
+  their last printed digits. Query outputs across torch builds were not
+  compared, and 0.17.0's locked torch 2.10.0 (CUDA 12.8) was not tested.
+- **FoldMatch parses protein chains for ESM3 itself**
+  (`foldmatch.utils.esm.chain_parser.parse_chain`, in every command and in the
+  `FoldMatch` class). esm 3.2.3's `ProteinChain.from_atomarray` wrote a chain
+  as PDB text and read it back; FoldMatch now builds esm's `ProteinChain` and
+  `ESMProtein` from the chain's atoms, with coordinates rounded to 0.001 Å
+  exactly as that round trip rounded them. Every chain 0.17.0 parsed gets the
+  same ESM3 input, field for field (64 goldens frozen from esm 3.2.3, and the
+  8,136 chains esm 3.2.3 parsed in a fixed set, 8,000 of them sampled at
+  random from the PDB).
+  - Faster: 40 → 1.6 ms for chain A of 1ACB and 32.2 → 0.045 s for a
+    13,212-residue chain (Mac); 952 chain copies of 284 entries and
+    assemblies, files read included, 128.1 → 22.2 s (NERSC login node).
+  - Now embedded (0.17.0 refused them, and a refused chain stopped a build):
+    coordinates within ±1e5 Å that do not fit the PDB columns (-1000 Å or
+    less, or 10000 Å or more, after rounding), such as assembly copies built
+    far from the origin by their operators; atoms with a NaN coordinate, read
+    as absent atoms (a residue whose atoms are all NaN is dropped, like an
+    unmodelled one); residue numbers of -1000 or less. The 27 CA-only copies
+    of 3HQV's assembly 1 (28,206 residues): 0.17.0 refused 9 copies, and so
+    the assembly; 0.18.0 embeds them all, and the 18 copies both versions
+    embed are bit-identical.
+  - Residue numbers of 10,000 or more keep their value (the round trip wrapped
+    them past 9,999): structure codes and stores, which key residues by
+    number, take such chains, which 0.17.0 refused, and the round trip's
+    warnings about them are gone.
+  - Still refused, with `ChainParseError` (a `RefusalError`, so a
+    `ValueError`, naming the chain and the reason): a coordinate at or beyond
+    ±1e5 Å (±inf included), a chain with no finite atom, an atom name over 4
+    characters, an insertion code over 1 character, and non-ASCII text or line
+    breaks in atom names, residue names or insertion codes. Where residues are
+    keyed by number, a chain whose numbers span more than 1,000,000 is refused
+    too (`StructureRecordError`, a `ValueError`). `query structures` skips
+    such a file with a warning, `query structure` refuses it in one line, and
+    a build stops at it.
+  - Breaking (API): for these chains the `FoldMatch` class raised biotite's
+    `BadStructureError` or `InvalidFileError` in 0.17.0, which are not
+    `ValueError`s. `foldmatch.structural.records.chain_geometry` takes
+    `(protein_chain, name)` instead of `(atom_array, protein_chain, name)`:
+    the residue keys come from `parse_chain`'s `ProteinChain`.
+- **ESM3 loads in less GPU memory on CUDA and faster on the CPU** (`esm_open`:
+  `query structure(s)`, the `FoldMatch` class, and the CPU load of every
+  Lightning pass). ESM3 is built on PyTorch's meta device, without
+  initialising its weights, and the bfloat16 tensors of the weights file
+  become its parameters: on the CPU and Apple GPUs (MPS) the file is
+  memory-mapped and cast once to float32; on CUDA it is read onto the GPU and
+  stays bfloat16, so the GPU never holds a float32 copy. The model's state is
+  identical (all 587 tensors on an A100; CPU and MPS on a Mac).
+  - CUDA (`query structure(s)` and the `FoldMatch` class): while ESM3 loads,
+    the peak of GPU memory allocated drops from 7.92 to 2.63 GiB (A100;
+    reserved 8.14 → 2.82 GiB). The load time is unchanged (4.19 → 3.85 s, one
+    process at a time).
+  - CPU: the load takes 3.2 s instead of 11.6 s (medians) on a NERSC node (AMD
+    EPYC 7763, 64 threads, weights on a network file system) and 0.47 s
+    instead of 4.4 s on a Mac M1 Max. On the NERSC node, memory resident after
+    the load is 7.31 → 5.78 GiB, with the same peak. The memory map reads the
+    file through the node's page cache: on NERSC's CFS, which plain reads
+    reach without that cache, a load on a node whose cache did not hold the
+    file was slower than 0.17.0's in 2 of 4 cold build passes (24.1 and 30.7 s
+    against 9.2 and 14.3 s).
+  - Lightning passes (`fm-search build structures`, `build sequences` and
+    `build sequences-embed`, `query sequences`, `fm-embedding` and
+    `inference`): their ranks still build ESM3 on the CPU and cast it on their
+    GPU, so a rank's GPU and host memory are unchanged (6.47 GiB and 8.6 GiB).
+    On a warm node each rank loads ESM3 faster (12.8 → 5.8 s with the Hugging
+    Face cache on a network file system, 6.2 → 1.4 s on Lustre), but a whole
+    build pass is not faster.
+  - ESM3 on the CPU and MPS is float32 whatever `torch.set_default_dtype` says
+    (the earlier build followed the default dtype). Loading it no longer draws
+    from torch's global random number generator (the structure encoder, built
+    at the first structure input, still does).
+  - A weights tensor left on the meta device after loading (with an esm other
+    than the pinned one, say) is refused in one line naming the tensors.
+    Errors for a missing, empty, damaged or truncated weights file, or a
+    missing, unexpected or wrongly shaped key, are unchanged.
+- **ESM3's forward pass stops at the rows and runs under
+  `torch.inference_mode`** (`per_residue_embedding`: every command and the
+  `FoldMatch` class): it ends after the last transformer block, with no final
+  norm, output heads, hidden-state list or sampling. Rows are bit-identical.
+  Through the `FoldMatch` class (`query structure(s)`), on an A100-40GB, a
+  call's peak GPU memory drops for structure input from 3.82 to 3.05 GiB at
+  240 residues, 5.01 to 3.87 GiB at 503 and 6.29 to 5.45 GiB at 786 (no change
+  at 1,380-1,962 residues), and for sequence input from 4.41 to 3.09 GiB at
+  10,000 residues and 9.81 to 4.44 GiB at 40,000; its GPU time is unchanged,
+  except for sequences of 100-1,004 residues, 12-20% faster. Lightning passes
+  already ran ESM3 under inference mode: on a GPU their memory and time are
+  unchanged where measured. On the CPU (NERSC, AMD EPYC 7763, 64 threads),
+  structure input takes 9.2 → 5.2 ms a residue at 240 residues and 4.9 → 3.8
+  ms at 786 through the `FoldMatch` class, and 11.1 → 5.7 ms and 5.6 → 3.5 ms
+  in Lightning passes; sequence input is unchanged.
+  - Breaking (API): `per_residue_embedding` no longer calls
+    `ESM3.forward_and_sample` or `ESM3.logits`, so code that patched those no
+    longer reaches FoldMatch's forward. It still returns float32 rows with no
+    autograd history, now a copy made on leaving inference mode (inside an
+    enclosing inference mode, as in a Lightning pass, an inference tensor).
+  - Breaking (API): ESM3's structure encoder, which esm builds at the first
+    structure input, is built under inference mode. Once FoldMatch has
+    embedded a structure, encoding coordinates with the same ESM3 instance
+    while autograd records fails; under `torch.no_grad` or
+    `torch.inference_mode` it works.
+- **The aggregator runs without autograd** (breaking for code that trains it).
+  The aggregator of `foldmatch.utils.model.get_aggregator_model` and of the
+  `FoldMatch` class no longer requires grad: call `requires_grad_(True)` to
+  train it. `FoldMatch.aggregator_embedding` and `FoldMatch.chain_vector` run
+  it under inference mode and return a copy with no autograd history
+  (`chain_vector` returned an inference tensor). Vectors are unchanged on the
+  CPU and on CUDA (930 of 930 on an A100), with two exceptions, in the last
+  bits: `aggregator_embedding` on Apple GPUs (MPS), about 1e-6 relative (MPS's
+  attention kernel differs with and without autograd); and batched `[B, n, D]`
+  calls of the aggregator module made outside inference mode, which now take
+  PyTorch's TransformerEncoder fast path (on an A100, 15 of 116 such calls
+  changed, by at most 1.68e-4 at values up to 540; `requires_grad_(True)`
+  gives 0.17.0's values). FoldMatch's commands and builds are unchanged.
+- **Commands that run no Lightning pass no longer import Lightning**, nor
+  torchmetrics or scikit-learn: `stats`, `query embedding`, `query db`, `query
+  structure(s)`, `cluster`, `similarity-graph`, `build embeddings`, `build
+  residue-codes` and `build sequences-index`. On a NERSC GPU node, warm:
+  `stats` 8.11 → 2.15 s (max RSS 762 → 470 MiB), `query embedding` 7.61 → 2.68
+  s, `query db` 7.72 → 2.00 s; cold, `stats` 24.6 → 11.9 s. On a Mac they
+  start 3.4-4.1 s sooner, in 221-282 MiB less memory. Commands that run a pass
+  import Lightning just before it and log as before.
+  - Those commands reach Lightning's `Trainer.predict` 2.1 s later (7.36 →
+    9.49 s on a NERSC GPU node), from esm 3.5.1's dependencies (transformers
+    5.17, imported through torchmetrics). With the faster ESM3 load above, a
+    one-GPU build on a warm node still reached its first batch sooner (25.1 →
+    20.2 s with the Hugging Face cache on a network file system, 17.1 → 14.8 s
+    on Lustre); on cold nodes it came later on 3 of 4 (for example 37.0 → 54.8
+    s).
+  - Breaking (API): `foldmatch.cli.args_utils.set_log_level` has no
+    `defer_lightning` parameter (every command now defers);
+    `args_utils.import_lightning()` imports Lightning and sets its logging up,
+    and `args_utils.set_hub_progress_bars(level)` sets the Hub's progress bars
+    for a log level.
+  - Logs: at `--log-level debug`, commands that import matplotlib print 4-6 of
+    its DEBUG lines; `build sequences-index` lists 2 OpenMP thread pools
+    instead of 3 (scikit-learn's libomp is no longer loaded).
+- **Queries take less time and GPU memory**, from the changes above together.
+  On an A100-80GB node, warm, a whole query process takes a median 0.60 of
+  0.17.0's time for 12 chain queries and 0.67 for 7 assembly queries (a
+  2,185-residue chain: 37.5 → 17.0 s; an assembly: 26.4 → 17.6 s), and
+  0.61-0.93 for 3 sequence queries. A structure query's GPU peak drops from
+  7.9 to 3.5-4.7 GiB for chains and assemblies of up to 1,000 residues;
+  sequence queries, a Lightning pass, stay at 5.9 GiB. On a Mac's CPU, the
+  lean ESM3 load alone takes a structure query from 10.4 to 6.5 s.
+- **To move to 0.18.0**: upgrading needs torch 2.11 or later. `uv sync`
+  installs the locked 2.15.0 (with CUDA 13 on Linux; see above); pip keeps an
+  installed torch 2.11 or later and otherwise installs the newest. Databases,
+  structure stores and embedding files of 0.17.0 need no rebuild (*Databases
+  and results*; for other torch versions, *Across torch builds*). Chains that
+  0.17.0 refused (above) enter a database only when it is rebuilt: FoldMatch
+  has no build that adds entries to an existing database, and, as with 0.17.0,
+  a rebuild with other entries or ranks can move the other entries' vectors in
+  their last bits.
+
+### Removed
+
+- Breaking (API): `foldmatch.utils.structure_parser.rename_atom_attr`
+  (replaced by the parser above).
+- The `__main__` block of `foldmatch/dataset/esm_prot_from_chain.py`: it
+  loaded ESM3 with `ESM3.from_pretrained`, which under esm 3.5.1 downloads an
+  unpinned repository.
+
+### Fixed
+
+- **Structure inputs over 2,000 residues no longer need memory that grows with
+  the square of their length** in ESM3's geometric attention (its first
+  transformer block) and in the k-NN graph of its structure encoder. Both run
+  in blocks of query rows, 2^18 (262,144) query-key pairs a block, on CUDA,
+  the CPU and Apple GPUs. Chains of 2,000 residues or fewer run esm's own
+  code, whose memory still grows with the square of the length: on an
+  A100-40GB, a call took 19.4 GiB (the model included) for a 1,962-residue
+  chain, and 5.2 GiB for a 2,004-residue one, which took 20.1 GiB with 0.17.0.
+  On an A100-80GB, a call's peak GPU memory beyond the model's own 2.6 GiB
+  (real chains): 2,004 residues 17.36 → 2.45 GiB, 2,642 residues 30.13 →
+  3.23-3.35 GiB, 3,303 residues 47.05 → 4.04-4.16 GiB (0.17.0 allocated 50.5
+  GiB in all, more than an A100-40GB holds); the call time is unchanged. With
+  chains made by repeating 3OG2 chain A, on an A100-80GB, 0.17.0 ran out of
+  memory at 4,000 residues; 0.18.0's whole call (the model included) takes 7.7
+  GiB and 0.97 s at 4,000, 12.6 GiB and 3.1 s at 8,000 and 17.5 GiB and 6.4 s
+  at 12,000 residues, where the structure encoder sets the peak (the ESM3
+  forward stays at 4.0-4.4 GiB). On a Mac's CPU, a 3,000-residue chain takes
+  7.4 GiB a call.
+  - On an A100 the blocks change nothing: 12 full-atom chains of 2,004-2,642
+    residues and 2 CA-only chains of 3,303 gave the same rows, structure
+    tokens, k-NN graphs, codes and vectors split and unsplit, and as with
+    0.17.0, bit for bit. On the CPU and Apple GPUs a split chain's rows can
+    differ in their last float32 bits (with a lowered threshold, on chains of
+    295-1,598 residues: per-row relative difference at most 2.75e-6,
+    chain-vector cosine at least 0.9999999994; structure tokens and k-NN
+    graphs identical). A database built with 0.17.0 may hold such chains
+    embedded unsplit, and 0.18.0 computes them split: where it was built on
+    the CPU or an Apple GPU, 0.18.0's rows of them can differ in their last
+    bits; on GPUs, split and unsplit were compared on the A100 only.
+  - The blocks are installed on the ESM3 instance that `esm_open` returns and
+    on the structure encoder of `loaders.structure_encoder` (new module
+    `foldmatch.utils.esm.chunked`). esm's classes and module globals are
+    untouched, so an ESM3 built outside FoldMatch's loaders runs esm's code.
+    An out-of-range k-NN distance raises esm's `ValueError`, and a CUDA
+    process stays usable after it.
+- **macOS: a program that imports FoldMatch, torch and FAISS no longer
+  aborts** with OpenMP's "OMP Error #15" (torch's and FAISS's wheels each
+  bring a `libomp.dylib`). `import foldmatch` now sets
+  `KMP_DUPLICATE_LIB_OK=True` and `KMP_INIT_AT_FORK=FALSE` on macOS unless
+  they are already set, next to its `OMP_NUM_THREADS=1` default. The
+  command-line tools got both values from scikit-learn, imported through
+  Lightning; the commands that no longer import Lightning (above) rely on this
+  default.
+
 ## [0.17.0] - 2026-12-11
 
 ### Added

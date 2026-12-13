@@ -30,8 +30,8 @@ except PackageNotFoundError:
 def __getattr__(name: str):
     """Lazy attribute access for heavy modules.
 
-    Importing :class:`FoldMatch` transitively loads torch + ESM + lightning,
-    which takes ~1s. Resolving it here on first attribute access means
+    Importing :class:`FoldMatch` transitively loads torch and esm (not
+    Lightning), which takes seconds. Resolving it here on first attribute access means
     `from foldmatch import __version__` (used by every CLI module) doesn't
     pay that cost.
     """
