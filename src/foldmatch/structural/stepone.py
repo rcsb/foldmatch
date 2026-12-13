@@ -15,9 +15,9 @@ Then E1's :func:`entity_tiers` (``related_min`` :data:`TAU`, ``tol`` :data:`TOL`
 to ORPHAN, and :func:`chain_pair_codes`: one tier code per kept chain pair, query chains outer. Everything is
 index-keyed (kept-chain indices ``i``, ``j``; CA-residue indices).
 
-The query side is a :class:`PreparedQuery`: the query record and the kernel's query prep of each kept chain, made the
-first time :func:`sw_many` sends that chain to the kernel (after the constant-row guard), once per scoring call
-(research ``Rec.qp``). A query prep failure (NaN or Inf encodings) is then a failure of the pair that reached it.
+The query side is a :class:`PreparedQuery`: the query record and the kernel's query prep (and S6 table) of each kept
+chain, made the first time :func:`sw_many` sends that chain to the kernel (after the constant-row guard), once per
+scoring call (research ``Rec.qp``). A query prep failure (NaN or Inf encodings) is then a failure of the pair that reached it.
 
 Records (query and target) are read through these attributes: ``n_chains``, ``chain_keys`` (``(name, copy)``),
 ``ent_seq``, ``chain_ent``, ``rep``, ``chain_len`` (CA counts), ``vec`` (float64, L2-normalised), ``ca`` (float64
@@ -103,18 +103,28 @@ class StepOne:
 
 class PreparedQuery:
     """The query of one scoring call: its record and the fmsw query prep of each kept chain, computed the first time
-    :meth:`qp` is called for it and kept for the call (research ``Rec.qp``)."""
+    :meth:`qp` is called for it and kept for the call (research ``Rec.qp``), and the chain's S6 table
+    (:func:`foldmatch.search.swkern.query_table`), built the first time :meth:`table` is called for it and kept next
+    to its prep."""
 
     def __init__(self, record, kernel):
         self.record = record
         self.kernel = kernel
         self._qp: List[Optional[np.ndarray]] = [None] * int(record.n_chains)
+        self._table: List[Optional[object]] = [None] * int(record.n_chains)
 
     def qp(self, i: int) -> np.ndarray:
         if self._qp[i] is None:
             from foldmatch.search import swkern
             self._qp[i] = swkern.query_prep(self.record.q16[i], self.kernel)
         return self._qp[i]
+
+    def table(self, i: int):
+        """The S6 table of chain ``i``'s :meth:`qp` (a :class:`foldmatch.search.swkern.QueryTable`)."""
+        if self._table[i] is None:
+            from foldmatch.search import swkern
+            self._table[i] = swkern.query_table(self.qp(i), self.kernel)
+        return self._table[i]
 
 
 def _frozen(a: np.ndarray) -> np.ndarray:
@@ -158,7 +168,7 @@ def sw_many(pq: PreparedQuery, i: int, target, js: Sequence[int], params, *, ker
         return [SwHit(NO_HIT, None, None, float("nan"))] * len(js)
     jj = np.asarray(js, np.int64)
     r2 = swkern.align(pq.qp(i), target.codes_all, target.code_start[jj], params, lengths=target.code_len[jj],
-                      kernel=kernel)
+                      table=pq.table(i), kernel=kernel)
     ri_q = pq.record.ri[i]
     return [_hits_from(r2, k, ri_q, target.ri[j]) for k, j in enumerate(js)]
 

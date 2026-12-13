@@ -10,24 +10,61 @@ While the major version is `0`, breaking changes are released in a minor bump.
 
 ### Changed
 
-- **Chain structural search is about 1.3x faster**, with results bit-identical
-  to 0.17.0. On 7,897 chains searched all against all on one 64-core node,
-  CPU time drops from 11.2 to 8.7 core-hours: 1.37x for chains of 150-250
-  residues, 1.19x for chains over 1,000. Every score and alignment of the
-  7,897 x 7,897 pairs is unchanged, bit for bit. Three changes:
+- **Chain structural search is about 1.3x faster** from three changes that,
+  alone, keep every result bit-identical to 0.17.0 (the similarity change
+  below does not). On 7,897 chains searched all against all on one 64-core
+  node, CPU time drops from 11.2 to 8.7 core-hours: 1.37x for chains of
+  150-250 residues, 1.19x for chains over 1,000. With these three changes
+  alone, every score and alignment of the 7,897 x 7,897 pairs is unchanged,
+  bit for bit. The three changes:
   - The Smith-Waterman kernel stores its traceback flags 16 bytes per step on
     x86 (SSE2 and AVX2 builds).
   - Its AVX2 build computes the similarity normalisation and the strip layout
     8 columns per instruction, in the same order of operations as before.
-    esm-codes and assembly scoring use the same kernel, so they also speed up.
+    esm-codes and assembly scoring use the same kernel: esm-codes Stage 2 is
+    1.07x faster; assembly search, whose time is mostly outside the
+    alignment, changes by under 1%.
   - After the alignment, the residue pairs, their CA coordinates and the
     bounded TM-score of every hit in a chunk come from one call into the
     `_fmstruct` library (`fmstruct_chain_pairs`) instead of a Python loop.
     Pairs it cannot score go through 0.17.0's code.
-- **The native libraries must be rebuilt.** `_fmstruct`'s ABI goes from 1 to 2
-  and `_fmsw`'s source changes. pip builds both at install. In a source
-  checkout, rebuild with `python -m foldmatch._native.build`. A library built
-  from older source is refused, with that command.
+- **The Stage-2 similarity is a fixed-order table sum.** Every Stage 2 that
+  aligns residue codes (chain structural search, assembly scoring and
+  esm-codes) used one BLAS matrix product per pair for the code similarity.
+  The kernel now builds a small table per query and sums 16 table entries per
+  cell, in a fixed order. Measured all against all, each benchmark's three
+  versions on the same nodes:
+  - Chain structural search (7,897 chains, one 64-core node): 1.34x faster
+    than with the changes above and 1.76x faster than 0.17.0, from 11.4 to
+    6.5 core-hours (1.85x for chains of 150-250 residues, 1.62x for chains
+    over 1,000).
+  - esm-codes Stage 2 (the 7,897 chains' sequences, 64 workers): 1.22x faster
+    than with the changes above and 1.31x faster than 0.17.0.
+  - Assembly search (4,516 assemblies, four nodes): 1.08x faster than 0.17.0,
+    from 43.0 to 39.9 core-hours; its alignment step is 1.28x faster, and the
+    rest of its time is unchanged.
+
+  Smith-Waterman scores change at rounding level (at most 2.6e-6 relative in
+  the chain benchmark), and alignments can change at near-ties. In the chain
+  benchmark, the TM-score of 174 of 62.35 million pairs moves by more than
+  0.01 (5 by more than 0.1, at most 0.184). In the assembly benchmark, 21 of
+  20.39 million hits move by more than 0.01 (4 by more than 0.1, at most
+  0.181). In the esm-codes benchmark, scores move by at most one unit of
+  their last printed digit, 174 of 62.36 million alignments change, and every
+  query's top 10 keeps its order. AUC1 is unchanged in all three.
+  The similarity, and so the Smith-Waterman scores and alignments, no longer
+  depend on the BLAS library, the CPU or thread counts. Databases need no
+  rebuild. In `foldmatch.search.swkern`, `similarity()` no longer takes
+  `decoded=` and `Workspace.decoded()` is gone. Its self-test
+  (`python -m foldmatch.search.swkern`) now requires the production
+  similarity to equal the reference bit for bit, and reports
+  `production_identical` instead of `s16_max_score_ratio`,
+  `blas_path_differences` and `blas_path_near_ties`.
+- **The native libraries must be rebuilt.** `_fmstruct`'s ABI goes from 1 to 2,
+  and `_fmsw`'s ABI goes from 1 to 2 (new source: the similarity table and its
+  fill). pip builds both at install. In a source checkout, rebuild with
+  `python -m foldmatch._native.build`. A library built from older source is
+  refused, with that command.
 
 ## [0.17.0] - 2026-12-11
 

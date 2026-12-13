@@ -320,6 +320,32 @@ class InvarianceTest(_WorldCase):
         self.assertEqual(_signature({"q": got.hits}), _signature({"q": self.ref.hits}))
         self.assertEqual(dict(got.paths), dict(self.ref.paths))
 
+    def test_one_s6_table_for_the_panel_and_both_rounds(self):
+        """One ``query_table`` per call, passed to every kernel call of the panel and both rounds, over many chunks
+        (a lost ``table=`` would build one per chunk: the same bits, slower)."""
+        built, used = [], []
+        real_table, real_score, real_align = swkern.query_table, swkern.score_fwd_rev, swkern.align
+
+        def table(*a, **kw):
+            built.append(real_table(*a, **kw))
+            return built[-1]
+
+        def kernel(real):
+            def run(*a, **kw):
+                used.append((real.__name__, kw.get("table")))
+                return real(*a, **kw)
+            return run
+        with mock.patch.object(ca, "_API_TASK_CELLS", 1 << 12), mock.patch.object(swkern, "query_table", table), \
+                mock.patch.object(swkern, "score_fwd_rev", kernel(real_score)), \
+                mock.patch.object(swkern, "align", kernel(real_align)):
+            got = _api(self.qid, self.tids, self.emb, **self.kw)
+        self.assertEqual(_signature({"q": got.hits}), _signature({"q": self.ref.hits}))
+        self.assertEqual(len(built), 1)
+        names = [name for name, _ in used]
+        self.assertGreater(names.count("score_fwd_rev"), len(self.tids))  # the panel's chunks and round 1
+        self.assertGreater(names.count("align"), 2)                        # round 2
+        self.assertTrue(all(t is built[0] for _, t in used))
+
 
 # =====================================================================================================================
 # T4: Q90 reuse

@@ -1,8 +1,10 @@
-"""Native Smith-Waterman kernel (fmsw, ABI 1) and its ctypes wrapper (PLAN section 7, P3.5 tests 1-9).
+"""Native Smith-Waterman kernel (fmsw, ABI 2) and its ctypes wrapper (PLAN section 7, P3.5 tests 1-9).
 
 The libraries come from the session fixture ``fmsw_libs`` (conftest.py: developer build in place when missing or
-stale). Tolerances are the S16 contract: S_f / S_r within 5e-5 max(|ref|, 1); paths identical unless the float64
-oracle's best-cell or traceback margin is below 1e-4 + 2e-6 |S_f|; Q90 and ln E within 1e-4.
+stale). Tolerances against the research fixtures are the S16 contract: S_f / S_r within 5e-5 max(|ref|, 1); paths
+identical unless the float64 oracle's best-cell or traceback margin is below 1e-4 + 2e-6 |S_f|; Q90 and ln E within
+1e-4. The production similarity (S6 n16) equals the reference ``fmsw_sim_ref`` bit for bit (tests/test_swkern_n16.py
+checks the fill itself).
 
 The same library's integer DP (``fmswi_align``, the BLOSUM62 Stage 2) is checked here by its golden digest, without
 biotite, so the kernel jobs and the sanitizer job run it on every ISA (section 3b); tests/test_swint.py checks it
@@ -37,9 +39,10 @@ _RES = Path(__file__).parent / "resources" / "esm_codes"
 D = swkern.SETTING_D
 
 # sha256 of the DP golden records (swkern.dp_digest_update) of F1 (50 pairs, pairs_v1.npz order) followed by
-# swkern.golden_pairs(1000), from q fp16 through fmsw_sim_ref, setting D. Computed 2026-10-13 on an Apple M1 Max:
-# Apple clang 21 neon / generic (arm64), sse2 / generic (x86_64 under Rosetta) and GCC 14 neon / generic all agree.
-GOLDEN_F1_SYNTH_SHA256 = "30ec40c6d57f9b7d28c2502b7a40b5ec8e97d46b83ce69d97fbcd44b2fe281e3"
+# swkern.golden_pairs(1000), from q fp16 through fmsw_sim_ref, setting D. Re-pinned 2026-12-12 for ABI 2 (S6 n16; ABI
+# 1's k = 0..63 reference sum gave 30ec40c6...): Apple clang neon / generic (arm64) and GCC 14 avx2 / sse2 / generic
+# (x86_64) all agree.
+GOLDEN_F1_SYNTH_SHA256 = "aa44307f0e8a16b39f0c94c420074df9c79e88d37cd67960f6fca8e24ecaee83"
 # sha256 of the golden_pairs(1000) input bytes (kind, q fp16, codes): the generator is integer-only and portable
 GOLDEN_INPUTS_SHA256 = "6725eda9e247c975f722e85fdefd1d71dbd74c0d2b28ee4c016c2027b634955d"
 # sha256 of swint.golden_cases()'s input records (swint.golden_digest_update in mode 0 with all-zero outputs)
@@ -354,10 +357,10 @@ class PropertyTest(unittest.TestCase):
             ref_view = swkern.score_fwd_rev(qp, c["codes"], c["offsets"], D, reference_sim=True)
             ref_qrev = swkern.score_fwd_rev(qr, c["codes"], c["offsets"], D, reference_sim=True)
             self.assertTrue(np.array_equal(ref_view.s_rev.view(np.int32), ref_qrev.s_fwd.view(np.int32)))
-            blas_view = swkern.score_fwd_rev(qp, c["codes"], c["offsets"], D)
-            blas_qrev = swkern.score_fwd_rev(qr, c["codes"], c["offsets"], D)
-            _assert_s16_score(self, blas_view.s_rev, blas_qrev.s_fwd, "BLAS reversed view")
-            _assert_s16_score(self, blas_view.s_rev, ref_view.s_rev, "BLAS vs reference S_r")
+            prod_view = swkern.score_fwd_rev(qp, c["codes"], c["offsets"], D)
+            prod_qrev = swkern.score_fwd_rev(qr, c["codes"], c["offsets"], D)
+            self.assertTrue(np.array_equal(prod_view.s_rev.view(np.int32), prod_qrev.s_fwd.view(np.int32)))
+            self.assertTrue(np.array_equal(prod_view.s_rev.view(np.int32), ref_view.s_rev.view(np.int32)))
 
 
 # =====================================================================================================================
@@ -429,7 +432,7 @@ class GoldenHashTest(unittest.TestCase):
     def test_selftest(self):
         report = swkern.selftest()
         self.assertEqual(report["dp_golden_sha256"], swkern.DP_GOLDEN_SYNTH_SHA256)
-        self.assertLessEqual(report["s16_max_score_ratio"], 1.0)
+        self.assertEqual(report["production_identical"], 1000)
         self.assertIn("blas", report["blas"])
         self.assertEqual(report["kernel"]["isa"], swkern.load().isa)
         self.assertEqual(report["fmswi"]["golden_sha256"], swint.GOLDEN_SHA256)
@@ -641,22 +644,20 @@ class SelftestCommandTest(unittest.TestCase):
 
 
 # =====================================================================================================================
-# 4. BLAS conformance (S16)
+# 4. production conformance (S6 n16: the production path equals the reference bit for bit)
 # =====================================================================================================================
 @pytest.mark.usefixtures("fmsw_libs")
-class BlasConformanceTest(unittest.TestCase):
+class ProductionConformanceTest(unittest.TestCase):
 
-    def test_production_vs_golden_on_the_golden_pairs(self):
+    def test_production_equals_golden_on_the_golden_pairs(self):
         k = swkern.load()
         gold, pairs = _golden_runs(k, reference_sim=True)
         prod, _ = _golden_runs(k, reference_sim=False)
-        _assert_s16_score(self, [r.s_f for r in prod], [r.s_f for r in gold], "S_f")
-        _assert_s16_score(self, [r.s_r for r in prod], [r.s_r for r in gold], "S_r")
-        for (q, c), g, b in zip(pairs, gold, prod):
-            if not np.array_equal(g.path, b.path):
-                z = swkern.z64_pair(q, c)
-                gap = abs(swkern.path_score(z, b.path, D) - swkern.path_score(z, g.path, D))
-                self.assertLess(gap, swkern.s16_path_margin(g.s_f), "path change outside an S16 near-tie")
+        for g, b in zip(gold, prod):
+            self.assertEqual(np.float32(b.s_f).tobytes(), np.float32(g.s_f).tobytes())
+            self.assertEqual(np.float32(b.s_r).tobytes(), np.float32(g.s_r).tobytes())
+            self.assertEqual(b.end, g.end)
+            self.assertTrue(np.array_equal(b.path, g.path))
 
     def test_q90_lne_bits_and_decisions_within_s16(self):
         f1 = _f1()
@@ -686,12 +687,13 @@ class BlasConformanceTest(unittest.TestCase):
         near = np.abs((gb + 0.5) - np.round(gb + 0.5)) < 2e-4
         self.assertTrue(np.all(rb_same | near))
 
-    def test_gemm_operand_and_output_layout_is_enforced(self):
+    def test_similarity_operand_and_output_layout_is_enforced(self):
         p = _f1()[0]
         qp = swkern.query_prep(p["q16"])
         n, m = len(qp), len(p["codes"])
         out = swkern.aligned_empty(n * m).reshape(n, m)
-        np.testing.assert_array_equal(swkern.similarity(qp, p["codes"], out), qp @ swkern.decode_codes(p["codes"]).T)
+        np.testing.assert_array_equal(swkern.similarity(qp, p["codes"], out).view(np.uint32),
+                                      swkern.sim_ref(qp, p["codes"]).view(np.uint32))
         self.assertEqual(out.ctypes.data % 64, 0)
         with self.assertRaises(TypeError):
             swkern.similarity(qp.astype(np.float64), p["codes"], out)
@@ -1031,9 +1033,9 @@ class AbiDispatchTest(unittest.TestCase):
     def test_abi_mismatch_refused(self):
         def edit(src):
             h = src / "fmsw.h"
-            h.write_text(h.read_text().replace("#define FMSW_ABI_VERSION 1", "#define FMSW_ABI_VERSION 2"))
+            h.write_text(h.read_text().replace("#define FMSW_ABI_VERSION 2", "#define FMSW_ABI_VERSION 3"))
         lib = self._build_variant(edit)
-        with self.assertRaisesRegex(swkern.KernelError, "ABI 2"):
+        with self.assertRaisesRegex(swkern.KernelError, "ABI 3"):
             swkern.load(self.isa, search_dirs=[lib], check_source=False)
 
     def test_stale_library_refused(self):

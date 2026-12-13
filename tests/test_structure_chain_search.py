@@ -66,8 +66,8 @@ def _parsed_chains():
 
 
 def _research_pair(query: ChainQuery, target: ChainTarget, lib):
-    """One pair as sw_score.py's one_query scores it: (qtm, ttm, n_pairs, sw), NaN for a skipped pair. With BLAS at
-    one thread, as score_chains runs: the S6 product is bit-reproducible only at a fixed BLAS thread count (S16)."""
+    """One pair as sw_score.py's one_query scores it: (qtm, ttm, n_pairs, sw), NaN for a skipped pair. In
+    score_chains' regime (BLAS at one thread); the S6 table sum uses no BLAS, so any thread count gives these bits."""
     kern = swkern.load()
     qp = swkern.query_prep(query.q16, kern)
     with code_alignment._in_process_regime():
@@ -209,8 +209,7 @@ class _BlasSpy:
         return _Limiter()
 
     def patches(self):
-        return [patch.object(code_alignment, "_limit_blas_threads", side_effect=self.limit),
-                patch.object(code_alignment, "_note_uncontrolled_blas")]
+        return [patch.object(code_alignment, "_limit_blas_threads", side_effect=self.limit)]
 
 
 def _entered(patches):
@@ -407,6 +406,40 @@ class ChainFailureTest(unittest.TestCase):
             self.assertEqual(len(logs.output), 1)
             self.assertIn(f"code alignment of 3 target(s) of query {self.query.id} failed as one call (MemoryError: "
                           f"batch too big); each aligned alone", logs.output[0])
+
+    def test_the_s6_table_is_built_once_per_query(self):
+        """One ``query_table`` per score_chains / align_chains call, passed to every ``align`` call (a failed chunk's
+        single-target retries included): a lost ``table=`` would build one per call, the same bits, slower."""
+        real_align, real_table = swkern.align, swkern.query_table
+        bad = int(np.cumsum([0] + [len(t.codes) for t in self.three])[1])
+        built, used = [], []
+
+        def table(*a, **kw):
+            built.append(real_table(*a, **kw))
+            return built[-1]
+
+        def align(qp, codes, st, params, **kw):
+            used.append(kw.get("table"))
+            if bad in np.asarray(st).tolist():
+                raise RuntimeError("kernel failure")
+            return real_align(qp, codes, st, params, **kw)
+        with patch("foldmatch.search.swkern.query_table", side_effect=table), \
+                patch("foldmatch.search.swkern.align", side_effect=align), \
+                self.assertLogs("foldmatch.structural", logging.WARNING):
+            got = score_chains(self.query, self.three, SYSTEM, chunk=2, on_error="warn")
+        self.assertEqual(got.status.tolist(), ["ok", "error", "ok"])
+        self.assertEqual(len(built), 1)
+        self.assertEqual(len(used), 4)                           # chunk [0, 1] fails, 0 and 1 alone, chunk [2]
+        self.assertTrue(all(t is built[0] for t in used))
+        built.clear()
+        used.clear()
+        with patch("foldmatch.search.swkern.query_table", side_effect=table), \
+                patch("foldmatch.search.swkern.align", side_effect=lambda *a, **kw: used.append(kw.get("table"))
+                      or real_align(*a, **kw)):
+            align_chains(self.query, self.three[0], SYSTEM)
+        self.assertEqual(len(built), 1)
+        self.assertEqual(len(used), 1)
+        self.assertIs(used[0], built[0])
 
     def test_raise_is_an_internal_error_not_a_refusal(self):
         with self._failing_align(2), self.assertRaises(PairScoringError) as cm:

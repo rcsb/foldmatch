@@ -437,9 +437,10 @@ def test_query_prep_nan_on_a_chain_sent_to_the_kernel_fails_the_pair(libs, syste
 def test_query_prep_once_per_call(libs, system):
     from foldmatch.search import swkern
     q, t = _tmc_pair()
-    with mock.patch.object(swkern, "query_prep", wraps=swkern.query_prep) as spy:
+    with mock.patch.object(swkern, "query_prep", wraps=swkern.query_prep) as spy, \
+            mock.patch.object(swkern, "query_table", wraps=swkern.query_table) as table:
         score_assemblies(q, [t, t, t], system)
-    assert spy.call_count == 1
+    assert spy.call_count == 1 and table.call_count == 1          # the S6 table is cached next to the prep
 
 
 # =====================================================================================================================

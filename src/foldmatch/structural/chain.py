@@ -346,17 +346,18 @@ def _score_chains(query, targets, system, kernel, library, chunk, on_error) -> C
             qtm[j], ttm[j] = res.qtm, res.ttm
 
     qp = _query_prep(query, kern)
+    table = swkern.query_table(qp, kern)                # S6 table: once per query, shared by every align call
     codes, starts, lens = _layout(targets)
     for c0 in range(0, n, chunk):
         js = np.arange(c0, min(n, c0 + chunk))
         try:
-            r = swkern.align(qp, codes, starts[js], params, lengths=lens[js], kernel=kern)
+            r = swkern.align(qp, codes, starts[js], params, lengths=lens[js], table=table, kernel=kern)
         except Exception as chunk_exc:  # noqa: BLE001 -- a chunk's failure: each of its pairs alone says whose it is
             n_failed = 0
             for j in js.tolist():
                 one = np.array([j])
                 try:
-                    r1 = swkern.align(qp, codes, starts[one], params, lengths=lens[one], kernel=kern)
+                    r1 = swkern.align(qp, codes, starts[one], params, lengths=lens[one], table=table, kernel=kern)
                 except Exception as e:  # noqa: BLE001
                     n_failed += 1
                     failed(j, e, "code alignment")
@@ -395,11 +396,12 @@ def _align_chains(query, target, system, kernel, library, on_error) -> ChainAlig
     kern = kernel or swkern.load()
     lib = library or native.load()
     qp = _query_prep(query, kern)
+    table = swkern.query_table(qp, kern)                # S6 table, as score_chains builds it
     empty = np.zeros(0, np.int64)
     stage = "code alignment"
     try:
         codes, starts, lens = _layout([target])
-        r = swkern.align(qp, codes, starts, system.setting_chain.params(), lengths=lens, kernel=kern)
+        r = swkern.align(qp, codes, starts, system.setting_chain.params(), lengths=lens, table=table, kernel=kern)
         if r.skipped[0]:
             return ChainAlignment(np.nan, np.nan, 0, float("nan"), "skipped", empty, empty, (), (), None,
                                   np.zeros((0, 2), np.int32), SKIPPED_REASON)

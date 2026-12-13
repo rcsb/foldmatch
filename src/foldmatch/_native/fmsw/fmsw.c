@@ -1,5 +1,5 @@
 /*
- * fmsw.c -- FoldMatch native Smith-Waterman kernel (ABI 1, DP id fmsw/1). API, semantics and build: fmsw.h.
+ * fmsw.c -- FoldMatch native Smith-Waterman kernel (ABI 2, DP id fmsw/1). API, semantics and build: fmsw.h.
  *
  * Provenance. Derived from the research kernel embcomp/throughput/build/swkern.c (md5 438d5a9811153f61e66cee845f1ed037)
  * and its R = 2 driver embcomp/evalue/score/swmulti.c (md5 b12fbc2c03638659440b12282a4d8670), through the P0.4 spike
@@ -23,6 +23,10 @@
  *      with pack instructions (flags_store16) instead of __builtin_convertvector, which GCC 14 scalarises; on AVX2,
  *      rowcol_coef4 and interleave_strip move 8 columns / steps per instruction where elements are independent and
  *      feed the 4-lane row accumulators in the 4-lane order, and the staged rows are transposed step-major.
+ *  10. (P13, ABI 2) S6 is computed here: n16, a per-query table of nibble sums (fmsw_sim_table) and a fixed-order sum
+ *      of 16 table entries per cell (fmsw_sim_fill), replacing the caller's per-pair BLAS GEMM of item 2, whose bits
+ *      depended on the BLAS build and its thread count. fmsw_sim_ref evaluates the same definition without the table.
+ *      The AVX2 fill is the p13 prototype's (work/p13/n16/simtab.c, kind 4, table mode 0).
  * -0 results are canonicalised to +0 (S8).
  */
 #define _POSIX_C_SOURCE 200112L     /* posix_memalign under -std=c11 (swi_alloc) */
@@ -202,10 +206,17 @@ FMSW_API int fmsw_query_prep(const float *q, int n, float *qp)
 }
 
 /* ------------------------------------------------------------------------------------------------ */
-/* S6 test reference similarity: per cell, a float32 accumulator from +0 adds (bit ? qp_ik : -qp_ik)  */
-/* for k = 0..63 in order. The loops run k outside and j inside so that independent cells can share  */
-/* vector lanes; each cell's own sequence of additions is the fixed one above.                        */
+/* S6 similarity, n16 (definition: fmsw.h). Nibble p of residue j's code: byte p / 2, high half for  */
+/* even p, low half for odd p; it covers qp columns 4p..4p+3 (bit 3 - t of the nibble: column 4p + t). */
 /* ------------------------------------------------------------------------------------------------ */
+#define SIM_R 16                                     /* query rows per table slice */
+#define SIM_SLICE (16 * 16 * SIM_R)                  /* floats per slice: [16 positions][16 values][16 rows] */
+
+static inline int nib(const uint8_t *code, int p) { return (p & 1) ? (code[p >> 1] & 15) : (code[p >> 1] >> 4); }
+
+/* the reference: per cell a = t_0, then a += t_p for p = 1..15, with t_p the float32 sum from +0 of the 4 signed qp
+   terms of nibble p (t ascending), evaluated from qp and the code bytes; p runs outside j so that independent cells
+   can share vector lanes, each cell's own sequence of additions is the one above */
 FMSW_API int fmsw_sim_ref(const float *qp, int n, const uint8_t *codes, int m, float *sim)
 {
     if (n < 0 || m < 0 || n > FMSW_MAX_LEN || m > FMSW_MAX_LEN) return FMSW_ERR_ARGS;
@@ -214,13 +225,200 @@ FMSW_API int fmsw_sim_ref(const float *qp, int n, const uint8_t *codes, int m, f
     for (int i = 0; i < n; i++) {
         const float *qr = qp + (size_t)i * 64;
         float *s = sim + (size_t)i * (size_t)m;
-        for (int j = 0; j < m; j++) s[j] = 0.0f;
-        for (int k = 0; k < 64; k++) {
-            const float pos = qr[k], neg = -qr[k];
-            const int byte = k >> 3, shift = 7 - (k & 7);
-            for (int j = 0; j < m; j++) s[j] += ((codes[(size_t)j * 8 + byte] >> shift) & 1) ? pos : neg;
+        for (int p = 0; p < 16; p++) {
+            const float *q = qr + 4 * p;
+            for (int j = 0; j < m; j++) {
+                const int v = nib(codes + (size_t)j * 8, p);
+                float t = 0.0f;
+                for (int u = 0; u < 4; u++) t += ((v >> (3 - u)) & 1) ? q[u] : -q[u];
+                s[j] = p ? s[j] + t : t;
+            }
         }
     }
+    return FMSW_OK;
+}
+
+FMSW_API size_t fmsw_sim_table_floats(int n)
+{
+    if (n < 1 || n > FMSW_MAX_LEN) return 0;
+    return (size_t)((n + SIM_R - 1) / SIM_R) * SIM_SLICE;
+}
+
+FMSW_API int fmsw_sim_table(const float *qp, int n, float *tab, size_t tab_len)
+{
+    if (n < 1 || n > FMSW_MAX_LEN || !qp || !tab || ((uintptr_t)tab & 63u) != 0) return FMSW_ERR_ARGS;
+    if (tab_len < fmsw_sim_table_floats(n)) return FMSW_ERR_WORKSPACE;
+    /* rows are the inner loop, so the compiler can give the 16 rows of a slice vector lanes: entry (p, v) of row r
+       is +0, then + (bit 3 - t of v set ? +qp[r][4p + t] : -qp[r][4p + t]) for t = 0..3, the same additions in the
+       same order for every row; rows past n read +0 and are then written as +0 */
+    const int ns = (n + SIM_R - 1) / SIM_R;
+    float pos[4][SIM_R], neg[4][SIM_R];
+    for (int s = 0; s < ns; s++) {
+        const int rn = n - s * SIM_R < SIM_R ? n - s * SIM_R : SIM_R;
+        for (int p = 0; p < 16; p++) {
+            for (int r = 0; r < SIM_R; r++)
+                for (int t = 0; t < 4; t++) {
+                    const float x = r < rn ? qp[((size_t)s * SIM_R + (size_t)r) * 64 + 4 * (size_t)p + (size_t)t]
+                                           : 0.0f;
+                    pos[t][r] = x;
+                    neg[t][r] = -x;
+                }
+            for (int v = 0; v < 16; v++) {
+                const float *a0 = (v & 8) ? pos[0] : neg[0], *a1 = (v & 4) ? pos[1] : neg[1];
+                const float *a2 = (v & 2) ? pos[2] : neg[2], *a3 = (v & 1) ? pos[3] : neg[3];
+                float *e = tab + (((size_t)s * 16 + (size_t)p) * 16 + (size_t)v) * SIM_R;
+                for (int r = 0; r < SIM_R; r++) {
+                    float acc = 0.0f;
+                    acc += a0[r];
+                    acc += a1[r];
+                    acc += a2[r];
+                    acc += a3[r];
+                    e[r] = acc;
+                }
+                for (int r = rn; r < SIM_R; r++) e[r] = 0.0f;
+            }
+        }
+    }
+    return FMSW_OK;
+}
+
+FMSW_API size_t fmsw_sim_fill_ints(int64_t mmax) { return mmax > 0 ? (size_t)16 * (size_t)mmax : 0; }
+
+/* one pair: sim S [n, m] row-major (row stride ld); off: int32 [16 m], the byte offset in a slice of column j's
+   entry at nibble position p, off[16 j + p] = ((16 p + nib_p) * 16 floats) * 4, computed once per pair */
+static inline void sim_offsets(const uint8_t *codes, int m, int32_t *off)
+{
+    for (int j = 0; j < m; j++)
+        for (int b = 0; b < 8; b++) {
+            off[16 * (size_t)j + 2 * b] = ((2 * b) * 16 + (codes[8 * (size_t)j + b] >> 4)) * 64;
+            off[16 * (size_t)j + 2 * b + 1] = ((2 * b + 1) * 16 + (codes[8 * (size_t)j + b] & 15)) * 64;
+        }
+}
+
+#if VL == 8
+/* AVX2 (the prototype's fill): 16 rows x 8 columns per step as two 8-row vectors per column, then two 8 x 8
+   transposes into row-major stores */
+static inline void sim_tr8(__m256 *c)
+{
+    __m256 t0 = _mm256_unpacklo_ps(c[0], c[1]), t1 = _mm256_unpackhi_ps(c[0], c[1]);
+    __m256 t2 = _mm256_unpacklo_ps(c[2], c[3]), t3 = _mm256_unpackhi_ps(c[2], c[3]);
+    __m256 t4 = _mm256_unpacklo_ps(c[4], c[5]), t5 = _mm256_unpackhi_ps(c[4], c[5]);
+    __m256 t6 = _mm256_unpacklo_ps(c[6], c[7]), t7 = _mm256_unpackhi_ps(c[6], c[7]);
+    __m256 u0 = _mm256_shuffle_ps(t0, t2, 0x44), u1 = _mm256_shuffle_ps(t0, t2, 0xEE);
+    __m256 u2 = _mm256_shuffle_ps(t1, t3, 0x44), u3 = _mm256_shuffle_ps(t1, t3, 0xEE);
+    __m256 u4 = _mm256_shuffle_ps(t4, t6, 0x44), u5 = _mm256_shuffle_ps(t4, t6, 0xEE);
+    __m256 u6 = _mm256_shuffle_ps(t5, t7, 0x44), u7 = _mm256_shuffle_ps(t5, t7, 0xEE);
+    c[0] = _mm256_permute2f128_ps(u0, u4, 0x20); c[1] = _mm256_permute2f128_ps(u1, u5, 0x20);
+    c[2] = _mm256_permute2f128_ps(u2, u6, 0x20); c[3] = _mm256_permute2f128_ps(u3, u7, 0x20);
+    c[4] = _mm256_permute2f128_ps(u0, u4, 0x31); c[5] = _mm256_permute2f128_ps(u1, u5, 0x31);
+    c[6] = _mm256_permute2f128_ps(u2, u6, 0x31); c[7] = _mm256_permute2f128_ps(u3, u7, 0x31);
+}
+
+static inline void sim_store8(float *S, int64_t ld, const __m256 *rows, int nrow, int ncol)
+{
+    if (ncol == 8) {
+        for (int r = 0; r < nrow; r++) _mm256_storeu_ps(S + (int64_t)r * ld, rows[r]);
+    } else {
+        float tmp[8] __attribute__((aligned(32)));
+        for (int r = 0; r < nrow; r++) {
+            _mm256_store_ps(tmp, rows[r]);
+            for (int x = 0; x < ncol; x++) S[(int64_t)r * ld + x] = tmp[x];
+        }
+    }
+}
+
+static void sim_pair(const float *tab, int n, const uint8_t *codes, int m, float *S, int64_t ld, int32_t *off)
+{
+    sim_offsets(codes, m, off);
+    const int ns = (n + SIM_R - 1) / SIM_R;
+    for (int s = 0; s < ns; s++) {
+        const char *T = (const char *)(tab + (size_t)s * SIM_SLICE);
+        const int nrow = n - 16 * s < 16 ? n - 16 * s : 16;
+        float *Ss = S + (int64_t)(16 * s) * ld;
+        for (int j0 = 0; j0 < m; j0 += 8) {
+            const int ncol = m - j0 < 8 ? m - j0 : 8;
+            __m256 lo[8], hi[8];
+            for (int x = 0; x < 8; x++) {
+                const int32_t *o = off + 16 * (size_t)(j0 + (x < ncol ? x : 0));
+                __m256 a = _mm256_load_ps((const float *)(T + o[0]));
+                __m256 b = _mm256_load_ps((const float *)(T + o[0] + 32));
+                for (int p = 1; p < 16; p++) {
+                    a = _mm256_add_ps(a, _mm256_load_ps((const float *)(T + o[p])));
+                    b = _mm256_add_ps(b, _mm256_load_ps((const float *)(T + o[p] + 32)));
+                }
+                lo[x] = a; hi[x] = b;
+            }
+            sim_tr8(lo);
+            sim_store8(Ss + j0, ld, lo, nrow < 8 ? nrow : 8, ncol);
+            if (nrow > 8) { sim_tr8(hi); sim_store8(Ss + 8 * ld + j0, ld, hi, nrow - 8, ncol); }
+        }
+    }
+}
+#else
+/* sse2, neon, generic: 16 rows x 4 columns per step as four 4-row vectors per column, then four 4 x 4 transposes */
+static inline void sim_tr4(f4 *c)
+{
+    const f4 t0 = __builtin_shufflevector(c[0], c[1], 0, 4, 1, 5), t1 = __builtin_shufflevector(c[0], c[1], 2, 6, 3, 7);
+    const f4 t2 = __builtin_shufflevector(c[2], c[3], 0, 4, 1, 5), t3 = __builtin_shufflevector(c[2], c[3], 2, 6, 3, 7);
+    c[0] = __builtin_shufflevector(t0, t2, 0, 1, 4, 5); c[1] = __builtin_shufflevector(t0, t2, 2, 3, 6, 7);
+    c[2] = __builtin_shufflevector(t1, t3, 0, 1, 4, 5); c[3] = __builtin_shufflevector(t1, t3, 2, 3, 6, 7);
+}
+
+static void sim_pair(const float *tab, int n, const uint8_t *codes, int m, float *S, int64_t ld, int32_t *off)
+{
+    sim_offsets(codes, m, off);
+    const int ns = (n + SIM_R - 1) / SIM_R;
+    for (int s = 0; s < ns; s++) {
+        const char *T = (const char *)(tab + (size_t)s * SIM_SLICE);
+        const int nrow = n - 16 * s < 16 ? n - 16 * s : 16;
+        float *Ss = S + (int64_t)(16 * s) * ld;
+        for (int j0 = 0; j0 < m; j0 += 4) {
+            const int ncol = m - j0 < 4 ? m - j0 : 4;
+            f4 c[4][4];                              /* c[g][x]: rows 4g..4g+3 of column j0 + x */
+            for (int x = 0; x < 4; x++) {
+                const int32_t *o = off + 16 * (size_t)(j0 + (x < ncol ? x : 0));
+                const float *e = (const float *)(T + o[0]);
+                f4 a0 = ld4(e), a1 = ld4(e + 4), a2 = ld4(e + 8), a3 = ld4(e + 12);
+                for (int p = 1; p < 16; p++) {
+                    e = (const float *)(T + o[p]);
+                    a0 += ld4(e); a1 += ld4(e + 4); a2 += ld4(e + 8); a3 += ld4(e + 12);
+                }
+                c[0][x] = a0; c[1][x] = a1; c[2][x] = a2; c[3][x] = a3;
+            }
+            for (int g = 0; g < 4 && 4 * g < nrow; g++) {
+                sim_tr4(c[g]);                       /* c[g][r]: row 4g + r, columns j0..j0+3 */
+                const int nr = nrow - 4 * g < 4 ? nrow - 4 * g : 4;
+                float *Sg = Ss + (int64_t)(4 * g) * ld + j0;
+                if (ncol == 4) {
+                    for (int r = 0; r < nr; r++) st4(Sg + (int64_t)r * ld, c[g][r]);
+                } else {
+                    for (int r = 0; r < nr; r++)
+                        for (int x = 0; x < ncol; x++) Sg[(int64_t)r * ld + x] = c[g][r][x];
+                }
+            }
+        }
+    }
+}
+#endif
+
+FMSW_API int fmsw_sim_fill(const float *tab, int n, const uint8_t *codes, int64_t rows, const int64_t *starts,
+                           const int32_t *m, int K, float *sim, const int64_t *pair_off, int32_t *ows,
+                           size_t ows_len)
+{
+    if (n < 1 || n > FMSW_MAX_LEN || K < 0 || rows < 0) return FMSW_ERR_ARGS;
+    if (K == 0) return FMSW_OK;
+    if (!tab || !codes || !starts || !m || !sim || !pair_off || ((uintptr_t)tab & 63u) != 0) return FMSW_ERR_ARGS;
+    int64_t mmax = 0;
+    for (int k = 0; k < K; k++) {
+        if (m[k] < 0 || m[k] > FMSW_MAX_LEN || starts[k] < 0 || starts[k] > rows - m[k] || pair_off[k] < 0)
+            return FMSW_ERR_ARGS;
+        if (m[k] > 0 && ((uintptr_t)(sim + pair_off[k]) & 63u) != 0) return FMSW_ERR_ARGS;
+        if (m[k] > mmax) mmax = m[k];
+    }
+    if (mmax > 0 && (!ows || ows_len < fmsw_sim_fill_ints(mmax))) return FMSW_ERR_WORKSPACE;
+    for (int k = 0; k < K; k++)
+        if (m[k] > 0)
+            sim_pair(tab, n, codes + (size_t)starts[k] * 8, m[k], sim + pair_off[k], m[k], ows);
     return FMSW_OK;
 }
 

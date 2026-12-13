@@ -552,6 +552,8 @@ IMPLEMENTED = MappingProxyType({
     "query_dtype": "float16",
     "query_prep": "fp64_seq_k_asc",
     "query_prep_eps": 1e-12,
+    # the frozen v1 label: since fmsw ABI 2 the kernel computes this +-1 fp32 product as a fixed-order table sum
+    # (S6 n16), within the system's tolerance_s16_v1 contract
     "similarity": "pm1_fp32_blas_gemm_per_pair",
     "determinism": "tolerance_s16_v1",
     "normalisation": Normalisation(name="rowcol_z", std="population", eps=1e-08, degenerate_std_lt=1e-06),
