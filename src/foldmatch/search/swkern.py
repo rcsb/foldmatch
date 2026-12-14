@@ -396,32 +396,45 @@ def _require_sim_out(out: np.ndarray, n: int, m: int):
 class QueryTable:
     """S6 (n16): the table of one prepared query (:func:`query_table`), built once and passed as ``table=`` to every
     :func:`score_fwd_rev`, :func:`align` and :func:`similarity` call of that query. Its float32 entries depend only on
-    ``qp`` (the same bits from every ISA library). ``n * 1 KiB`` (16-row slices). It keeps its own copy of ``qp``: a
-    call refuses a table built for another ``qp`` (:meth:`require`). Build it with :func:`query_table` only: the
-    entries of a table made otherwise are not checked, only its size and alignment."""
-    __slots__ = ("qp", "tab")
+    ``qp`` (the same bits from every ISA library). ``n * 1 KiB`` (16-row slices). It keeps its own read-only copy of
+    ``qp`` (``table.qp``): a call refuses a table built for another ``qp`` (:meth:`require`). Pass ``table.qp`` as the
+    query of its calls: the check is then an identity test, where another array is compared bit for bit on every call
+    (a cost per call that shows in many small calls, such as assembly scoring's). Build it with :func:`query_table`
+    only: the entries of a table made otherwise are not checked, only its size and alignment."""
+    __slots__ = ("qp", "tab", "_checked")
 
     def __init__(self, qp: np.ndarray, tab: np.ndarray):
         self.qp, self.tab = qp, tab
+        self._checked = None                            # (tab, qp) whose buffer passed require's checks
+
+    def __reduce__(self):                               # a copy (copy, deepcopy, pickle) checks its buffer again
+        return QueryTable, (self.qp, self.tab)
 
     @property
     def n(self) -> int:
         return int(self.qp.shape[0])
 
     def require(self, qp: np.ndarray, kernel: Optional[Kernel] = None) -> "QueryTable":
-        """This table, after checking that it was built for ``qp`` (the same shape and bits; ValueError otherwise)
-        and that its buffer holds a table of ``n`` rows: float32, C-contiguous, at least ``fmsw_sim_table_floats(n)``
-        floats from a 64-byte boundary (``fmsw_sim_fill`` reads that many and cannot check)."""
-        if qp.shape != self.qp.shape or not np.array_equal(qp.view(np.uint32), self.qp.view(np.uint32)):
+        """This table, after checking that it was built for ``qp`` (the same shape and bits; ValueError otherwise;
+        ``table.qp`` itself passes without a compare) and that its buffer holds a table of ``n`` rows: float32,
+        C-contiguous, at least ``fmsw_sim_table_floats(n)`` floats from a 64-byte boundary (``fmsw_sim_fill`` reads
+        that many and cannot check). The buffer is checked once, and again only when ``tab`` or ``qp`` (its ``n``)
+        is replaced, and in a copy of the table."""
+        if qp is not self.qp and (qp.shape != self.qp.shape
+                                  or not np.array_equal(qp.view(np.uint32), self.qp.view(np.uint32))):
             raise ValueError(f"this similarity table was built for another query (n={self.n}): build one with "
                              f"query_table(qp) for the qp it is passed with (n={qp.shape[0]})")
-        tab, need = self.tab, (kernel or load()).lib.fmsw_sim_table_floats(self.n)
+        tab, done = self.tab, self._checked
+        if done is not None and done[0] is tab and done[1] is self.qp:
+            return self
+        need = (kernel or load()).lib.fmsw_sim_table_floats(self.n)
         if not isinstance(tab, np.ndarray) or tab.dtype != np.float32 or tab.ndim != 1 or not tab.flags.c_contiguous:
             raise TypeError("the table's buffer must be a C-contiguous float32 [floats] numpy array (query_table)")
         if tab.size < need or tab.ctypes.data % ALIGN_BYTES:
             raise ValueError(f"the table's buffer must hold at least {need} floats (n={self.n}) from a 64-byte "
                              f"boundary, got {tab.size} at offset {tab.ctypes.data % ALIGN_BYTES}: build it with "
                              f"query_table(qp)")
+        self._checked = (tab, self.qp)
         return self
 
     def __repr__(self):
@@ -430,7 +443,8 @@ class QueryTable:
 
 def query_table(qp: np.ndarray, kernel: Optional[Kernel] = None) -> QueryTable:
     """S6 (n16): the table of the prepared query ``qp`` (``fmsw_sim_table``), to build once per query and pass as
-    ``table=`` to its kernel calls (each call builds one otherwise)."""
+    ``table=`` to its kernel calls (each call builds one otherwise), with ``table.qp`` (a read-only copy of ``qp``,
+    the same bits) as their query."""
     qp = _require_qp(qp)
     k = kernel or load()
     n = qp.shape[0]

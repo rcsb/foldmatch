@@ -23,7 +23,7 @@ While the major version is `0`, breaking changes are released in a minor bump.
     8 columns per instruction, in the same order of operations as before.
     esm-codes and assembly scoring use the same kernel: esm-codes Stage 2 is
     1.07x faster; assembly search, whose time is mostly outside the
-    alignment, changes by under 1%.
+    alignment, is 1.03x faster.
   - After the alignment, the residue pairs, their CA coordinates and the
     bounded TM-score of every hit in a chunk come from one call into the
     `_fmstruct` library (`fmstruct_chain_pairs`) instead of a Python loop.
@@ -32,17 +32,20 @@ While the major version is `0`, breaking changes are released in a minor bump.
   aligns residue codes (chain structural search, assembly scoring and
   esm-codes) used one BLAS matrix product per pair for the code similarity.
   The kernel now builds a small table per query and sums 16 table entries per
-  cell, in a fixed order. Measured all against all, each benchmark's three
-  versions on the same nodes:
-  - Chain structural search (7,897 chains, one 64-core node): 1.34x faster
-    than with the changes above and 1.76x faster than 0.17.0, from 11.4 to
-    6.5 core-hours (1.85x for chains of 150-250 residues, 1.62x for chains
-    over 1,000).
-  - esm-codes Stage 2 (the 7,897 chains' sequences, 64 workers): 1.22x faster
-    than with the changes above and 1.31x faster than 0.17.0.
-  - Assembly search (4,516 assemblies, four nodes): 1.08x faster than 0.17.0,
-    from 43.0 to 39.9 core-hours; its alignment step is 1.28x faster, and the
-    rest of its time is unchanged.
+  cell, in a fixed order. Each benchmark's versions measured on the same
+  nodes:
+  - Chain structural search (7,897 chains all against all, one 64-core
+    node): 1.34x faster than with the changes above and 1.76x faster than
+    0.17.0, from 11.4 to 6.5 core-hours (1.85x for chains of 150-250
+    residues, 1.62x for chains over 1,000).
+  - esm-codes Stage 2 (the 7,897 chains' sequences all against all, 64
+    workers): 1.22x faster than with the changes above and 1.31x faster than
+    0.17.0.
+  - Assembly search (4,516 assemblies all against all, timed on one 64-core
+    node from a weighted sample of 112 queries): 1.10x faster than with the
+    changes above and 1.13x faster than 0.17.0, from 43.8 to 38.9
+    core-hours. Code alignment is about 40% of its time in 0.17.0;
+    superposition and refinement, most of the rest, are unchanged.
 
   Smith-Waterman scores change at rounding level (at most 2.6e-6 relative in
   the chain benchmark), and alignments can change at near-ties. In the chain

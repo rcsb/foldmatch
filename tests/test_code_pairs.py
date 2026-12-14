@@ -321,8 +321,9 @@ class InvarianceTest(_WorldCase):
         self.assertEqual(dict(got.paths), dict(self.ref.paths))
 
     def test_one_s6_table_for_the_panel_and_both_rounds(self):
-        """One ``query_table`` per call, passed to every kernel call of the panel and both rounds, over many chunks
-        (a lost ``table=`` would build one per chunk: the same bits, slower)."""
+        """One ``query_table`` per call, passed with its own ``qp`` to every kernel call of the panel and both rounds,
+        over many chunks (a lost ``table=`` would build one per chunk, another qp array would be compared bit for bit
+        per call: the same bits, slower)."""
         built, used = [], []
         real_table, real_score, real_align = swkern.query_table, swkern.score_fwd_rev, swkern.align
 
@@ -332,7 +333,7 @@ class InvarianceTest(_WorldCase):
 
         def kernel(real):
             def run(*a, **kw):
-                used.append((real.__name__, kw.get("table")))
+                used.append((real.__name__, kw.get("table"), a[0]))
                 return real(*a, **kw)
             return run
         with mock.patch.object(ca, "_API_TASK_CELLS", 1 << 12), mock.patch.object(swkern, "query_table", table), \
@@ -341,10 +342,10 @@ class InvarianceTest(_WorldCase):
             got = _api(self.qid, self.tids, self.emb, **self.kw)
         self.assertEqual(_signature({"q": got.hits}), _signature({"q": self.ref.hits}))
         self.assertEqual(len(built), 1)
-        names = [name for name, _ in used]
+        names = [name for name, _, _ in used]
         self.assertGreater(names.count("score_fwd_rev"), len(self.tids))  # the panel's chunks and round 1
         self.assertGreater(names.count("align"), 2)                        # round 2
-        self.assertTrue(all(t is built[0] for _, t in used))
+        self.assertTrue(all(t is built[0] and q is built[0].qp for _, t, q in used))
 
 
 # =====================================================================================================================

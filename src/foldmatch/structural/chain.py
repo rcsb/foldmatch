@@ -345,8 +345,8 @@ def _score_chains(query, targets, system, kernel, library, chunk, on_error) -> C
         if res is not None:
             qtm[j], ttm[j] = res.qtm, res.ttm
 
-    qp = _query_prep(query, kern)
-    table = swkern.query_table(qp, kern)                # S6 table: once per query, shared by every align call
+    table = swkern.query_table(_query_prep(query, kern), kern)   # S6 table: once per query, for every align call
+    qp = table.qp                                       # its read-only copy: each call's table check is an identity
     codes, starts, lens = _layout(targets)
     for c0 in range(0, n, chunk):
         js = np.arange(c0, min(n, c0 + chunk))
@@ -395,8 +395,8 @@ def _align_chains(query, target, system, kernel, library, on_error) -> ChainAlig
     from foldmatch.structural.failures import pair_failed
     kern = kernel or swkern.load()
     lib = library or native.load()
-    qp = _query_prep(query, kern)
-    table = swkern.query_table(qp, kern)                # S6 table, as score_chains builds it
+    table = swkern.query_table(_query_prep(query, kern), kern)   # S6 table and its qp, as score_chains uses them
+    qp = table.qp
     empty = np.zeros(0, np.int64)
     stage = "code alignment"
     try:

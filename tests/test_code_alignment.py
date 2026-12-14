@@ -375,9 +375,10 @@ class InvarianceTest(_WorldCase):
                     self.assertGreater(got_a[1]["round1_tasks"], self.ref_a[1]["round1_tasks"])
 
     def test_the_s6_table_is_built_once_per_task(self):
-        """Each round-1 and round-2 task builds one ``query_table`` and passes it to every kernel call it makes (a lost
-        ``table=`` would build one per call: the same bits, slower)."""
-        log = []                                        # ("task", None), ("table", t), ("kernel", table argument)
+        """Each round-1 and round-2 task builds one ``query_table`` and passes it, with its own ``qp``, to every kernel
+        call it makes (a lost ``table=`` would build one per call, another qp array would be compared bit for bit per
+        call: the same bits, slower)."""
+        log = []                                    # ("task", None), ("table", t), ("kernel", (table argument, qp))
         real = dict(r1=ca._round1_task, r2=ca._round2_task, table=swkern.query_table, score=swkern.score_fwd_rev,
                     align=swkern.align)
 
@@ -393,7 +394,7 @@ class InvarianceTest(_WorldCase):
 
         def kernel(name):
             def run(*a, **kw):
-                log.append(("kernel", kw.get("table")))
+                log.append(("kernel", (kw.get("table"), a[0])))
                 return real[name](*a, **kw)
             return run
         with mock.patch.object(ca, "_round1_task", task("r1")), mock.patch.object(ca, "_round2_task", task("r2")), \
@@ -410,7 +411,7 @@ class InvarianceTest(_WorldCase):
             tables = [t for kind, t in log[i0 + 1:i1] if kind == "table"]
             used = [t for kind, t in log[i0 + 1:i1] if kind == "kernel"]
             self.assertEqual(len(tables), 1)
-            self.assertTrue(used and all(t is tables[0] for t in used))
+            self.assertTrue(used and all(t is tables[0] and q is tables[0].qp for t, q in used))
 
     def test_serial_equals_spawn_pool_bit_for_bit(self):
         parent_env = tuple(os.environ.get(k) for k in ca._BLAS_THREAD_VARS)

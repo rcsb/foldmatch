@@ -409,10 +409,11 @@ class ChainFailureTest(unittest.TestCase):
 
     def test_the_s6_table_is_built_once_per_query(self):
         """One ``query_table`` per score_chains / align_chains call, passed to every ``align`` call (a failed chunk's
-        single-target retries included): a lost ``table=`` would build one per call, the same bits, slower."""
+        single-target retries included) with the table's own ``qp``: a lost ``table=`` would build one per call, and
+        another qp array would be compared bit for bit per call; the same bits, slower."""
         real_align, real_table = swkern.align, swkern.query_table
         bad = int(np.cumsum([0] + [len(t.codes) for t in self.three])[1])
-        built, used = [], []
+        built, used, qps = [], [], []
 
         def table(*a, **kw):
             built.append(real_table(*a, **kw))
@@ -420,6 +421,7 @@ class ChainFailureTest(unittest.TestCase):
 
         def align(qp, codes, st, params, **kw):
             used.append(kw.get("table"))
+            qps.append(qp)
             if bad in np.asarray(st).tolist():
                 raise RuntimeError("kernel failure")
             return real_align(qp, codes, st, params, **kw)
@@ -431,15 +433,18 @@ class ChainFailureTest(unittest.TestCase):
         self.assertEqual(len(built), 1)
         self.assertEqual(len(used), 4)                           # chunk [0, 1] fails, 0 and 1 alone, chunk [2]
         self.assertTrue(all(t is built[0] for t in used))
+        self.assertTrue(all(q is built[0].qp for q in qps))
         built.clear()
         used.clear()
+        qps.clear()
         with patch("foldmatch.search.swkern.query_table", side_effect=table), \
                 patch("foldmatch.search.swkern.align", side_effect=lambda *a, **kw: used.append(kw.get("table"))
-                      or real_align(*a, **kw)):
+                      or qps.append(a[0]) or real_align(*a, **kw)):
             align_chains(self.query, self.three[0], SYSTEM)
         self.assertEqual(len(built), 1)
         self.assertEqual(len(used), 1)
         self.assertIs(used[0], built[0])
+        self.assertIs(qps[0], built[0].qp)
 
     def test_raise_is_an_internal_error_not_a_refusal(self):
         with self._failing_align(2), self.assertRaises(PairScoringError) as cm:

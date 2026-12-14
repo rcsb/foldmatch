@@ -345,8 +345,8 @@ def _round1_task(task):
     tid, source, q_off, n, pairs = task
     st = _state()
     timer = _task_timer(st)
-    qp = _query_prep(st, q_off, n)
-    table = swkern.query_table(qp, st.kernel)            # S6 table: once per task
+    table = swkern.query_table(_query_prep(st, q_off, n), st.kernel)   # S6 table: once per task
+    qp = table.qp                                        # its read-only copy: each call's table check is an identity
     if timer is not None:
         timer.lap("prep")
     codes = st.panel_codes if source == _PANEL else st.codes
@@ -390,8 +390,8 @@ def _round2_task(task):
     tid, q_off, n, pairs, qseq, t_seqs, want = task
     st = _state()
     timer = _task_timer(st)
-    qp = _query_prep(st, q_off, n)
-    table = swkern.query_table(qp, st.kernel)            # S6 table: once per task
+    table = swkern.query_table(_query_prep(st, q_off, n), st.kernel)   # S6 table: once per task
+    qp = table.qp                                        # its read-only copy: each call's table check is an identity
     if timer is not None:
         timer.lap("prep")
     _aligned, outputs = _trace_rows(qp, st.codes, pairs, qseq, t_seqs, want, params=st.params,
@@ -2487,8 +2487,8 @@ def align_query_codes(
         # 7. the kernel work: the same leaves as fm-search's task functions, BLAS at one thread as in-process
         with _in_process_regime():
             workspace = swkern.Workspace()
-            qp = swkern.query_prep(query.encoding, kernel)
-            table = swkern.query_table(qp, kernel)            # S6 table: once for the call (panel, rounds 1 and 2)
+            table = swkern.query_table(swkern.query_prep(query.encoding, kernel), kernel)   # S6 table: once for the
+            qp = table.qp                                     # call (panel, rounds 1 and 2), and its read-only qp
             kw = dict(params=params, kernel=kernel, workspace=workspace, table=table, task_cells=task_cells,
                       max_pair_cells=max_pair_cells)
             if run_panel:
@@ -2558,9 +2558,9 @@ def panel_q90(query: CodeQuery, *, scoring_system) -> Optional[PanelQ90]:
         _check_panel_fits(len(query.encoding), panel[3], max_pair_cells)
         with _in_process_regime():
             workspace = swkern.Workspace()
-            qp = swkern.query_prep(query.encoding, kernel)
-            panel_f, panel_r = _api_panel_scores(qp, panel, params=spec.dp_params(), kernel=kernel,
-                                                 workspace=workspace, table=swkern.query_table(qp, kernel),
+            table = swkern.query_table(swkern.query_prep(query.encoding, kernel), kernel)
+            panel_f, panel_r = _api_panel_scores(table.qp, panel, params=spec.dp_params(), kernel=kernel,
+                                                 workspace=workspace, table=table,
                                                  task_cells=task_cells, max_pair_cells=max_pair_cells)
     return PanelQ90(_panel_q90(panel_f, panel_r, spec), query.encoding_sha256, provenance)
 

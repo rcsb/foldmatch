@@ -12,8 +12,11 @@
 
 numpy and the kernel only, so the kernel jobs and the sanitizer job run it on every ISA.
 """
+import copy
 import hashlib
+import pickle
 import unittest
+from unittest import mock
 
 import numpy as np
 import pytest
@@ -345,6 +348,42 @@ class QueryTableTest(unittest.TestCase):
         qp[0, 0] += np.float32(1.0)
         with self.assertRaisesRegex(ValueError, "built for another query"):
             swkern.score_fwd_rev(qp, codes, off, D, table=table, kernel=k)
+
+    def test_the_tables_own_qp_is_an_identity_check(self):
+        """``table.qp`` is a read-only copy with the same bits; passed as the query, it is accepted without the bit
+        compare. The buffer is checked once, and again when ``tab`` or ``qp`` is replaced and in a copy."""
+        rng = np.random.default_rng(10)
+        k = swkern.load()
+        qp = swkern.query_prep(rng.standard_normal((40, 64)).astype(np.float16), k)
+        table = swkern.query_table(qp, k)
+        self.assertIsNot(table.qp, qp)
+        self.assertTrue(np.array_equal(table.qp.view(np.uint32), qp.view(np.uint32)))
+        self.assertFalse(table.qp.flags.writeable or table.tab.flags.writeable)
+        with self.assertRaises(ValueError):
+            table.qp[0, 0] = 1.0
+        codes = _random_codes(rng, 50)
+        off = np.array([0, 20, 50], np.int64)
+        ref = swkern.align(qp, codes, off, D, kernel=k)
+        with mock.patch.object(np, "array_equal", side_effect=AssertionError("bit compare")):
+            got = swkern.align(table.qp, codes, off, D, table=table, kernel=k)
+            with self.assertRaisesRegex(AssertionError, "bit compare"):                 # another array: compared
+                swkern.align(qp, codes, off, D, table=table, kernel=k)
+        self.assertTrue(np.array_equal(_bits(ref.scores), _bits(got.scores)))
+        self.assertTrue(np.array_equal(ref.path, got.path) and np.array_equal(ref.ends, got.ends))
+        refuse = mock.Mock()                                    # a kernel whose buffer check refuses every table
+        refuse.lib.fmsw_sim_table_floats.return_value = 1 << 40
+        self.assertIs(table.require(table.qp, refuse), table)                           # checked: not again
+        for copied in (copy.copy(table), pickle.loads(pickle.dumps(table))):            # a copy: checked again
+            with self.assertRaisesRegex(ValueError, "at least"):
+                copied.require(copied.qp, refuse)
+        longer = swkern.query_prep(rng.standard_normal((80, 64)).astype(np.float16), k)
+        other = swkern.query_table(qp, k).require(qp, k)
+        other.qp = swkern.query_table(longer, k).qp                                     # qp replaced: checked again
+        with self.assertRaisesRegex(ValueError, "at least"):
+            swkern.align(other.qp, codes, off, D, table=other, kernel=k)
+        table.tab = swkern.query_table(qp[:16].copy(), k).tab                          # replaced: checked again
+        with self.assertRaisesRegex(ValueError, "at least"):
+            swkern.align(table.qp, codes, off, D, table=table, kernel=k)
 
     def test_a_table_whose_buffer_does_not_fit_its_query_is_refused(self):
         """``fmsw_sim_fill`` takes no table length: a hand-made QueryTable with a short, misaligned or non-float32

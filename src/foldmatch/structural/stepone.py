@@ -167,8 +167,9 @@ def sw_many(pq: PreparedQuery, i: int, target, js: Sequence[int], params, *, ker
     if len(q16) < 2 or np.all(q16.view(np.uint16) == q16.view(np.uint16)[0]):
         return [SwHit(NO_HIT, None, None, float("nan"))] * len(js)
     jj = np.asarray(js, np.int64)
-    r2 = swkern.align(pq.qp(i), target.codes_all, target.code_start[jj], params, lengths=target.code_len[jj],
-                      table=pq.table(i), kernel=kernel)
+    tab = pq.table(i)
+    r2 = swkern.align(tab.qp, target.codes_all, target.code_start[jj], params, lengths=target.code_len[jj],
+                      table=tab, kernel=kernel)
     ri_q = pq.record.ri[i]
     return [_hits_from(r2, k, ri_q, target.ri[j]) for k, j in enumerate(js)]
 

@@ -443,6 +443,21 @@ def test_query_prep_once_per_call(libs, system):
     assert spy.call_count == 1 and table.call_count == 1          # the S6 table is cached next to the prep
 
 
+def test_kernel_calls_pass_the_tables_own_qp(libs, system):
+    """Every step-1 and correspondence kernel call passes its table's own ``qp``: the table check is then an identity
+    test, where another qp array is compared bit for bit on every one of assembly scoring's many small calls."""
+    from foldmatch.search import swkern
+    q, t = _tmc_pair()
+    real, seen = swkern.align, []
+
+    def align(qp, *a, **kw):
+        seen.append(qp is kw["table"].qp)
+        return real(qp, *a, **kw)
+    with mock.patch.object(swkern, "align", align):
+        score_assemblies(q, [t, t, t], system)
+    assert seen and all(seen)
+
+
 # =====================================================================================================================
 # determinism, align
 # =====================================================================================================================
