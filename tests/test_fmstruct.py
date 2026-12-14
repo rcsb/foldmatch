@@ -10,9 +10,12 @@
 """
 import ctypes
 import hashlib
+import os
 import platform
 import re
+import shlex
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -70,6 +73,7 @@ def test_library_identity(lib):
     for name, version in native.KERNEL_VERSIONS.items():
         assert getattr(lib, name)() == version
     assert lib.e0_tm_out_size() == ctypes.sizeof(native.TmOut)
+    assert lib.lib.fmstruct_tm_out_size() == ctypes.sizeof(native.TmOut)       # fmstruct.c's copy of e0_tm_out
     with pytest.raises(AttributeError):
         lib.not_a_kernel
 
@@ -134,6 +138,23 @@ def test_abi_mismatch_is_refused(lib, monkeypatch):
     monkeypatch.setattr(native, "ABI", native.ABI + 1)
     with pytest.raises(native.FmstructError, match="ABI"):
         native.open_library()
+
+
+def test_another_abi_is_refused_whatever_it_exports(fmsw_libs, tmp_path):
+    """A library of another ABI (e.g. the previous one, left by a checkout updated without a rebuild: it lacks the
+    current exports) is refused for its ABI, before its exports are looked up."""
+    src = tmp_path / "old.c"
+    src.write_text(f"int fmstruct_abi(void) {{ return {native.ABI - 1}; }}\n")
+    out = tmp_path / _native.fmstruct_library_filename()
+    try:                                # current prebuilt libraries need no compiler (fmsw_libs); this test does
+        cc = build.find_compiler()
+    except build.NativeBuildError as e:
+        if os.environ.get("FOLDMATCH_REQUIRE_NATIVE") == "1":
+            pytest.fail(f"no C compiler: {e}")
+        pytest.skip(f"no C compiler: {e}")
+    subprocess.run([*shlex.split(cc), "-shared", "-fPIC", "-o", str(out), str(src)], check=True)
+    with pytest.raises(native.FmstructError, match=f"has ABI {native.ABI - 1}, this FoldMatch declares {native.ABI}"):
+        native.open_library([tmp_path], check_source=False)
 
 
 def test_kernel_version_mismatch_is_refused(lib, monkeypatch):

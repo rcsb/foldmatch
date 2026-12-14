@@ -339,10 +339,10 @@ def test_sdist_contents(sdist):
         required = ["pyproject.toml", "hatch_build.py", "README.md", "LICENSE.md", "PKG-INFO",
                     "src/foldmatch/_native/__init__.py", "src/foldmatch/_native/build.py", *kernel_sources,
                     "src/foldmatch/search/swkern.py", "src/foldmatch/search/swint.py", "tests/conftest.py",
-                    "tests/test_swkern.py", "tests/esm_codes_reference.py", "tests/test_swint.py",
-                    "tests/blosum62_reference.py", "tests/test_packaging.py", "src/foldmatch/structural/native.py",
-                    "src/foldmatch/_native/fmstruct/VENDORED.md", "tests/test_fmstruct.py", "tests/fmstruct_cases.py",
-                    "tests/data/fmstruct_goldens.npz"]
+                    "tests/test_swkern.py", "tests/test_swkern_n16.py", "tests/esm_codes_reference.py",
+                    "tests/test_swint.py", "tests/blosum62_reference.py", "tests/test_packaging.py",
+                    "src/foldmatch/structural/native.py", "src/foldmatch/_native/fmstruct/VENDORED.md",
+                    "tests/test_fmstruct.py", "tests/fmstruct_cases.py", "tests/data/fmstruct_goldens.npz"]
         # the assembly path's engine (the structural kernels' Python callers) and its goldens test (kernel CI jobs)
         required += [f"src/foldmatch/structural/{name}.py" for name in ("assembly", "outcome", "failures", "stepone",
                                                                          "cells", "mapper", "polish", "tmscore")]
@@ -406,9 +406,9 @@ def test_wheel_selftest_in_clean_venv(wheels, tmp_path):
         report = out["selftest"]
         assert report["dp_golden_sha256"] == DP_GOLDEN
         assert report["fmswi"]["golden_sha256"] == FMSWI_GOLDEN
-        assert report["s16_max_score_ratio"] <= 1.0
+        assert report["production_identical"] == 1000
         kernel = report["kernel"]
-        assert kernel["abi"] == 1 and kernel["source_sha256"] == TREE_SHA == out["source_sha256"]
+        assert kernel["abi"] == 2 and kernel["source_sha256"] == TREE_SHA == out["source_sha256"]
         assert Path(kernel["path"]).resolve().is_relative_to(py.parent.parent.resolve())
         assert "fmstruct_error" not in out, out.get("fmstruct_error")
         assert out["fmstruct"]["source_sha256"] == TREE_FMSTRUCT_SHA

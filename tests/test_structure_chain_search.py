@@ -66,11 +66,13 @@ def _parsed_chains():
 
 
 def _research_pair(query: ChainQuery, target: ChainTarget, lib):
-    """One pair as sw_score.py's one_query scores it: (qtm, ttm, n_pairs, sw), NaN for a skipped pair."""
+    """One pair as sw_score.py's one_query scores it: (qtm, ttm, n_pairs, sw), NaN for a skipped pair. In
+    score_chains' regime (BLAS at one thread); the S6 table sum uses no BLAS, so any thread count gives these bits."""
     kern = swkern.load()
     qp = swkern.query_prep(query.q16, kern)
-    r = swkern.align(qp, target.codes, np.array([0]), SYSTEM.setting_chain.params(),
-                     lengths=np.array([len(target.codes)]), kernel=kern)
+    with code_alignment._in_process_regime():
+        r = swkern.align(qp, target.codes, np.array([0]), SYSTEM.setting_chain.params(),
+                         lengths=np.array([len(target.codes)]), kernel=kern)
     if r.skipped[0]:
         return math.nan, math.nan, 0, math.nan
     path = np.asarray(r.path_of(0)).reshape(-1, 2)
@@ -207,8 +209,7 @@ class _BlasSpy:
         return _Limiter()
 
     def patches(self):
-        return [patch.object(code_alignment, "_limit_blas_threads", side_effect=self.limit),
-                patch.object(code_alignment, "_note_uncontrolled_blas")]
+        return [patch.object(code_alignment, "_limit_blas_threads", side_effect=self.limit)]
 
 
 def _entered(patches):
@@ -216,6 +217,18 @@ def _entered(patches):
     for p in patches:
         stack.enter_context(p)
     return stack
+
+
+def _per_pair(pred):
+    """Patch: the pairs whose target side satisfies ``pred`` are left by the native chunk stage
+    (``chain._score_pairs``) to the per-pair code (``chain._score``), as a pair the native stage cannot score is."""
+    real = chain_module._score_pairs
+
+    def score_pairs(query, sides, r, library):
+        qtm, ttm, n, code = real(query, sides, r, library)
+        code[[k for k, side in enumerate(sides) if pred(side)]] = 1
+        return qtm, ttm, n, code
+    return patch.object(chain_module, "_score_pairs", score_pairs)
 
 
 class RerankTest(unittest.TestCase):
@@ -394,6 +407,45 @@ class ChainFailureTest(unittest.TestCase):
             self.assertIn(f"code alignment of 3 target(s) of query {self.query.id} failed as one call (MemoryError: "
                           f"batch too big); each aligned alone", logs.output[0])
 
+    def test_the_s6_table_is_built_once_per_query(self):
+        """One ``query_table`` per score_chains / align_chains call, passed to every ``align`` call (a failed chunk's
+        single-target retries included) with the table's own ``qp``: a lost ``table=`` would build one per call, and
+        another qp array would be compared bit for bit per call; the same bits, slower."""
+        real_align, real_table = swkern.align, swkern.query_table
+        bad = int(np.cumsum([0] + [len(t.codes) for t in self.three])[1])
+        built, used, qps = [], [], []
+
+        def table(*a, **kw):
+            built.append(real_table(*a, **kw))
+            return built[-1]
+
+        def align(qp, codes, st, params, **kw):
+            used.append(kw.get("table"))
+            qps.append(qp)
+            if bad in np.asarray(st).tolist():
+                raise RuntimeError("kernel failure")
+            return real_align(qp, codes, st, params, **kw)
+        with patch("foldmatch.search.swkern.query_table", side_effect=table), \
+                patch("foldmatch.search.swkern.align", side_effect=align), \
+                self.assertLogs("foldmatch.structural", logging.WARNING):
+            got = score_chains(self.query, self.three, SYSTEM, chunk=2, on_error="warn")
+        self.assertEqual(got.status.tolist(), ["ok", "error", "ok"])
+        self.assertEqual(len(built), 1)
+        self.assertEqual(len(used), 4)                           # chunk [0, 1] fails, 0 and 1 alone, chunk [2]
+        self.assertTrue(all(t is built[0] for t in used))
+        self.assertTrue(all(q is built[0].qp for q in qps))
+        built.clear()
+        used.clear()
+        qps.clear()
+        with patch("foldmatch.search.swkern.query_table", side_effect=table), \
+                patch("foldmatch.search.swkern.align", side_effect=lambda *a, **kw: used.append(kw.get("table"))
+                      or qps.append(a[0]) or real_align(*a, **kw)):
+            align_chains(self.query, self.three[0], SYSTEM)
+        self.assertEqual(len(built), 1)
+        self.assertEqual(len(used), 1)
+        self.assertIs(used[0], built[0])
+        self.assertIs(qps[0], built[0].qp)
+
     def test_raise_is_an_internal_error_not_a_refusal(self):
         with self._failing_align(2), self.assertRaises(PairScoringError) as cm:
             score_chains(self.query, self.three, SYSTEM)
@@ -411,7 +463,7 @@ class ChainFailureTest(unittest.TestCase):
             if target is bad:
                 raise FloatingPointError("bad pair")
             return real(query, target, path, library)
-        with patch.object(chain_module, "_score", side_effect=score):
+        with _per_pair(lambda side: side is bad), patch.object(chain_module, "_score", side_effect=score):
             with self.assertRaises(PairScoringError) as cm:
                 score_chains(self.query, self.three, SYSTEM)
             self.assertEqual(cm.exception.stage, "TM-score")
@@ -424,7 +476,10 @@ class ChainFailureTest(unittest.TestCase):
         self.assertTrue(all("in TM-score" in line for line in logs.output))
 
     def test_keyboard_interrupt_propagates(self):
-        with patch.object(chain_module, "_score", side_effect=KeyboardInterrupt):
+        with patch.object(chain_module, "_score_pairs", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                score_chains(self.query, self.three, SYSTEM, on_error="warn")
+        with _per_pair(lambda side: True), patch.object(chain_module, "_score", side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):
                 score_chains(self.query, self.three, SYSTEM, on_error="warn")
 
@@ -446,12 +501,17 @@ class ChainFailureTest(unittest.TestCase):
 
     def test_blas_one_thread_inside_the_scorers_and_restored(self):
         spy = _BlasSpy()
-        real = chain_module._score
+        real, real_pairs = chain_module._score, chain_module._score_pairs
 
         def score(*args):
             spy.seen.append(spy.threads)
             return real(*args)
-        with _entered(spy.patches()), patch.object(chain_module, "_score", side_effect=score):
+
+        def score_pairs(*args):
+            spy.seen.append(spy.threads)
+            return real_pairs(*args)
+        with _entered(spy.patches()), patch.object(chain_module, "_score", side_effect=score), \
+                patch.object(chain_module, "_score_pairs", side_effect=score_pairs):
             score_chains(self.query, self.three, SYSTEM)
             align_chains(self.query, self.three[0], SYSTEM)
             self.assertEqual(spy.threads, 8)
@@ -460,7 +520,7 @@ class ChainFailureTest(unittest.TestCase):
             with patch("foldmatch.structural.search.ChainTarget") as ct:
                 ct.from_records.side_effect = lambda i, r: next(t for t in self.three if t.id == i)
                 rerank_chains({"q": self.query}, {"q": ([t.id for t in self.three], [0.1] * 3)}, store, SYSTEM)
-        self.assertEqual(spy.seen, [1] * 7)
+        self.assertEqual(spy.seen, [1] * 3)          # score_chains' chunk, align_chains' pair, rerank's chunk
         self.assertEqual(spy.threads, 8)
         self.assertEqual(code_alignment._REGIME_USERS, 0)
 

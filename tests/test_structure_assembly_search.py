@@ -120,8 +120,7 @@ class _BlasSpy:
         return _Limiter()
 
     def patches(self):
-        return [patch.object(code_alignment, "_limit_blas_threads", side_effect=self.limit),
-                patch.object(code_alignment, "_note_uncontrolled_blas")]
+        return [patch.object(code_alignment, "_limit_blas_threads", side_effect=self.limit)]
 
 
 class _Fixture(unittest.TestCase):

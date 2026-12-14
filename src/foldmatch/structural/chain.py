@@ -14,6 +14,12 @@ Per query, as the research scorer does it (``single_allvsall/code/sw_score.py``,
 A pair the kernel skips (its similarity matrix exceeds :data:`foldmatch.search.swkern.DEFAULT_MAX_PAIR_CELLS`) has no
 score (NaN). A side of several chain records (:meth:`ChainSide.from_records`) is their rows in order, as the research
 scorer joined the chains of one file.
+
+Steps 2-4 run natively, one call per chunk (:func:`_score_pairs`: fmstruct's ``fmstruct_chain_pairs``, the same
+``e1b_tm_score`` call as :func:`~foldmatch.structural.tmscore.tm_score_bounded`'s, bit for bit). A pair it does not
+score (a side not in :class:`ChainSide`'s documented layout, a row or CA index numpy would refuse, a kernel status
+such as non-finite coordinates) is scored by the per-pair code (:func:`_score`), so its result, or its failure, is
+that code's.
 """
 from __future__ import annotations
 
@@ -184,6 +190,63 @@ def _score(query: ChainSide, target: ChainSide, path: np.ndarray, library) -> Tu
     return n, tm_score_bounded(query.ca[qi], target.ca[ti], query.n_ca, target.n_ca, library=library), (qr, tr)
 
 
+_I64, _F64 = np.dtype(np.int64), np.dtype(np.float64)
+
+
+def _side_view(side: ChainSide) -> Optional[Tuple[int, int, int, int]]:
+    """``(row_ca address, rows, ca address, CA count)`` of a side in :class:`ChainSide`'s documented layout (``row_ca``
+    int64 ``[L]``, ``ca`` float64 ``[n_ca, 3]``, both C-contiguous; what its constructors make), else None."""
+    rc, ca = side.row_ca, side.ca
+    if (isinstance(rc, np.ndarray) and isinstance(ca, np.ndarray) and rc.dtype == _I64 and ca.dtype == _F64
+            and rc.ndim == 1 and ca.ndim == 2 and ca.shape[1] == 3 and rc.flags.c_contiguous
+            and ca.flags.c_contiguous):
+        return rc.ctypes.data, rc.shape[0], ca.ctypes.data, ca.shape[0]
+    return None
+
+
+def _score_pairs(query: ChainSide, sides: Sequence[ChainSide], r, library
+                 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Steps 2-4 for the pairs of one code-alignment chunk (``r``: :class:`foldmatch.search.swkern.AlignResult` of
+    ``query`` against ``sides``) in one native call (``fmstruct_chain_pairs``): per pair ``(qtm, ttm, n_aligned,
+    code)``. ``code`` 0: scored, the values :func:`_score` gives (``e1b_tm_score`` with
+    :func:`~foldmatch.structural.tmscore.tm_score_bounded`'s arguments on the same pairs); otherwise the pair's
+    values are unset and the caller scores it: skipped by the kernel, a side not in the documented layout
+    (:func:`_side_view`), a row or CA index :func:`_pairs`' indexing refuses, or the TM kernel's status."""
+    from foldmatch.structural import tmscore
+    K = len(sides)
+    qtm, ttm = np.zeros(K), np.zeros(K)
+    n_aligned = np.zeros(K, np.int64)
+    code = np.ones(K, np.int32)
+    qv = _side_view(query)
+    path, off, skipped = r.path, r.path_off, r.skipped
+    if (qv is None or not K or not isinstance(path, np.ndarray) or path.dtype != np.int32 or path.ndim != 2
+            or path.shape[1] != 2 or not path.flags.c_contiguous or not isinstance(off, np.ndarray)
+            or off.dtype != _I64 or off.shape != (K + 1,) or not off.flags.c_contiguous
+            or np.shape(skipped) != (K,)):
+        return qtm, ttm, n_aligned, code
+    views = [_side_view(s) for s in sides]
+    todo = ~np.asarray(skipped, bool) & np.fromiter((v is not None for v in views), bool, K)
+    if not todo.any():
+        return qtm, ttm, n_aligned, code
+    tab = np.zeros((K, 4), np.int64)
+    for k in np.flatnonzero(todo).tolist():
+        tab[k] = views[k]
+    lens = np.diff(off)[todo]
+    cap = max(1, int(lens.max()))
+    x, y = np.empty((cap, 3)), np.empty((cap, 3))
+    mask = np.empty(cap, np.uint8)
+    todo8 = todo.astype(np.uint8)
+    D, I64, I32, UC = native._D, native._I64, native._I32, native._UC
+    rc = library.fmstruct_chain_pairs(
+        path.ctypes.data_as(I32), path.shape[0], off.ctypes.data_as(I64), K, todo8.ctypes.data_as(UC),
+        query.row_ca.ctypes.data_as(I64), qv[1], query.ca.ctypes.data_as(D), qv[3], tab.ctypes.data_as(I64),
+        MIN_PAIRS, tmscore.N_IT, tmscore._WANT_US, x.ctypes.data_as(D), y.ctypes.data_as(D), mask.ctypes.data_as(UC),
+        cap, qtm.ctypes.data_as(D), ttm.ctypes.data_as(D), n_aligned.ctypes.data_as(I64), code.ctypes.data_as(I32))
+    if rc != 0:
+        raise native.FmstructError(f"fmstruct_chain_pairs failed with status {rc}")
+    return qtm, ttm, n_aligned, code
+
+
 def _layout(targets: Sequence[ChainTarget]):
     lens = np.array([len(t.codes) for t in targets], np.int64)
     starts = np.zeros(len(targets), np.int64)
@@ -282,18 +345,19 @@ def _score_chains(query, targets, system, kernel, library, chunk, on_error) -> C
         if res is not None:
             qtm[j], ttm[j] = res.qtm, res.ttm
 
-    qp = _query_prep(query, kern)
+    table = swkern.query_table(_query_prep(query, kern), kern)   # S6 table: once per query, for every align call
+    qp = table.qp                                       # its read-only copy: each call's table check is an identity
     codes, starts, lens = _layout(targets)
     for c0 in range(0, n, chunk):
         js = np.arange(c0, min(n, c0 + chunk))
         try:
-            r = swkern.align(qp, codes, starts[js], params, lengths=lens[js], kernel=kern)
+            r = swkern.align(qp, codes, starts[js], params, lengths=lens[js], table=table, kernel=kern)
         except Exception as chunk_exc:  # noqa: BLE001 -- a chunk's failure: each of its pairs alone says whose it is
             n_failed = 0
             for j in js.tolist():
                 one = np.array([j])
                 try:
-                    r1 = swkern.align(qp, codes, starts[one], params, lengths=lens[one], kernel=kern)
+                    r1 = swkern.align(qp, codes, starts[one], params, lengths=lens[one], table=table, kernel=kern)
                 except Exception as e:  # noqa: BLE001
                     n_failed += 1
                     failed(j, e, "code alignment")
@@ -304,8 +368,13 @@ def _score_chains(query, targets, system, kernel, library, chunk, on_error) -> C
                                f"failed as one call ({type(chunk_exc).__name__}: {chunk_exc}); each aligned alone")
                 logger.debug("structural Stage 2: traceback of the failed chunk", exc_info=chunk_exc)
             continue
-        for k, j in enumerate(js.tolist()):
-            scored(j, r, k)
+        cq, ct, cn, code = _score_pairs(query.side, [targets[j].side for j in js.tolist()], r, lib)
+        ok = code == 0
+        if ok.any():
+            jo = js[ok]
+            qtm[jo], ttm[jo], n_aligned[jo], sw[jo] = cq[ok], ct[ok], cn[ok], r.scores[ok]
+        for k in np.flatnonzero(~ok).tolist():                    # skipped, and the pairs left to the per-pair code
+            scored(int(js[k]), r, k)
     return ChainScores(qtm, ttm, n_aligned, sw, status, tuple(reason))
 
 
@@ -326,12 +395,13 @@ def _align_chains(query, target, system, kernel, library, on_error) -> ChainAlig
     from foldmatch.structural.failures import pair_failed
     kern = kernel or swkern.load()
     lib = library or native.load()
-    qp = _query_prep(query, kern)
+    table = swkern.query_table(_query_prep(query, kern), kern)   # S6 table and its qp, as score_chains uses them
+    qp = table.qp
     empty = np.zeros(0, np.int64)
     stage = "code alignment"
     try:
         codes, starts, lens = _layout([target])
-        r = swkern.align(qp, codes, starts, system.setting_chain.params(), lengths=lens, kernel=kern)
+        r = swkern.align(qp, codes, starts, system.setting_chain.params(), lengths=lens, table=table, kernel=kern)
         if r.skipped[0]:
             return ChainAlignment(np.nan, np.nan, 0, float("nan"), "skipped", empty, empty, (), (), None,
                                   np.zeros((0, 2), np.int32), SKIPPED_REASON)

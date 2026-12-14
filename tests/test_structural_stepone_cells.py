@@ -366,7 +366,7 @@ def test_sw_many_guard_and_call(kern):
     for i in (1, 2):
         hits = stepone.sw_many(pq, i, t, [0, 1], S14, kernel=kern)
         assert [h.status for h in hits] == ["no_hit", "no_hit"] and all(math.isnan(h.S) for h in hits)
-        assert pq._qp[i] is None                          # no query prep for a guarded chain
+        assert pq._qp[i] is None and pq._table[i] is None  # no query prep (or S6 table) for a guarded chain
     with mock.patch.object(swkern, "align", wraps=swkern.align) as spy:
         hits = stepone.sw_many(pq, 0, t, [1, 0], S14, kernel=kern)
     with mock.patch.object(swkern, "align", return_value=_align_result([[[0, 0]]], [3.0], [False])) as fake:
@@ -374,9 +374,9 @@ def test_sw_many_guard_and_call(kern):
     assert fake.call_count == 1 and h3.status == "hit" and h3.S == 3.0
     assert spy.call_count == 1
     args, kw = spy.call_args_list[0]
-    assert set(kw) == {"lengths", "kernel"}                # module defaults for max_pair_cells / block_floats
+    assert set(kw) == {"lengths", "kernel", "table"}       # module defaults for max_pair_cells / block_floats
     assert args[1] is t.codes_all and args[2].tolist() == [40, 0] and kw["lengths"].tolist() == [30, 40]
-    assert args[3] is S14 and kw["kernel"] is kern
+    assert args[3] is S14 and kw["kernel"] is kern and kw["table"] is pq.table(0)     # the chain's cached S6 table
     assert hits[1].status == "hit" and hits[1].qi.tolist() == list(range(40)) == hits[1].ti.tolist()
     assert pq._qp[0] is not None and pq._qp[3] is not None
 

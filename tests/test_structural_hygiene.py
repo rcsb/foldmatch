@@ -6,9 +6,9 @@
 * H2: while a pair is scored, inside a stage (patched to record ``threadpoolctl.threadpool_info()``), the scorer's
   one-thread regime is entered and numpy's BLAS runs at one thread; both are as before once scoring returns. Assembly
   path (:func:`~foldmatch.structural.assembly.score_assemblies`, stage ``stepone.step_one``) and chain path
-  (:func:`~foldmatch.structural.chain.score_chains`, stage ``chain._score``). Only numpy's BLAS is asserted: scipy's
-  own OpenBLAS escapes the limit and the engine never calls it (cKDTree uses no BLAS). Where threadpoolctl cannot see
-  numpy's BLAS (Apple Accelerate) the BLAS half skips; the regime half runs everywhere.
+  (:func:`~foldmatch.structural.chain.score_chains`, stage ``chain._score_pairs``). Only numpy's BLAS is asserted:
+  scipy's own OpenBLAS escapes the limit and the engine never calls it (cKDTree uses no BLAS). Where threadpoolctl
+  cannot see numpy's BLAS (Apple Accelerate) the BLAS half skips; the regime half runs everywhere.
 * H3: an AST scan of ``src/foldmatch/structural``: no ``id(...)`` calls, no ``signal`` use, no writes to
   ``os.environ`` (or ``os.putenv``/``unsetenv``), no ``sys.path`` writes, no subprocess or ``os.system``-like call
   (no runtime compiler), no module-level ``threadpoolctl`` import.
@@ -237,7 +237,7 @@ def assembly_scored(assembly_records, system):
 def chain_scored(chain_pairs, system):
     from foldmatch.structural import chain
     query, targets = chain_pairs
-    return _scored(chain, "_score", lambda: chain.score_chains(query, targets, system))
+    return _scored(chain, "_score_pairs", lambda: chain.score_chains(query, targets, system))
 
 
 def test_h2_assembly_scoring_runs_in_the_regime(assembly_scored):
