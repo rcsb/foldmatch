@@ -23,8 +23,8 @@ BLOSUM62 is ``alignment.align_candidates`` with the CLI defaults on the same tar
 
 Modes (each writes ``--out`` JSON and prints a summary):
   kernel        P3 gate: kernel-level fwd+rev vs the research production path (unchanged from P3).
-  components    1 core: per-stage split of the worker work, ns per DP cell: query prep, similarity (decode +
-                per-pair GEMM), rowcol z, DP (score only, S_f + S_r), DP with traceback flags, traceback (the probe
+  components    1 core: per-stage split of the worker work, ns per DP cell: query prep, similarity (the S6
+                table and its fill), rowcol z, DP (score only, S_f + S_r), DP with traceback flags, traceback (the probe
                 library ``fmsw_probe.c``: the shipped kernel source compiled with the shipped flags plus clocks;
                 checked bit for bit against the shipped library), path metrics and CIGAR (parent).
   grid          1 core, Lq x K grid: Stage 2 at max_evalue 1e-3 and inf (the panel on, default fields), the panel
@@ -611,7 +611,7 @@ class Probe:
 
 def components_mode(a) -> dict:
     """1 core: the worker's stages for one query x K candidates, timed block by block exactly as swkern runs them
-    (same blocks, same per-pair GEMMs), with the kernel call replaced by the probe."""
+    (same blocks, same S6 fill from one table per round), with the kernel call replaced by the probe."""
     sk = _swkern()
     from foldmatch.search import code_alignment as ca
     cs = ChainSet(a.chains, a.chain_seqs)
@@ -646,9 +646,12 @@ def components_mode(a) -> dict:
             sc2 = np.full(len(lens), np.nan, np.float32)
             ends = np.zeros((len(lens), 2), np.int32)
             paths, poffs = [], []
+            t0 = time.perf_counter()
+            tab_ = sk.query_table(qp_, kern)
+            t["sim"] += time.perf_counter() - t0
             for k0, k1 in blocks:
                 t0 = time.perf_counter()
-                b = sk._Block(kern, ws, qp_, codes, starts, lens, k0, k1, False)
+                b = sk._Block(kern, ws, qp_, codes, starts, lens, k0, k1, False, tab_)
                 t["sim"] += time.perf_counter() - t0
                 mmax = int(b.m.max())
                 kw = ws.kernel_floats(kern.ws_floats(Lq, mmax))
@@ -1198,7 +1201,7 @@ class Replay:
 def replay_mode(a) -> dict:
     """The captured real-pipeline Stage 2 for each ``--workers``: a cold profiled call (fresh pool), a warm profiled
     call, ``--rounds`` profile-off calls (wall, output signature: equal to the CLI's when the capture's machine has
-    the same BLAS and CPU kernel), the same at ``--max-evalue`` inf when ``--also-inf``; BLOSUM62 on the same
+    the same kernel), the same at ``--max-evalue`` inf when ``--also-inf``; BLOSUM62 on the same
     candidates with ``--blosum-workers``."""
     from foldmatch.search import code_alignment as ca
     rp = Replay(a.capture, a.db_dir, a.lq_range, a.max_candidates)

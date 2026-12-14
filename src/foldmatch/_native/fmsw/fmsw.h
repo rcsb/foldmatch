@@ -1,16 +1,25 @@
 /*
  * fmsw.h -- FoldMatch native Smith-Waterman kernel for the ESM3 residue-code Stage-2 scoring (system esm-codes-v1).
  *
- * ABI 1, DP id "fmsw/1". Normative method: docs/esm-codes-method.md (S5 query prep, S6 similarity, S7 rowcol z,
+ * ABI 2, DP id "fmsw/1". Normative method: docs/esm-codes-method.md (S5 query prep, S6 similarity, S7 rowcol z,
  * S8 Smith-Waterman setting D, S9 forward / reversed-view scores, S16 tolerance contract).
  *
  * ------------------------------------------------------------------------------------------------------------------
  * What the kernel computes (per pair: query of n rows x target of m residues)
  *   query prep (S5)   qp_i = fp32( fp64(q_i) / (8 sqrt(sum_{k=0..63} fp64(q_ik)^2)) ), k ascending in float64;
  *                     qp_i = 0 when the norm is < 1e-12; NaN / Inf in q -> status 2.
- *   similarity (S6)   NOT computed here in production: the caller passes per-pair fp32 matrices sim = qp @ D^T
- *                     (one BLAS GEMM per pair, D = 2 bit - 1). fmsw_sim_ref() is the fixed-order test reference
- *                     (float32 accumulator from +0, adding bit_jk ? qp_ik : -qp_ik for k = 0..63 ascending).
+ *   similarity (S6)   n16, a fixed-order table sum (fmsw_sim_table, then fmsw_sim_fill per block of pairs). A
+ *                     residue code is 8 bytes, bit k = codes[8 j + k / 8] >> (7 - k % 8) & 1 (packbits MSB-first),
+ *                     D = 2 bit - 1. Nibble p = 0..15 of a code is the high (p = 2b) or low (p = 2b + 1) half of
+ *                     byte b (code[b] >> 4, code[b] & 15) and covers qp columns 4p..4p+3, its bit 3 - t column
+ *                     4p + t. Per query row i:
+ *                       T_i[p][v] = float32 accumulator from +0, adding (bit 3 - t of v ? qp_i,4p+t : -qp_i,4p+t)
+ *                                   for t = 0..3 ascending;
+ *                       sim_ij    = T_i[0][nib_0(j)], then += T_i[p][nib_p(j)] for p = 1..15 ascending (float32).
+ *                     Each cell is that fixed sequence of float32 additions on every build (vectors only run several
+ *                     rows or columns at once), so the similarity has the same bits on every ISA, compiler and
+ *                     machine. fmsw_sim_ref() evaluates the same definition directly from qp and the code bytes (no
+ *                     table): the test reference, equal to the production fill bit for bit.
  *   rowcol z (S7)     z_ij = 0.5 ((s_ij - mu_i) / (sd_i + 1e-8) + (s_ij - nu_j) / (tau_j + 1e-8)), population std,
  *                     applied as the affine map z_ij - offset = s_ij (a_i + b_j) - (c_i + d_j). Row and column sums
  *                     are float32 in a FIXED 4-lane order on every ISA (lane l accumulates columns j = l mod 4 of a
@@ -33,22 +42,34 @@
  *   forward / reverse S_f = SW(z(sim)); S_r = SW(z(simr)) with simr[i, :] = sim[n-1-i, :] read through a
  *   (S9)              row-reversed VIEW of the same per-pair matrix (base = last row, row stride -m); z is recomputed
  *                     on the view in its own row order. No reversed copy is made.
+ *   determinism (S16) S5-S9 above are fixed sequences of float operations, so every build gives the same bits for the
+ *                     same q and codes, whatever the BLAS, the thread counts or the CPU; the S16 tolerances bound
+ *                     only the difference to recomputations with other arithmetic (the research float64 oracle).
  *
  * Implementation: anti-diagonal strips of 16 rows (4-lane vectors on SSE2 / NEON / generic, 8-lane on AVX2; the DP is
- * element-wise, so the lane width does not change any value). Given the same similarity, every build (sse2, avx2,
- * neon, generic; GCC or Clang) returns bit-identical scores, end cells and paths (one DP golden hash).
+ * element-wise, so the lane width does not change any value). AVX2 builds also run the z statistics and the staging 8
+ * columns at a time, with every float operation of the 4-lane order above. Every build (sse2, avx2, neon, generic;
+ * GCC or Clang) returns bit-identical similarities, scores, end cells and paths (one DP golden hash).
+ * The S6 fill runs 16 query rows per table slice (16 KB: [16 nibble positions][16 values][16 rows]) and, per pair,
+ * the 16 table offsets of every target column once; AVX2 sums 8 columns x 16 rows per step and transposes 8 x 8
+ * blocks, the other builds 4 columns x 16 rows and 4 x 4 blocks, into the row-major [n, m] matrix.
  *
  * ------------------------------------------------------------------------------------------------------------------
  * Similarity buffer layout (fmsw_score_fwd_rev, fmsw_align)
  *   sim is a float32 base pointer; pair k is the C-contiguous matrix [n, m[k]] (row stride m[k]) starting at the
  *   float offset pair_off[k] >= 0. Every pair matrix must start on a 64-byte boundary (status 2 otherwise): the S6
- *   GEMM output layout is fixed, and the kernel refuses buffers that break it. m[k] == 0 gives an empty alignment.
+ *   output layout (fmsw_sim_fill) is fixed, and the kernel refuses buffers that break it. m[k] == 0 gives an empty
+ *   alignment.
  *
  * Workspace
  *   ws    float32, at least fmsw_ws_floats(n, mmax) floats (mmax = max_k m[k]); no alignment requirement.
  *   flags uint8, at least fmsw_flag_bytes(n, mmax) bytes (traceback only).
  *   path  int32 [2 * path_cap]: path_cap counts (i, j) entries; pair k needs at most n + m[k].
  *   Undersized buffers return status 1 before anything is written for that pair.
+ *
+ * S6 buffers (fmsw_sim_table, fmsw_sim_fill)
+ *   tab   float32, fmsw_sim_table_floats(n) floats, starting on a 64-byte boundary (status 2 otherwise).
+ *   ows   int32, at least fmsw_sim_fill_ints(mmax) entries (the per-column table offsets of one pair).
  *
  * Status codes: 0 ok, 1 workspace / buffer too small, 2 bad arguments.
  *
@@ -60,7 +81,7 @@
  *               neon: FMAX: NaN if either operand is NaN; max(+0, -0) = +0.
  *   With finite similarities and go > 0, ge > 0 no NaN can arise, and the builds differ at most in the sign of a zero
  *   intermediate, which never changes a comparison, a flag, a later sum or a returned score (-0 is canonicalised).
- *   NaN in sim is not detected (the caller's S6 GEMM of finite inputs cannot produce one); NaN / Inf in q is (S5).
+ *   NaN in sim is not detected (the S6 sums of finite inputs cannot produce one); NaN / Inf in q is (S5).
  *   All builds use -ffp-contract=off -fno-fast-math: no FMA contraction, no reassociation.
  *
  * Build (see foldmatch/_native/build.py): cc -O3 -std=c11 -fPIC -shared -ffp-contract=off -fno-fast-math
@@ -79,7 +100,7 @@ extern "C" {
 
 #define FMSW_API __attribute__((visibility("default")))
 
-#define FMSW_ABI_VERSION 1
+#define FMSW_ABI_VERSION 2
 #define FMSW_DP_ID "fmsw/1"
 
 #define FMSW_OK 0
@@ -101,9 +122,25 @@ FMSW_API int fmsw_cpu_has_avx2(void);                /* x86: CPUID AVX2 + OS YMM
 /* S5: q [n, 64] float32 (exact fp32 of fp16) -> qp [n, 64]; status 2 on NaN / Inf (rows before it are written) */
 FMSW_API int fmsw_query_prep(const float *q, int n, float *qp);
 
-/* S6 test reference (NOT used in production): sim [n, m] contiguous, codes uint8 [m, 8] packbits MSB-first
-   (bit k of residue j = codes[8 j + k / 8] >> (7 - k % 8) & 1) */
+/* S6 test reference (NOT used in production): the n16 definition evaluated directly from qp and the code bytes, no
+   table; sim [n, m] contiguous, codes uint8 [m, 8] packbits MSB-first. Equal to fmsw_sim_fill bit for bit. */
 FMSW_API int fmsw_sim_ref(const float *qp, int n, const uint8_t *codes, int m, float *sim);
+
+/* S6 (n16): the query's table T [ceil(n / 16)][16][16][16] floats (slice, nibble position, value, row; rows >= n are
+   0). tab: fmsw_sim_table_floats(n) floats on a 64-byte boundary. Status 1 if tab_len is short, 2 on bad
+   arguments (n < 1, NULL, misaligned tab). */
+FMSW_API size_t fmsw_sim_table_floats(int n);
+FMSW_API int fmsw_sim_table(const float *qp, int n, float *tab, size_t tab_len);
+
+/* S6 (n16) for K pairs, from the table of fmsw_sim_table(qp, n): pair k (target code rows starts[k] ..
+   starts[k] + m[k] - 1 of codes, uint8 [rows, 8]) is written as the C-contiguous [n, m[k]] matrix at sim + pair_off[k]
+   (64-byte boundary, as fmsw_score_fwd_rev / fmsw_align read it); m[k] == 0 writes nothing. ows: int32 workspace of
+   at least fmsw_sim_fill_ints(max m[k]) entries. Every argument is checked before anything is written: status 2 on
+   bad arguments (a pair outside codes, a misaligned pair or table), 1 if ows is short. */
+FMSW_API size_t fmsw_sim_fill_ints(int64_t mmax);
+FMSW_API int fmsw_sim_fill(const float *tab, int n, const uint8_t *codes, int64_t rows, const int64_t *starts,
+                           const int32_t *m, int K, float *sim, const int64_t *pair_off, int32_t *ows,
+                           size_t ows_len);
 
 /* S9 score-only S_f (forward) and S_r (row-reversed view) for K pairs */
 FMSW_API int fmsw_score_fwd_rev(const float *sim, int n, const int64_t *pair_off, const int32_t *m, int K,

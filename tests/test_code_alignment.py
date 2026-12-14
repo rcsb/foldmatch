@@ -374,6 +374,45 @@ class InvarianceTest(_WorldCase):
                 if "task_cells" in kwargs:
                     self.assertGreater(got_a[1]["round1_tasks"], self.ref_a[1]["round1_tasks"])
 
+    def test_the_s6_table_is_built_once_per_task(self):
+        """Each round-1 and round-2 task builds one ``query_table`` and passes it, with its own ``qp``, to every kernel
+        call it makes (a lost ``table=`` would build one per call, another qp array would be compared bit for bit per
+        call: the same bits, slower)."""
+        log = []                                    # ("task", None), ("table", t), ("kernel", (table argument, qp))
+        real = dict(r1=ca._round1_task, r2=ca._round2_task, table=swkern.query_table, score=swkern.score_fwd_rev,
+                    align=swkern.align)
+
+        def task(kind):
+            def run(t):
+                log.append(("task", None))
+                return real[kind](t)
+            return run
+
+        def table(*a, **kw):
+            log.append(("table", real["table"](*a, **kw)))
+            return log[-1][1]
+
+        def kernel(name):
+            def run(*a, **kw):
+                log.append(("kernel", (kw.get("table"), a[0])))
+                return real[name](*a, **kw)
+            return run
+        with mock.patch.object(ca, "_round1_task", task("r1")), mock.patch.object(ca, "_round2_task", task("r2")), \
+                mock.patch.object(swkern, "query_table", table), \
+                mock.patch.object(swkern, "score_fwd_rev", kernel("score")), \
+                mock.patch.object(swkern, "align", kernel("align")):
+            got = self._run(self.workload_a, task_cells=1 << 12)
+        self._same(self.ref_a, got)
+        starts = [i for i, (kind, _) in enumerate(log) if kind == "task"]
+        self.assertEqual(starts[0], 0)
+        self.assertEqual(len(starts), got[1]["round1_tasks"] + got[1]["round2_tasks"])
+        self.assertGreater(got[1]["round2_tasks"], 1)
+        for i0, i1 in zip(starts, starts[1:] + [len(log)]):
+            tables = [t for kind, t in log[i0 + 1:i1] if kind == "table"]
+            used = [t for kind, t in log[i0 + 1:i1] if kind == "kernel"]
+            self.assertEqual(len(tables), 1)
+            self.assertTrue(used and all(t is tables[0] and q is tables[0].qp for t, q in used))
+
     def test_serial_equals_spawn_pool_bit_for_bit(self):
         parent_env = tuple(os.environ.get(k) for k in ca._BLAS_THREAD_VARS)
         with ca.CodeAlignmentPool(3) as pool:
@@ -732,6 +771,13 @@ class PathMetricsTest(unittest.TestCase):
 
 @pytest.mark.usefixtures("fmsw_libs")
 class HitFieldsTest(_WorldCase):
+
+    def test_evalue_is_libm_exp_of_ln_e(self):
+        # metrics.evalue is math.exp(log_evalue) exactly, as the printed E-value; beyond the float range it is inf
+        for x in (-1000.0, -745.5, -708.0, -1.5, 0.0, math.log(12.7), 12.99803135925401, 709.0, 709.78):
+            self.assertEqual(ca._evalue(x), math.exp(x), x)
+        for x in (709.79, 750.0, 3000.5):
+            self.assertEqual(ca._evalue(x), math.inf, x)
 
     def test_fields_strings_and_identity_on_f1(self):
         world = self.f1_world()
@@ -1151,11 +1197,6 @@ class InProcessBlasLimitTest(unittest.TestCase):
     its thread count again afterwards. With the faiss-cpu 1.15.1 wheel's OpenMP OpenBLAS, threadpoolctl's restore alone
     set FAISS's (and torch's) count to OpenBLAS's stale one (NERSC job 60321459: FAISS at 7 came back at 128)."""
 
-    def setUp(self):
-        noted = mock.patch.object(ca, "_note_uncontrolled_blas")
-        noted.start()
-        self.addCleanup(noted.stop)
-
     def test_the_openmp_count_comes_back(self):
         runtime = _Runtime(8)
         with mock.patch.dict(sys.modules, {"threadpoolctl": _fake_threadpoolctl(runtime, blas_reports=128)}):
@@ -1178,7 +1219,6 @@ class InProcessBlasLimitTest(unittest.TestCase):
             self.assertEqual(ca._openmp_thread_counts(), [])
             with ca._blas_one_thread_here():
                 pass
-        ca._note_uncontrolled_blas.assert_not_called()
 
     def test_the_real_pools_are_as_before(self):
         """Unmocked, on this platform: every pool threadpoolctl lists has its thread count of before after the block

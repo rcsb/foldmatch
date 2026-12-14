@@ -1,28 +1,31 @@
-"""ctypes wrapper of the native Smith-Waterman kernel ``fmsw`` (ABI 1, DP id ``fmsw/1``) for esm-codes Stage 2.
+"""ctypes wrapper of the native Smith-Waterman kernel ``fmsw`` (ABI 2, DP id ``fmsw/1``) for esm-codes Stage 2.
 
-numpy + ctypes only: this module never imports torch (S6: the similarity is an fp32 numpy GEMM on the CPU, never
-torch, never a GPU, never TF32 / autocast). Method: ``docs/esm-codes-method.md`` (S5-S9, S16).
+numpy + ctypes only: this module never imports torch (the similarity is computed in the kernel library on the CPU,
+never torch, never a GPU). Method: ``docs/esm-codes-method.md`` (S5-S9, S16).
 
 Pipeline for one query against K candidates (codes: uint8 [rows, 8], packbits MSB-first)::
 
     qp = query_prep(q16)                                   # S5, fixed order in C (float64 norm)
-    res = score_fwd_rev(qp, codes, offsets, params)        # round 1: S_f, S_r (score only)
-    aln = align(qp, codes, offsets, params)                # round 2: forward traceback (survivors)
+    table = query_table(qp)                                # S6 n16 table, once per query (optional)
+    res = score_fwd_rev(qp, codes, offsets, params, table=table)   # round 1: S_f, S_r (score only)
+    aln = align(qp, codes, offsets, params, table=table)           # round 2: forward traceback (survivors)
 
-Each candidate's similarity is its own GEMM ``numpy.matmul(qp, D_t.T, out=buf)`` (S6) into a 64-byte-aligned,
-C-contiguous ``[n, m_t]`` slice of a block buffer, so its bits depend only on the pair and the BLAS build, never on
-the blocking, the candidate order or the round. ``S_r`` reads the same matrix through a row-reversed view (S9).
-With the fixed-order reference similarity (``reference_sim=True``, ``fmsw_sim_ref``) the whole chain from q fp16 is
-bit-identical on every build: that is the DP golden hash checked by :func:`selftest` and the tests.
+S6 is n16, a fixed-order table sum (definition: ``fmsw.h``). With ``D = 2 bit - 1``, each residue code's 64 bits
+are 16 nibbles; the query's table (:func:`query_table`, ``fmsw_sim_table``) holds, per query row i, nibble position
+p and nibble value v, the float32 sum from +0 of the 4 signed qp terms of that nibble, and the fill
+(``fmsw_sim_fill``) sums the 16 entries of each cell in the order p = 0..15. Each candidate's ``[n, m_t]`` matrix
+goes to a 64-byte-aligned, C-contiguous slice of a block buffer. S16: a pair's similarity bits, and so its scores
+and path, depend only on the pair: never on the blocking, the candidate order, the round, the thread counts, the ISA
+library, the compiler or the machine. ``S_r`` reads the same matrix through a row-reversed view (S9). The reference
+similarity (``reference_sim=True``, ``fmsw_sim_ref``: the same definition evaluated without the table) gives the
+same bits; the DP golden hash checked by :func:`selftest` and the tests runs through it.
 
 Dispatch (:func:`load`): x86_64 loads ``_fmsw_sse2`` and switches to ``_fmsw_avx2`` when ``fmsw_cpu_has_avx2()``;
 arm64 loads ``_fmsw_neon``; anything else ``_fmsw_generic``. ``FOLDMATCH_SW_ISA`` overrides the choice and is
-validated (``avx2`` on a CPU without AVX2 is refused rather than left to SIGILL). The library must report ABI 1 and
+validated (``avx2`` on a CPU without AVX2 is refused rather than left to SIGILL). The library must report ABI 2 and
 the source sha256 of the installed kernel source (a stale developer build is refused).
 
-BLAS threads: multi-core speed comes from the Stage-2 worker pool; workers keep BLAS single-threaded
-(``OMP/OPENBLAS/MKL/VECLIB_*_NUM_THREADS=1``), which keeps reruns bit-identical (S16). Any thread count stays
-within S16.
+Threads: multi-core speed comes from the Stage-2 worker pool; each kernel call runs on one thread.
 """
 from __future__ import annotations
 
@@ -44,7 +47,7 @@ from foldmatch import _native
 
 logger = logging.getLogger(__name__)
 
-ABI_VERSION = 1
+ABI_VERSION = 2
 DP_ID = "fmsw/1"
 ISA_ENV = "FOLDMATCH_SW_ISA"
 DEFAULT_BLOCK_FLOATS = 1 << 17          # 512 KB of similarity per block (P0.4 sweep; tuned in P7)
@@ -120,6 +123,14 @@ class Kernel:
         lib.fmsw_query_prep.argtypes = [_vp, C.c_int, _vp]
         lib.fmsw_sim_ref.restype = C.c_int
         lib.fmsw_sim_ref.argtypes = [_vp, C.c_int, _vp, C.c_int, _vp]
+        lib.fmsw_sim_table_floats.restype = C.c_size_t
+        lib.fmsw_sim_table_floats.argtypes = [C.c_int]
+        lib.fmsw_sim_table.restype = C.c_int
+        lib.fmsw_sim_table.argtypes = [_vp, C.c_int, _vp, C.c_size_t]
+        lib.fmsw_sim_fill_ints.restype = C.c_size_t
+        lib.fmsw_sim_fill_ints.argtypes = [C.c_int64]
+        lib.fmsw_sim_fill.restype = C.c_int
+        lib.fmsw_sim_fill.argtypes = [_vp, C.c_int, _vp, C.c_int64, _vp, _vp, C.c_int, _vp, _vp, _vp, C.c_size_t]
         lib.fmsw_score_fwd_rev.restype = C.c_int
         lib.fmsw_score_fwd_rev.argtypes = [_vp, C.c_int, _vp, _vp, C.c_int, C.c_float, C.c_float, C.c_float,
                                            _vp, _vp, _vp, C.c_size_t]
@@ -153,6 +164,9 @@ class Kernel:
 
     def flag_bytes(self, n: int, mmax: int) -> int:
         return int(self.lib.fmsw_flag_bytes(int(n), int(mmax)))
+
+    def sim_fill_ints(self, mmax: int) -> int:
+        return int(self.lib.fmsw_sim_fill_ints(int(mmax)))
 
     def __repr__(self):
         return f"Kernel(isa={self.isa!r}, path={str(self.path)!r})"
@@ -253,7 +267,7 @@ class Workspace:
         self._ws = np.empty(0, np.float32)
         self._flags = np.empty(0, np.uint8)
         self._sim = aligned_empty(0)
-        self._dec = np.empty(0, np.float32)
+        self._off = np.empty(0, np.int32)
         self._path = np.empty(0, np.int32)
         self._poff = np.empty(0, np.int64)
 
@@ -274,11 +288,12 @@ class Workspace:
             self._sim = aligned_empty(max(int(n_floats), _ALIGN_FLOATS))
         return self._sim
 
-    def decoded(self, rows: int) -> np.ndarray:
-        """C-contiguous float32 [rows, 64] view of the decode buffer."""
-        if self._dec.size < rows * DIM:
-            self._dec = np.empty(int(rows) * DIM, np.float32)
-        return self._dec[:rows * DIM].reshape(rows, DIM)
+    def fill_offsets(self, need: int) -> np.ndarray:
+        """int32 buffer of at least ``need`` values (the S6 fill's per-column table offsets of one pair)."""
+        need = max(int(need), 1)
+        if self._off.size < need:
+            self._off = np.empty(need, np.int32)
+        return self._off
 
     def path_entries(self, entries: int) -> np.ndarray:
         """int32 buffer of at least ``2 x entries`` values (the traceback's (i, j) path entries)."""
@@ -294,7 +309,7 @@ class Workspace:
         return self._poff
 
     def nbytes(self) -> int:
-        return int(self._ws.nbytes + self._flags.nbytes + self._sim.nbytes + self._dec.nbytes + self._path.nbytes
+        return int(self._ws.nbytes + self._flags.nbytes + self._sim.nbytes + self._off.nbytes + self._path.nbytes
                    + self._poff.nbytes)
 
     def release(self, keep_bytes: int = 0) -> bool:
@@ -340,7 +355,7 @@ def _require_qp(qp: np.ndarray) -> np.ndarray:
     if not isinstance(qp, np.ndarray) or qp.dtype != np.float32 or qp.ndim != 2 or qp.shape[1] != DIM:
         raise TypeError(f"qp must be a float32 [n, {DIM}] numpy array (query_prep output)")
     if not qp.flags.c_contiguous:
-        raise ValueError("qp must be C-contiguous (S6 operand layout)")
+        raise ValueError("qp must be C-contiguous (the kernel reads it row-major)")
     if qp.shape[0] < 1:
         raise ValueError("empty query")
     return qp
@@ -378,21 +393,101 @@ def _require_sim_out(out: np.ndarray, n: int, m: int):
         raise ValueError("similarity output must start on a 64-byte boundary (S6)")
 
 
-def similarity(qp: np.ndarray, codes_t: np.ndarray, out: np.ndarray, *,
-               decoded: Optional[np.ndarray] = None) -> np.ndarray:
-    """S6 for one pair: ``out = numpy.matmul(qp, D_t.T)`` as one fp32 GEMM (``D_t.T`` a transposed view, never
-    materialised) into a 64-byte-aligned, C-contiguous [n, m] buffer. Never torch, never a GPU."""
+class QueryTable:
+    """S6 (n16): the table of one prepared query (:func:`query_table`), built once and passed as ``table=`` to every
+    :func:`score_fwd_rev`, :func:`align` and :func:`similarity` call of that query. Its float32 entries depend only on
+    ``qp`` (the same bits from every ISA library). ``n * 1 KiB`` (16-row slices). It keeps its own read-only copy of
+    ``qp`` (``table.qp``): a call refuses a table built for another ``qp`` (:meth:`require`). Pass ``table.qp`` as the
+    query of its calls: the check is then an identity test, where another array is compared bit for bit on every call
+    (a cost per call that shows in many small calls, such as assembly scoring's). Build it with :func:`query_table`
+    only: the entries of a table made otherwise are not checked, only its size and alignment."""
+    __slots__ = ("qp", "tab", "_checked")
+
+    def __init__(self, qp: np.ndarray, tab: np.ndarray):
+        self.qp, self.tab = qp, tab
+        self._checked = None                            # (tab, qp) whose buffer passed require's checks
+
+    def __reduce__(self):                               # a copy (copy, deepcopy, pickle) checks its buffer again
+        return QueryTable, (self.qp, self.tab)
+
+    @property
+    def n(self) -> int:
+        return int(self.qp.shape[0])
+
+    def require(self, qp: np.ndarray, kernel: Optional[Kernel] = None) -> "QueryTable":
+        """This table, after checking that it was built for ``qp`` (the same shape and bits; ValueError otherwise;
+        ``table.qp`` itself passes without a compare) and that its buffer holds a table of ``n`` rows: float32,
+        C-contiguous, at least ``fmsw_sim_table_floats(n)`` floats from a 64-byte boundary (``fmsw_sim_fill`` reads
+        that many and cannot check). The buffer is checked once, and again only when ``tab`` or ``qp`` (its ``n``)
+        is replaced, and in a copy of the table."""
+        if qp is not self.qp and (qp.shape != self.qp.shape
+                                  or not np.array_equal(qp.view(np.uint32), self.qp.view(np.uint32))):
+            raise ValueError(f"this similarity table was built for another query (n={self.n}): build one with "
+                             f"query_table(qp) for the qp it is passed with (n={qp.shape[0]})")
+        tab, done = self.tab, self._checked
+        if done is not None and done[0] is tab and done[1] is self.qp:
+            return self
+        need = (kernel or load()).lib.fmsw_sim_table_floats(self.n)
+        if not isinstance(tab, np.ndarray) or tab.dtype != np.float32 or tab.ndim != 1 or not tab.flags.c_contiguous:
+            raise TypeError("the table's buffer must be a C-contiguous float32 [floats] numpy array (query_table)")
+        if tab.size < need or tab.ctypes.data % ALIGN_BYTES:
+            raise ValueError(f"the table's buffer must hold at least {need} floats (n={self.n}) from a 64-byte "
+                             f"boundary, got {tab.size} at offset {tab.ctypes.data % ALIGN_BYTES}: build it with "
+                             f"query_table(qp)")
+        self._checked = (tab, self.qp)
+        return self
+
+    def __repr__(self):
+        return f"QueryTable(n={self.n})"
+
+
+def query_table(qp: np.ndarray, kernel: Optional[Kernel] = None) -> QueryTable:
+    """S6 (n16): the table of the prepared query ``qp`` (``fmsw_sim_table``), to build once per query and pass as
+    ``table=`` to its kernel calls (each call builds one otherwise), with ``table.qp`` (a read-only copy of ``qp``,
+    the same bits) as their query."""
+    qp = _require_qp(qp)
+    k = kernel or load()
+    n = qp.shape[0]
+    tab = aligned_empty(k.lib.fmsw_sim_table_floats(n))
+    _check_status(k.lib.fmsw_sim_table(qp.ctypes.data, n, tab.ctypes.data, tab.size), "fmsw_sim_table")
+    own = qp.copy()
+    own.setflags(write=False)
+    tab.setflags(write=False)
+    return QueryTable(own, tab)
+
+
+def _table_for(qp: np.ndarray, table: Optional[QueryTable], kernel: Kernel) -> QueryTable:
+    if table is None:
+        return query_table(qp, kernel)
+    if not isinstance(table, QueryTable):
+        raise TypeError(f"table must be a QueryTable (query_table(qp)) or None, got {type(table).__name__}")
+    return table.require(qp, kernel)
+
+
+def similarity(qp: np.ndarray, codes_t: np.ndarray, out: np.ndarray, *, table: Optional[QueryTable] = None,
+               kernel: Optional[Kernel] = None) -> np.ndarray:
+    """S6 for one pair, as the production calls compute it (``fmsw_sim_fill`` from the query's table, built for the
+    call when ``table`` is None) into a 64-byte-aligned, C-contiguous [n, m] buffer. Equal to :func:`sim_ref` bit for
+    bit. Never torch, never a GPU."""
     _require_qp(qp)
-    D = decode_codes(codes_t, out=decoded)
-    _require_sim_out(out, qp.shape[0], D.shape[0])
-    if D.shape[0]:
-        np.matmul(qp, D.T, out=out)
+    codes_t = np.ascontiguousarray(_as_codes(codes_t))
+    n, m = qp.shape[0], len(codes_t)
+    _require_sim_out(out, n, m)
+    k = kernel or load()
+    t = _table_for(qp, table, k)
+    if m:
+        ows = np.empty(k.sim_fill_ints(m), np.int32)
+        starts, ms, po = np.zeros(1, np.int64), np.array([m], np.int32), np.zeros(1, np.int64)
+        _check_status(k.lib.fmsw_sim_fill(t.tab.ctypes.data, n, codes_t.ctypes.data, m, starts.ctypes.data,
+                                          ms.ctypes.data, 1, out.ctypes.data, po.ctypes.data, ows.ctypes.data,
+                                          ows.size), "fmsw_sim_fill")
     return out
 
 
 def sim_ref(qp: np.ndarray, codes_t: np.ndarray, out: Optional[np.ndarray] = None,
             kernel: Optional[Kernel] = None) -> np.ndarray:
-    """The fixed-order test reference similarity ``fmsw_sim_ref`` (golden hash only; not the production S6)."""
+    """The test reference similarity ``fmsw_sim_ref``: the S6 definition evaluated directly from qp and the code
+    bytes, without the table (the DP golden hash; equal to :func:`similarity` bit for bit)."""
     _require_qp(qp)
     codes_t = np.ascontiguousarray(_as_codes(codes_t))
     n, m = qp.shape[0], len(codes_t)
@@ -435,9 +530,9 @@ def _note_skipped(count: int, n: int, max_pair_cells: int):
 
 
 def _candidates(codes, offsets, lengths) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """(codes, starts int64 [K], lengths int64 [K]). ``offsets`` is either K + 1 boundaries (candidate k =
-    codes[offsets[k]:offsets[k+1]]) or, with ``lengths``, K start rows."""
-    codes = _as_codes(codes)
+    """(codes C-contiguous, starts int64 [K], lengths int64 [K]). ``offsets`` is either K + 1 boundaries (candidate
+    k = codes[offsets[k]:offsets[k+1]]) or, with ``lengths``, K start rows."""
+    codes = np.ascontiguousarray(_as_codes(codes))
     off = np.asarray(offsets, dtype=np.int64).ravel()
     if lengths is None:
         if off.size < 1:
@@ -481,80 +576,42 @@ class _Layout:
     """Every block of one :func:`score_fwd_rev` / :func:`align` call, laid out once per call (vectorised) instead of
     block by block: the blocks of :func:`plan_blocks`; per pair its float offset from its block's start
     (``pair_off`` int64 [K]: the 64-byte-padded [n, m] matrices of a block one after another, exactly the layout of
-    :class:`_Block`) and its length as int32 (``m32``); per block its buffer size (``floats``), its decoded rows
-    (``rows``) and whether its targets are consecutive rows of the codes (``contiguous``); ``mmax`` the longest
-    scored pair. Python lists of the per-pair values save numpy scalar access in the per-pair loops."""
-    __slots__ = ("blocks", "pair_off", "m32", "floats", "rows", "contiguous", "mmax", "starts_l", "lens_l", "off_l")
+    :class:`_Block`), its first code row (``starts`` int64 [K]) and its length as int32 (``m32``); per block its
+    buffer size (``floats``); ``mmax`` the longest scored pair. Block ``b``'s pairs are its arguments of
+    ``fmsw_sim_fill`` and of the DP call, as pointer offsets into these arrays."""
+    __slots__ = ("blocks", "pair_off", "starts", "m32", "floats", "mmax")
 
     def __init__(self, n: int, starts: np.ndarray, lens: np.ndarray, skipped: np.ndarray, block_floats: int):
         K = len(lens)
         self.blocks = plan_blocks(n, lens.tolist(), skipped.tolist(), block_floats)
         self.m32 = lens.astype(np.int32)
-        self.starts_l, self.lens_l = starts.tolist(), lens.tolist()
+        self.starts = np.ascontiguousarray(starts, np.int64)
         if not self.blocks:
             self.pair_off = np.zeros(K, np.int64)
-            self.floats = self.rows = self.contiguous = []
-            self.off_l, self.mmax = self.pair_off.tolist(), 0
+            self.floats, self.mmax = [], 0
             return
         padded = -(-(n * lens) // _ALIGN_FLOATS) * _ALIGN_FLOATS
         csum = np.zeros(K + 1, np.int64)
         np.cumsum(padded, out=csum[1:])
-        rsum = np.zeros(K + 1, np.int64)
-        np.cumsum(lens, out=rsum[1:])
         b0 = np.fromiter((b[0] for b in self.blocks), np.int64, len(self.blocks))
         b1 = np.fromiter((b[1] for b in self.blocks), np.int64, len(self.blocks))
         first = np.zeros(K, np.int64)                  # each pair's block start (blocks are increasing ranges)
         first[b0] = b0
         np.maximum.accumulate(first, out=first)
         self.pair_off = csum[:-1] - csum[first]        # (skipped pairs belong to no block; their value is unused)
-        self.off_l = self.pair_off.tolist()
         self.floats = (csum[b1] - csum[b0]).tolist()
-        self.rows = (rsum[b1] - rsum[b0]).tolist()
-        breaks = np.zeros(K, np.int64)
-        if K > 1:
-            np.cumsum(starts[1:] != starts[:-1] + lens[:-1], out=breaks[1:])
-        self.contiguous = (breaks[b1 - 1] == breaks[b0]).tolist()
         self.mmax = int(lens[~skipped].max())
 
 
-def _fill_block(layout: _Layout, b: int, qp: np.ndarray, codes: np.ndarray, D: np.ndarray, D3: np.ndarray,
-                sim: np.ndarray) -> None:
-    """Block ``b`` of ``layout``: its targets decoded into ``D`` (``D3`` the [rows, 8, 8] view of the same buffer)
-    and each pair's similarity as its own fp32 GEMM (S6) into ``sim`` at the pair's offset -- the same decode, the
-    same GEMM operands and the same output layout as :class:`_Block`."""
-    k0, k1 = layout.blocks[b]
-    n = qp.shape[0]
-    starts_l, lens_l, off_l = layout.starts_l, layout.lens_l, layout.off_l
-    r = 0
-    if layout.contiguous[b]:
-        rows = layout.rows[b]
-        if rows:
-            s0 = starts_l[k0]
-            np.take(_LUT, codes[s0:s0 + rows], axis=0, out=D3[:rows], mode="clip")
-        for k in range(k0, k1):
-            m = lens_l[k]
-            if m:
-                o = off_l[k]
-                np.matmul(qp, D[r:r + m].T, out=sim[o:o + n * m].reshape(n, m))      # S6: one fp32 GEMM per pair
-                r += m
-        return
-    for k in range(k0, k1):
-        m = lens_l[k]
-        if m:
-            s, o = starts_l[k], off_l[k]
-            np.take(_LUT, codes[s:s + m], axis=0, out=D3[r:r + m], mode="clip")
-            np.matmul(qp, D[r:r + m].T, out=sim[o:o + n * m].reshape(n, m))          # S6: one fp32 GEMM per pair
-            r += m
-
-
 class _Block:
-    """One block's similarity matrices in the workspace buffer, filled by per-pair GEMMs (or ``fmsw_sim_ref``).
-    Production calls lay out all their blocks at once (:class:`_Layout`, :func:`_fill_block`: the same matrices at
-    the same offsets); this class remains for ``reference_sim`` and for the benchmark's per-stage timings."""
+    """One block's similarity matrices in the workspace buffer, filled by ``fmsw_sim_fill`` from the query's table
+    (or by ``fmsw_sim_ref``). Production calls lay out all their blocks at once (:class:`_Layout`: the same matrices
+    at the same offsets, from the same fill); this class remains for ``reference_sim`` and for the benchmark's
+    per-stage timings."""
     __slots__ = ("sim", "pair_off", "m", "K")
 
     def __init__(self, kernel: Kernel, ws: Workspace, qp: np.ndarray, codes: np.ndarray, starts: np.ndarray,
-                 lens: np.ndarray, k0: int, k1: int, reference_sim: bool):
+                 lens: np.ndarray, k0: int, k1: int, reference_sim: bool, table: Optional[QueryTable] = None):
         n = qp.shape[0]
         ms = lens[k0:k1]
         padded = -(-(n * ms) // _ALIGN_FLOATS) * _ALIGN_FLOATS
@@ -575,21 +632,14 @@ class _Block:
                     _check_status(kernel.lib.fmsw_sim_ref(qptr, n, c.ctypes.data, m, sim[o:].ctypes.data),
                                   "fmsw_sim_ref")
             return
-        rows = int(ln.sum())
-        D = ws.decoded(rows)
-        contiguous = bool(np.all(st[1:] == st[:-1] + ln[:-1])) if len(st) > 1 else True
-        if contiguous and rows:
-            s0 = int(st[0])
-            np.take(_LUT, codes[s0:s0 + rows], axis=0, out=D.reshape(rows, CODE_BYTES, 8), mode="clip")
-        r = 0
-        for s, m, o in zip(st.tolist(), ln.tolist(), pair_off.tolist()):
-            if not m:
-                continue
-            Dk = D[r:r + m]
-            if not contiguous:
-                np.take(_LUT, codes[s:s + m], axis=0, out=Dk.reshape(m, CODE_BYTES, 8), mode="clip")
-            np.matmul(qp, Dk.T, out=sim[o:o + n * m].reshape(n, m))      # S6: one fp32 GEMM per pair
-            r += m
+        if not self.K:
+            return
+        t = _table_for(qp, table, kernel)
+        codes = np.ascontiguousarray(codes)
+        st64, ow = np.ascontiguousarray(st, np.int64), ws.fill_offsets(kernel.sim_fill_ints(int(ms.max())))
+        _check_status(kernel.lib.fmsw_sim_fill(t.tab.ctypes.data, n, codes.ctypes.data, len(codes),
+                                               st64.ctypes.data, self.m.ctypes.data, self.K, sim.ctypes.data,
+                                               pair_off.ctypes.data, ow.ctypes.data, ow.size), "fmsw_sim_fill")
 
 
 @dataclass
@@ -628,22 +678,35 @@ def _add_time(timings: Dict[str, float], name: str, seconds: float) -> None:
     timings[name] = timings.get(name, 0.0) + seconds
 
 
+def _fill(k: Kernel, lay: _Layout, b: int, t: QueryTable, n: int, codes: np.ndarray, sim: np.ndarray,
+          ows: np.ndarray) -> None:
+    """S6 of block ``b`` of ``lay``: every pair's [n, m] matrix at its offset in ``sim`` (one ``fmsw_sim_fill``)."""
+    k0, k1 = lay.blocks[b]
+    _check_status(k.lib.fmsw_sim_fill(t.tab.ctypes.data, n, codes.ctypes.data, len(codes),
+                                      lay.starts.ctypes.data + 8 * k0, lay.m32.ctypes.data + 4 * k0, k1 - k0,
+                                      sim.ctypes.data, lay.pair_off.ctypes.data + 8 * k0, ows.ctypes.data, ows.size),
+                  "fmsw_sim_fill")
+
+
 def score_fwd_rev(qp: np.ndarray, codes: np.ndarray, offsets, params: DPParams, *, lengths=None,
                   block_floats: int = DEFAULT_BLOCK_FLOATS, max_pair_cells: int = DEFAULT_MAX_PAIR_CELLS,
-                  reference_sim: bool = False, kernel: Optional[Kernel] = None,
+                  reference_sim: bool = False, table: Optional[QueryTable] = None, kernel: Optional[Kernel] = None,
                   workspace: Optional[Workspace] = None, timings: Optional[Dict[str, float]] = None) -> ScoreResult:
-    """Round 1 (S9): S_f and S_r of one query against K candidates, score only. One similarity per pair (its own
-    GEMM); S_r runs on the row-reversed view of it. See :func:`plan_blocks` for ``block_floats``.
+    """Round 1 (S9): S_f and S_r of one query against K candidates, score only. One similarity matrix per pair (S6,
+    from ``table``: :func:`query_table` of ``qp``, built for the call when None; a table built for another qp is
+    refused); S_r runs on the row-reversed view of it. See :func:`plan_blocks` for ``block_floats``.
 
-    ``timings`` (profiling only): a dict that receives the seconds spent in the similarity (``sim``: decode +
-    per-pair GEMMs) and in the kernel call (``kernel``: rowcol z + DP of S_f and S_r), and the ``blocks`` count; the
-    results are the same with or without it."""
+    ``timings`` (profiling only): a dict that receives the seconds spent in the similarity (``sim``: the S6 fill,
+    and the table when the call builds it) and in the kernel call (``kernel``: rowcol z + DP of S_f and S_r), and
+    the ``blocks`` count; the results are the same with or without it."""
     k = kernel or load()
     ws = workspace or default_workspace()
     qp, codes, starts, lens, skipped = _prepare(qp, codes, offsets, lengths, max_pair_cells)
     n, K = qp.shape[0], len(lens)
     s_f = np.full(K, np.nan, np.float32)
     s_r = np.full(K, np.nan, np.float32)
+    if table is not None:
+        table = _table_for(qp, table, k)             # a wrong table is refused even when every pair is skipped
     if reference_sim:
         for k0, k1 in plan_blocks(n, lens.tolist(), skipped.tolist(), block_floats):
             b = _Block(k, ws, qp, codes, starts, lens, k0, k1, True)
@@ -656,10 +719,14 @@ def score_fwd_rev(qp: np.ndarray, codes: np.ndarray, offsets, params: DPParams, 
     lay = _Layout(n, starts, lens, skipped, block_floats)
     if not lay.blocks:
         return ScoreResult(s_f, s_r, skipped)
+    if timings is not None:
+        t0 = time.perf_counter()
+    t = table if table is not None else query_table(qp, k)
+    if timings is not None:
+        _add_time(timings, "sim", time.perf_counter() - t0)
     # one set of buffers and pointers for the call (block k's arguments are offsets into them)
     sim, kw = ws.sim(max(lay.floats)), ws.kernel_floats(k.ws_floats(n, lay.mmax))
-    D = ws.decoded(max(lay.rows))
-    D3 = D.reshape(-1, CODE_BYTES, 8)
+    ows = ws.fill_offsets(k.sim_fill_ints(lay.mmax))
     sim_p, po_p, m_p = sim.ctypes.data, lay.pair_off.ctypes.data, lay.m32.ctypes.data
     sf_p, sr_p, kw_p, kw_n = s_f.ctypes.data, s_r.ctypes.data, kw.ctypes.data, kw.size
     if sim_p % ALIGN_BYTES:                                             # by construction; S6 layout guard
@@ -668,7 +735,7 @@ def score_fwd_rev(qp: np.ndarray, codes: np.ndarray, offsets, params: DPParams, 
     for b, (k0, k1) in enumerate(lay.blocks):
         if timings is not None:
             t0 = time.perf_counter()
-        _fill_block(lay, b, qp, codes, D, D3, sim)
+        _fill(k, lay, b, t, n, codes, sim, ows)
         if timings is not None:
             t1 = time.perf_counter()
             _add_time(timings, "sim", t1 - t0)
@@ -684,11 +751,11 @@ def score_fwd_rev(qp: np.ndarray, codes: np.ndarray, offsets, params: DPParams, 
 
 def align(qp: np.ndarray, codes: np.ndarray, offsets, params: DPParams, *, lengths=None, traceback: bool = True,
           block_floats: int = DEFAULT_BLOCK_FLOATS, max_pair_cells: int = DEFAULT_MAX_PAIR_CELLS,
-          reference_sim: bool = False, kernel: Optional[Kernel] = None,
+          reference_sim: bool = False, table: Optional[QueryTable] = None, kernel: Optional[Kernel] = None,
           workspace: Optional[Workspace] = None, timings: Optional[Dict[str, float]] = None) -> AlignResult:
     """Round 2: forward DP of one query against K candidates; with ``traceback`` also the paths (forward order,
     exactly as the kernel wrote them; never reversed here). The scores equal :func:`score_fwd_rev`'s S_f bit for
-    bit (same per-pair GEMM, same DP).
+    bit (same S6 matrix, same DP). ``table`` as for :func:`score_fwd_rev`.
 
     ``timings`` (profiling only): as for :func:`score_fwd_rev` (``kernel`` is rowcol z + DP + traceback here), plus
     ``paths``, the seconds spent gathering the paths of the blocks; the results are the same with or without it."""
@@ -698,6 +765,8 @@ def align(qp: np.ndarray, codes: np.ndarray, offsets, params: DPParams, *, lengt
     n, K = qp.shape[0], len(lens)
     scores = np.full(K, np.nan, np.float32)
     ends = np.zeros((K, 2), np.int32)
+    if table is not None:
+        table = _table_for(qp, table, k)             # a wrong table is refused even when every pair is skipped
     if reference_sim:
         return _align_blockwise(k, ws, qp, codes, starts, lens, skipped, params, traceback, block_floats, scores,
                                 ends, timings)
@@ -705,10 +774,14 @@ def align(qp: np.ndarray, codes: np.ndarray, offsets, params: DPParams, *, lengt
     lay = _Layout(n, starts, lens, skipped, block_floats)
     path = np.zeros((0, 2), np.int32)
     if lay.blocks:
+        if timings is not None:
+            t0 = time.perf_counter()
+        t = table if table is not None else query_table(qp, k)
+        if timings is not None:
+            _add_time(timings, "sim", time.perf_counter() - t0)
         # one set of buffers and pointers for the call; the blocks' paths go one after another into one buffer
         sim, kw = ws.sim(max(lay.floats)), ws.kernel_floats(k.ws_floats(n, lay.mmax))
-        D = ws.decoded(max(lay.rows))
-        D3 = D.reshape(-1, CODE_BYTES, 8)
+        ows = ws.fill_offsets(k.sim_fill_ints(lay.mmax))
         sim_p, po_p, m_p = sim.ctypes.data, lay.pair_off.ctypes.data, lay.m32.ctypes.data
         sc_p, en_p, kw_p, kw_n = scores.ctypes.data, ends.ctypes.data, kw.ctypes.data, kw.size
         if sim_p % ALIGN_BYTES:                                         # by construction; S6 layout guard
@@ -726,7 +799,7 @@ def align(qp: np.ndarray, codes: np.ndarray, offsets, params: DPParams, *, lengt
         for b, (k0, k1) in enumerate(lay.blocks):
             if timings is not None:
                 t0 = time.perf_counter()
-            _fill_block(lay, b, qp, codes, D, D3, sim)
+            _fill(k, lay, b, t, n, codes, sim, ows)
             if timings is not None:
                 t2 = time.perf_counter()
                 _add_time(timings, "sim", t2 - t0)
@@ -1056,7 +1129,8 @@ class PairRun:
 
 def run_pair(q16: np.ndarray, codes: np.ndarray, params: DPParams = SETTING_D, *, reference_sim: bool,
              kernel: Optional[Kernel] = None) -> PairRun:
-    """S5 -> S6 (BLAS, or the reference) -> S_f, S_r (score_fwd_rev) and the forward path (align) for one pair."""
+    """S5 -> S6 (the production fill, or the reference) -> S_f, S_r (score_fwd_rev) and the forward path (align) for
+    one pair."""
     k = kernel or load()
     qp = query_prep(q16, k)
     off = np.array([0, len(codes)], np.int64)
@@ -1067,10 +1141,11 @@ def run_pair(q16: np.ndarray, codes: np.ndarray, params: DPParams = SETTING_D, *
 
 
 # sha256 of the DP golden records (dp_digest_update) of golden_pairs(1000) through fmsw_sim_ref, setting D.
-# Computed 2026-10-13 on an Apple M1 Max: Apple clang 21 neon and generic (arm64), sse2 and generic (x86_64 under
-# Rosetta) all give this value; every conforming build reproduces it bit for bit. tests/test_swkern.py also holds
-# the F1 + synthetic constant (F1 is not shipped in wheels, so selftest() checks the synthetic part).
-DP_GOLDEN_SYNTH_SHA256 = "6b7974aae7081dc8de65a8c240c24094ab0c09ae1ba276a062684f26e647017e"
+# Re-pinned 2026-12-12 for ABI 2 (S6 n16; ABI 1, the k = 0..63 reference sum, gave 6b7974aa...): Apple clang neon
+# and generic (arm64), and GCC 14 avx2, sse2 and generic (x86_64, Perlmutter) all give this value; every
+# conforming build reproduces it bit for bit. tests/test_swkern.py also holds the F1 + synthetic constant (F1 is not
+# shipped in wheels, so selftest() checks the synthetic part).
+DP_GOLDEN_SYNTH_SHA256 = "9c05db2c46d30adf148e67d34b21b3bb3c74a2c7209390c9ba67cad6bd0a83e0"
 
 
 def blas_info() -> Dict[str, object]:
@@ -1091,10 +1166,10 @@ def blas_info() -> Dict[str, object]:
 
 def selftest(kernel: Optional[Kernel] = None, *, count: int = 1000) -> Dict[str, object]:
     """Check this install: the DP golden hash through ``fmsw_sim_ref`` (bit-identical on every conforming build),
-    then the production BLAS path against the golden values within S16 (scores; paths identical unless the float64
-    path scores tie within the S16 margin), then the library's integer DP (``fmswi_align``, the BLOSUM62 Stage 2):
-    its golden digest (:func:`foldmatch.search.swint.selftest`, bit-identical on every conforming build). Logs the
-    kernel and numpy's BLAS. Raises KernelError on failure."""
+    then the production path (the S6 table fill) against the golden values: the same scores and paths bit for bit,
+    then the library's integer DP (``fmswi_align``, the BLOSUM62 Stage 2): its golden digest
+    (:func:`foldmatch.search.swint.selftest`, bit-identical on every conforming build). Logs the kernel and numpy's
+    BLAS. Raises KernelError on failure."""
     t0 = time.perf_counter()
     k = kernel or load()
     pairs = golden_pairs(count)
@@ -1110,24 +1185,16 @@ def selftest(kernel: Optional[Kernel] = None, *, count: int = 1000) -> Dict[str,
     report: Dict[str, object] = dict(kernel=k.info(), blas=blas_info(), pairs=count, dp_golden_sha256=digest)
     if count == 1000 and digest != DP_GOLDEN_SYNTH_SHA256:
         raise KernelError(f"selftest: DP golden hash {digest} != {DP_GOLDEN_SYNTH_SHA256} ({k.info()})")
-    worst, path_diff, path_ties = 0.0, 0, 0
     for (_kind, q16, codes), g in zip(pairs, ref):
         b = run_pair(q16, codes, reference_sim=False, kernel=k)
-        for got, want in ((b.s_f, g.s_f), (b.s_r, g.s_r)):
-            ratio = abs(got - want) / float(s16_score_bound(want))
-            worst = max(worst, ratio)
-        if not np.array_equal(b.path, g.path):
-            path_diff += 1
-            z = z64_pair(q16, codes)
-            if abs(path_score(z, b.path, SETTING_D) - path_score(z, g.path, SETTING_D)) >= s16_path_margin(g.s_f):
-                raise KernelError(f"selftest: BLAS path differs from the golden path beyond the S16 tie margin "
-                                  f"(n={len(q16)}, m={len(codes)})")
-            path_ties += 1
-    if worst > 1.0:
-        raise KernelError(f"selftest: BLAS scores outside S16 (max |delta| / bound = {worst:.3g})")
+        same = (np.float32(b.s_f).tobytes() == np.float32(g.s_f).tobytes()
+                and np.float32(b.s_r).tobytes() == np.float32(g.s_r).tobytes() and b.end == g.end
+                and np.array_equal(b.path, g.path))
+        if not same:
+            raise KernelError(f"selftest: the production path differs from the golden reference (n={len(q16)}, "
+                              f"m={len(codes)}: S_f {b.s_f!r} vs {g.s_f!r}, S_r {b.s_r!r} vs {g.s_r!r})")
     from foldmatch.search import swint                   # imports this module: loaded here, not at the top
-    report.update(s16_max_score_ratio=worst, blas_path_differences=path_diff, blas_path_near_ties=path_ties,
-                  fmswi=swint.selftest(k), seconds=round(time.perf_counter() - t0, 3))
+    report.update(production_identical=count, fmswi=swint.selftest(k), seconds=round(time.perf_counter() - t0, 3))
     logger.info("fmsw selftest passed: %s", report)
     return report
 

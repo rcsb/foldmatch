@@ -20,7 +20,7 @@ breakdown in ``stats["profile"]`` (:meth:`Stage2Profile.summary`):
             ``pool_close`` (a pool owned by the call), ``total``; ``profile_overhead`` is the time profiling itself
             spent in the parent (pickled task sizes), included in the phases above.
 ``workers`` per task kind (``panel`` and ``candidates`` in round 1, ``round2``): tasks, pairs, similarity cells,
-            worker seconds and their split: ``prep`` (S5 query prep), ``sim`` (decode + per-pair GEMMs), ``kernel``
+            worker seconds and their split: ``prep`` (S5 query prep and the S6 table), ``sim`` (the S6 fill), ``kernel``
             (one native call per block: rowcol z + DP, and the traceback in round 2), ``paths`` (round 2: gathering
             the paths), ``distinct`` (round 2: distinct-code counts), ``metrics`` (round 2: the S12 column tallies,
             non-standard counts and requested strings), ``driver`` (the rest of the kernel wrapper:

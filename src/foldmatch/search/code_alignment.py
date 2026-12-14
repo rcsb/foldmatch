@@ -6,7 +6,7 @@ QueryEncodingIndex`) and its Stage-1 candidates (their S4 codes in the database'
 number of build ranks), :func:`align_candidates_esm_codes` runs::
 
     parent    drop fully degenerate queries (S13b: n = 1 or all q rows bitwise identical; no Stage-2 work, no hits)
-    round 1   score only, per pair: S_f and S_r (S9; one similarity GEMM per pair, S_r on its row-reversed view)
+    round 1   score only, per pair: S_f and S_r (S9; one similarity matrix per pair, S_r on its row-reversed view)
               over the panel members (D11: only when E-values are needed) and the candidates, in chunked tasks
     parent    S = fp64(S_f) - fp64(S_r); Q90 = quantile(panel S, 0.9) (S10); S' = S - Q90, ln E, bits (S11);
               survivors: ln E <= ln(max_evalue), or every candidate when there is no E filter
@@ -31,14 +31,16 @@ looked up and queued while the workers still have this one's tasks (at most two 
 at a time, at most twice the pool's workers in flight (:class:`_Session`), and their results consumed in completion
 order: the parent holds the round-2 payload of the queries in flight only, and builds hits while the workers compute.
 
-**Reproducibility (S16).** Every pair's similarity is its own fp32 GEMM into a 64-byte-aligned buffer, so a pair's
-bits depend only on the pair, the BLAS build and the BLAS thread count (multi-threaded OpenBLAS changes last bits,
-within S16): with BLAS single-threaded the output is bit-identical for any ``task_cells``, ``block_floats``,
-``query_batch``, worker count (in-process or pool) and candidate order. The pool's workers are started with
+**Reproducibility (S16).** Every pair's similarity is the kernel's fixed-order table sum (S6, n16: the query's table
+is built once per task and shared by its calls) into a 64-byte-aligned buffer, so a pair's bits depend only on the
+pair: the output is bit-identical for any ``task_cells``, ``block_floats``, ``query_batch``, worker count (in-process
+or pool), candidate order, BLAS library or thread count. The kernel outputs (S_f, S_r, ends, paths) are also the same
+for every kernel ISA and machine; ln E and the bits computed from them go through numpy's float64 log, so they are
+bit-identical for the same numpy and CPU SIMD features, and the E-value is libm's ``math.exp`` of ln E, the function
+behind the printed E-value. The pool's workers are started with
 ``OMP/OPENBLAS/MKL/VECLIB_*_NUM_THREADS=1`` (and limited with threadpoolctl when it is installed); in-process tasks run
 under a threadpoolctl limit of 1 thread, so without threadpoolctl a pool that was asked for workers never runs tasks
-in-process, and an explicitly serial run (0 or 1 workers) needs ``*_NUM_THREADS=1`` in the environment to give the
-pool's bits.
+in-process (each worker is meant to use one core).
 
 **Pool.** :class:`CodeAlignmentPool` is the persistent ``spawn`` pool of one run (a
 :class:`concurrent.futures.ProcessPoolExecutor`), started lazily at the first batch that needs it and reused for both
@@ -52,8 +54,8 @@ command does); without the guard the workers cannot start and the run fails with
 **In memory** (provisional in 0.14). :func:`align_query_codes` runs the same Stage 2 for one query against any number
 of targets given as arrays (:class:`CodeQuery`: the S5 encoding; :class:`CodeTarget`: the S4 codes), in this process,
 with no database, query memmap or code store: the same leaf helpers as the task functions (``_score_rows``,
-``_trace_rows``), the same statistics and hits (``_statistics``, ``_hits``), so the hits are fm-search's bit for bit
-under the same BLAS regime, and each hit's path comes back as explicit row pairs (:class:`AlignedResidues`).
+``_trace_rows``), the same statistics and hits (``_statistics``, ``_hits``), so the hits are fm-search's bit for bit,
+and each hit's path comes back as explicit row pairs (:class:`AlignedResidues`).
 :func:`panel_q90` computes a query's Q90 once for many calls; :func:`load_code_targets` reads targets, N and the
 system from a database.
 """
@@ -259,26 +261,10 @@ def _limit_blas_threads():
     return threadpools.limit(1, "blas")
 
 
-_BLAS_CONTROL_NOTED = False
-
-
 def _blas_controllable() -> bool:
     """Whether threadpoolctl finds a BLAS it can limit in this process. It cannot see every BLAS: Apple Accelerate
     (numpy's BLAS on macOS) is not one it supports, so a limit there has no effect."""
     return any(info.get("user_api") == "blas" for info in threadpools.info())
-
-
-def _note_uncontrolled_blas() -> None:
-    """Once per process, when in-process tasks start: say so if threadpoolctl cannot limit this BLAS (they then run
-    with its own thread count, like a run without threadpoolctl)."""
-    global _BLAS_CONTROL_NOTED
-    if _BLAS_CONTROL_NOTED:
-        return
-    _BLAS_CONTROL_NOTED = True
-    if not _blas_controllable():
-        logger.info("esm-codes Stage 2 runs in-process and threadpoolctl cannot limit this BLAS (for example Apple "
-                    "Accelerate): it keeps its own thread count (set OMP/OPENBLAS/MKL/VECLIB_*_NUM_THREADS=1 for "
-                    "the bits of a worker pool; S16 holds either way)")
 
 
 def _init_worker(init: _WorkerInit, raise_errors: bool = False) -> None:
@@ -342,12 +328,14 @@ def _task_record(st: _WorkerState, timer: stage2_profile.TaskTimer, kind: str, n
 
 
 def _score_rows(qp: np.ndarray, codes: np.ndarray, pairs: np.ndarray, *, params, block_floats: int,
-                max_pair_cells: int, kernel, workspace, timings=None) -> "swkern.ScoreResult":
+                max_pair_cells: int, kernel, workspace, table, timings=None) -> "swkern.ScoreResult":
     """Round 1's leaf, shared by the task function and the in-memory API: S_f, S_r and the skipped flags of the
-    prepared query ``qp`` against the targets ``codes[o:o + m]`` of ``pairs`` int64 ``[(o, m), ...]``, then the
-    workspace released above :data:`WORKSPACE_KEEP_BYTES`."""
+    prepared query ``qp`` (``table``: its S6 table, :func:`foldmatch.search.swkern.query_table`) against the targets
+    ``codes[o:o + m]`` of ``pairs`` int64 ``[(o, m), ...]``, then the workspace released above
+    :data:`WORKSPACE_KEEP_BYTES`."""
     r = swkern.score_fwd_rev(qp, codes, pairs[:, 0], params, lengths=pairs[:, 1], block_floats=block_floats,
-                             max_pair_cells=max_pair_cells, kernel=kernel, workspace=workspace, timings=timings)
+                             max_pair_cells=max_pair_cells, table=table, kernel=kernel, workspace=workspace,
+                             timings=timings)
     workspace.release(WORKSPACE_KEEP_BYTES)
     return r
 
@@ -358,12 +346,13 @@ def _round1_task(task):
     tid, source, q_off, n, pairs = task
     st = _state()
     timer = _task_timer(st)
-    qp = _query_prep(st, q_off, n)
+    table = swkern.query_table(_query_prep(st, q_off, n), st.kernel)   # S6 table: once per task
+    qp = table.qp                                        # its read-only copy: each call's table check is an identity
     if timer is not None:
         timer.lap("prep")
     codes = st.panel_codes if source == _PANEL else st.codes
     r = _score_rows(qp, codes, pairs, params=st.params, block_floats=st.init.block_floats,
-                    max_pair_cells=st.init.max_pair_cells, kernel=st.kernel, workspace=st.workspace,
+                    max_pair_cells=st.init.max_pair_cells, kernel=st.kernel, workspace=st.workspace, table=table,
                     timings=None if timer is None else timer.t)
     if timer is None:
         return tid, r.s_fwd, r.s_rev, r.skipped
@@ -402,12 +391,13 @@ def _round2_task(task):
     tid, q_off, n, pairs, qseq, t_seqs, want = task
     st = _state()
     timer = _task_timer(st)
-    qp = _query_prep(st, q_off, n)
+    table = swkern.query_table(_query_prep(st, q_off, n), st.kernel)   # S6 table: once per task
+    qp = table.qp                                        # its read-only copy: each call's table check is an identity
     if timer is not None:
         timer.lap("prep")
     _aligned, outputs = _trace_rows(qp, st.codes, pairs, qseq, t_seqs, want, params=st.params,
                                     block_floats=st.init.block_floats, max_pair_cells=st.init.max_pair_cells,
-                                    kernel=st.kernel, workspace=st.workspace,
+                                    kernel=st.kernel, workspace=st.workspace, table=table,
                                     cap=st.init.spec.calibrated_domain.target_min_distinct_codes, timer=timer)
     out = (tid,) + outputs
     if timer is None:
@@ -417,16 +407,17 @@ def _round2_task(task):
 
 
 def _trace_rows(qp: np.ndarray, codes: np.ndarray, pairs: np.ndarray, qseq: str, t_seqs: Sequence[str], want, *,
-                params, block_floats: int, max_pair_cells: int, kernel, workspace, cap: int,
+                params, block_floats: int, max_pair_cells: int, kernel, workspace, table, cap: int,
                 timer: Optional[stage2_profile.TaskTimer] = None):
     """Round 2's leaf, shared by the task function and the in-memory API: the forward traceback of the prepared
-    query ``qp`` against the targets ``codes[o:o + m]`` of ``pairs`` (the workspace released above
-    :data:`WORKSPACE_KEEP_BYTES`), the targets' distinct codes up to ``cap`` and :func:`_path_outputs`. Returns
+    query ``qp`` (``table``: its S6 table) against the targets ``codes[o:o + m]`` of ``pairs`` (the workspace
+    released above :data:`WORKSPACE_KEEP_BYTES`), the targets' distinct codes up to ``cap`` and
+    :func:`_path_outputs`. Returns
     ``(AlignResult, (S_f, ends, columns, end_ok, nonstd, distinct, skipped, strings))``: the second item is a
     round-2 task's result after its task id; the task drops the ``AlignResult``, the API keeps its paths. ``timer``
     (profiling mode) gets the task's ``swkern`` and ``distinct`` laps."""
     a = swkern.align(qp, codes, pairs[:, 0], params, lengths=pairs[:, 1], traceback=True, block_floats=block_floats,
-                     max_pair_cells=max_pair_cells, kernel=kernel, workspace=workspace,
+                     max_pair_cells=max_pair_cells, table=table, kernel=kernel, workspace=workspace,
                      timings=None if timer is None else timer.t)
     workspace.release(WORKSPACE_KEEP_BYTES)
     if timer is not None:
@@ -518,8 +509,6 @@ def _blas_one_thread_here():
     """
     openmp = _openmp_thread_counts()
     limiter = _limit_blas_threads()
-    if limiter is not None:
-        _note_uncontrolled_blas()
     try:
         yield
     finally:
@@ -612,7 +601,7 @@ class CodeAlignmentPool:
     functions in-process; ``N > 1`` uses N workers, started as tasks are submitted (a small first batch starts fewer,
     and later batches start the rest). While no pool is running, a batch with a single task, or (``None``) with less
     work than one worker's share, runs in-process, but only when BLAS can be limited to one thread here
-    (threadpoolctl); otherwise a pool of one worker is started, so the bits never depend on the batch.
+    (threadpoolctl); otherwise a pool of one worker is started, whose BLAS runs at one thread.
 
     A worker that ends without returning its task (killed, or unable to start) raises :class:`WorkerPoolError` in
     the parent instead of a wait that never ends; the pool is stopped and the next batch starts a new one. Spawn
@@ -702,10 +691,6 @@ class CodeAlignmentPool:
     def _run_here(self, fn, tasks, init):
         if _STATE is None or _STATE.init != init or _STATE.error is not None:
             _init_worker(init, raise_errors=True)
-        if self._in_process is None and not _blas_limit_available():
-            logger.info("esm-codes Stage 2 runs in-process without threadpoolctl: BLAS keeps this process's thread "
-                        "count (set OMP/OPENBLAS/MKL/VECLIB_*_NUM_THREADS=1 for the bits of a worker pool; S16 holds "
-                        "either way)")
         self._in_process = init
         with _in_process_regime():
             for task in tasks:
@@ -798,10 +783,6 @@ class _Session:
         if in_process:
             if _STATE is None or _STATE.init != init or _STATE.error is not None:
                 _init_worker(init, raise_errors=True)
-            if pool._in_process is None and not _blas_limit_available():
-                logger.info("esm-codes Stage 2 runs in-process without threadpoolctl: BLAS keeps this process's "
-                            "thread count (set OMP/OPENBLAS/MKL/VECLIB_*_NUM_THREADS=1 for the bits of a worker pool; "
-                            "S16 holds either way)")
             pool._in_process = init
             self.workers, self.window = 1, 1
         else:
@@ -1783,6 +1764,15 @@ def _assemble(q: _Query):
     return ends, columns, end_ok, nonstd, distinct, strings
 
 
+def _evalue(lne: float) -> float:
+    """E from ln E with libm's ``math.exp``, the function behind the printed E-value (numpy's float64 exp has its own
+    code on some x86 CPUs and can differ in the last bit). ``inf`` when E is beyond the float range."""
+    try:
+        return math.exp(lne)
+    except OverflowError:
+        return math.inf
+
+
 def _hits(q: _Query, run: _Run) -> List[Hit]:
     """Identity and coverage, filters, ecal (S13) and the S14 order of one query's survivors, from the column
     tallies, string and count lists the round-2 workers returned (:func:`_path_outputs`). The per-hit values come
@@ -1855,7 +1845,7 @@ def _hits(q: _Query, run: _Run) -> List[Hit]:
             if run.need_panel:
                 if lne_l is not None:                # without N (the in-memory API): no ln E, no E-value
                     lne = lne_l[j]
-                    evalue = float(np.exp(lne))
+                    evalue = _evalue(lne)
                 bit_score, s_prime = bits_l[j], sp_l[j]
             n_ident = nid_l[j]
             metrics = AlignmentMetrics(
@@ -2050,12 +2040,12 @@ class CodeTarget:
 
 @dataclass(frozen=True)
 class Provenance:
-    """What the bits of a result depend on besides its inputs: the FoldMatch version, the scoring system (name,
-    digest, calibration), the kernel (ISA, DP id, source sha256, compiler), numpy and its BLAS (numpy's build
-    configuration: name, version), and whether the one-thread BLAS limit reaches numpy's own BLAS, the one the S6
-    GEMM runs on (``blas_limited``: False with Apple Accelerate, without threadpoolctl, or when numpy's BLAS cannot
-    be identified among the libraries threadpoolctl limits; another library's BLAS does not count; the bits are then
-    those of numpy's BLAS at its own thread count)."""
+    """The setup of a result besides its inputs: the FoldMatch version, the scoring system (name, digest,
+    calibration), the kernel (ISA, DP id, source sha256, compiler), numpy and its BLAS (numpy's build configuration:
+    name, version), and whether the one-thread BLAS limit reaches numpy's own BLAS (``blas_limited``: False with
+    Apple Accelerate, without threadpoolctl, or when numpy's BLAS cannot be identified among the libraries
+    threadpoolctl limits; another library's BLAS does not count). The similarity (S6) is the kernel's fixed-order
+    sum, so the Stage-2 scores do not depend on the BLAS or its thread count; both are recorded all the same."""
     foldmatch_version: str
     system_name: str
     system_digest: str
@@ -2156,7 +2146,7 @@ class QueryCodeAlignment:
     (even with ``q90=`` given) and for a degenerate query. ``degenerate``: the query gets no hits by
     rule (S13b: one row, or every row bitwise equal), not an error. ``skipped``: the targets whose pair exceeds the
     oversize limit (n x m > 2^28 cells), in ``targets`` order: no score, no hit. ``db_residues``: the N the E-values
-    refer to (None: no E-values). ``provenance``: what the bits depend on besides the inputs."""
+    refer to (None: no E-values). ``provenance``: the setup besides the inputs (:class:`Provenance`)."""
     hits: List[Hit]
     paths: Dict[str, AlignedResidues]
     q90: Optional[PanelQ90]
@@ -2168,8 +2158,8 @@ class QueryCodeAlignment:
 
 @functools.lru_cache(maxsize=1)
 def _numpy_blas() -> Tuple[Tuple[str, str], ...]:
-    """numpy's BLAS ``((name, version),)`` from its build configuration (``()`` when numpy cannot tell). numpy's
-    matmul is what the S6 GEMM runs on: other BLAS libraries in the process (FAISS's, torch's) do not enter."""
+    """numpy's BLAS ``((name, version),)`` from its build configuration (``()`` when numpy cannot tell): numpy's
+    own, not the other BLAS libraries in the process (FAISS's, torch's)."""
     try:
         blas = np.show_config(mode="dicts")["Build Dependencies"]["blas"]
         return ((str(blas.get("name", "unknown")), str(blas.get("version", "unknown"))),)
@@ -2190,11 +2180,11 @@ def _blas_family(name: str) -> Optional[str]:
 
 @functools.lru_cache(maxsize=1)
 def _numpy_blas_limited() -> bool:
-    """Whether the one-thread limit of :func:`_blas_one_thread_here` reaches numpy's own BLAS, the one the S6 GEMM
-    runs on: threadpoolctl lists a BLAS that is numpy's (its file inside numpy's install, as a wheel bundles it, or
-    of numpy's BLAS family). Another library's BLAS (FAISS's, torch's) does not count. False without threadpoolctl,
-    with Apple Accelerate (threadpoolctl cannot limit it) and whenever numpy's BLAS cannot be identified. numpy loads
-    its BLAS when it is imported, so the answer is fixed for the process (cached)."""
+    """Whether the one-thread limit of :func:`_blas_one_thread_here` reaches numpy's own BLAS: threadpoolctl lists a
+    BLAS that is numpy's (its file inside numpy's install, as a wheel bundles it, or of numpy's BLAS family).
+    Another library's BLAS (FAISS's, torch's) does not count. False without threadpoolctl, with Apple Accelerate
+    (threadpoolctl cannot limit it) and whenever numpy's BLAS cannot be identified. numpy loads its BLAS when it is
+    imported, so the answer is fixed for the process (cached)."""
     try:
         infos = [i for i in threadpools.info() if i.get("user_api") == "blas"]
     except Exception:  # noqa: BLE001  (threadpoolctl cannot list the libraries; none listed without threadpoolctl)
@@ -2316,23 +2306,25 @@ def _check_panel_fits(n: int, longest: int, max_pair_cells: int) -> None:
                            f"cells (fm-search refuses it too, after its panel pass)")
 
 
-def _api_score(qp, codes, pairs, lengths: List[int], *, params, kernel, workspace, task_cells: int,
+def _api_score(qp, codes, pairs, lengths: List[int], *, params, kernel, workspace, table, task_cells: int,
                max_pair_cells: int):
-    """Round 1 (or the panel) in chunks of at most ``task_cells`` cells, each chunk's results at its offset."""
+    """Round 1 (or the panel) in chunks of at most ``task_cells`` cells, each chunk's results at its offset (one S6
+    ``table`` for every chunk)."""
     k = len(lengths)
     s_f, s_r = np.full(k, np.nan, np.float32), np.full(k, np.nan, np.float32)
     skipped = np.zeros(k, bool)
     for k0, k1 in plan_chunks(qp.shape[0], lengths, task_cells):
         r = _score_rows(qp, codes, pairs[k0:k1], params=params, block_floats=swkern.DEFAULT_BLOCK_FLOATS,
-                        max_pair_cells=max_pair_cells, kernel=kernel, workspace=workspace)
+                        max_pair_cells=max_pair_cells, kernel=kernel, workspace=workspace, table=table)
         s_f[k0:k1], s_r[k0:k1], skipped[k0:k1] = r.s_fwd, r.s_rev, r.skipped
     return s_f, s_r, skipped
 
 
-def _api_panel_scores(qp, panel, *, params, kernel, workspace, task_cells: int, max_pair_cells: int):
+def _api_panel_scores(qp, panel, *, params, kernel, workspace, table, task_cells: int, max_pair_cells: int):
     codes, pairs, lengths, _longest = panel
     panel_f, panel_r, skipped = _api_score(qp, codes, pairs, lengths, params=params, kernel=kernel,
-                                           workspace=workspace, task_cells=task_cells, max_pair_cells=max_pair_cells)
+                                           workspace=workspace, table=table, task_cells=task_cells,
+                                           max_pair_cells=max_pair_cells)
     if skipped.any():                                 # the pre-check refuses these first
         raise InternalError("esm-codes Stage 2: a panel pair was skipped after the panel pre-check passed")
     return panel_f, panel_r
@@ -2418,10 +2410,10 @@ def align_query_codes(
         For the same S5 encoding and S4 code arrays, sequences, emb scores, N, thresholds, output fields and
         system, ``hits`` equals ``fm-search query sequences --scoring esm-codes``'s hits for that query bit for
         bit (every ``AlignmentMetrics`` field, ``emb_score``, ``subject_id``, the order and the rendered row), for
-        the same FoldMatch install (kernel, numpy, BLAS), the same ``FOLDMATCH_SW_ISA`` and BLAS at one thread in
-        both, which ``provenance.blas_limited`` reports for this side, and for candidate lists without repeated
-        ids. threadpoolctl cannot limit Apple Accelerate: on macOS set ``VECLIB_MAXIMUM_THREADS=1`` before Python
-        starts for the bits of fm-search's worker pool. Arrays recomputed elsewhere agree within S16 only.
+        the same FoldMatch install (kernel, numpy), whichever ``FOLDMATCH_SW_ISA`` each uses (every ISA library
+        computes the same bits), and for candidate lists without repeated ids. The similarity (S6) is the kernel's
+        fixed-order sum: the bits do not depend on the BLAS or its thread count. Arrays recomputed elsewhere agree
+        within S16 only.
 
     Threads: for the length of a call BLAS and OpenMP run at one thread process-wide (other threads, torch or
     FAISS, too); calls are serialised by a module lock, and they share that one-thread regime with an in-process
@@ -2505,8 +2497,9 @@ def align_query_codes(
         # 7. the kernel work: the same leaves as fm-search's task functions, BLAS at one thread as in-process
         with _in_process_regime():
             workspace = swkern.Workspace()
-            qp = swkern.query_prep(query.encoding, kernel)
-            kw = dict(params=params, kernel=kernel, workspace=workspace, task_cells=task_cells,
+            table = swkern.query_table(swkern.query_prep(query.encoding, kernel), kernel)   # S6 table: once for the
+            qp = table.qp                                     # call (panel, rounds 1 and 2), and its read-only qp
+            kw = dict(params=params, kernel=kernel, workspace=workspace, table=table, task_cells=task_cells,
                       max_pair_cells=max_pair_cells)
             if run_panel:
                 q.panel_f, q.panel_r = _api_panel_scores(qp, panel, **kw)
@@ -2526,7 +2519,7 @@ def align_query_codes(
                     a, (scores, ends, columns, end_ok, nonstd, distinct, skipped, strings) = _trace_rows(
                         qp, codes, chunk, q.seq, t_seqs[k0:k1], want, params=params,
                         block_floats=swkern.DEFAULT_BLOCK_FLOATS, max_pair_cells=max_pair_cells, kernel=kernel,
-                        workspace=workspace, cap=cap)
+                        workspace=workspace, table=table, cap=cap)
                     _check_round2(q, k0, k1, scores, skipped)
                     q.parts.append(_round2_part(k0, ends, columns, end_ok, nonstd, distinct, strings))
                     for i, k in enumerate(surv_l[k0:k1]):
@@ -2534,7 +2527,7 @@ def align_query_codes(
                         path.setflags(write=False)
                         paths_by_k[k] = path
                     del a
-            del codes, workspace
+            del codes, workspace, table
     hits = _hits(q, run) if surv.size else []
     position = {tid: k for k, tid in enumerate(ids)}
     paths: Dict[str, AlignedResidues] = {}
@@ -2575,10 +2568,10 @@ def panel_q90(query: CodeQuery, *, scoring_system) -> Optional[PanelQ90]:
         _check_panel_fits(len(query.encoding), panel[3], max_pair_cells)
         with _in_process_regime():
             workspace = swkern.Workspace()
-            qp = swkern.query_prep(query.encoding, kernel)
-            panel_f, panel_r = _api_panel_scores(qp, panel, params=spec.dp_params(), kernel=kernel,
-                                                 workspace=workspace, task_cells=task_cells,
-                                                 max_pair_cells=max_pair_cells)
+            table = swkern.query_table(swkern.query_prep(query.encoding, kernel), kernel)
+            panel_f, panel_r = _api_panel_scores(table.qp, panel, params=spec.dp_params(), kernel=kernel,
+                                                 workspace=workspace, table=table,
+                                                 task_cells=task_cells, max_pair_cells=max_pair_cells)
     return PanelQ90(_panel_q90(panel_f, panel_r, spec), query.encoding_sha256, provenance)
 
 

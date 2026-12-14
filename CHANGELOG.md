@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While the major version is `0`, breaking changes are released in a minor bump.
 
-## [0.18.0] - 2026-12-13
+## [0.19.0] - 2026-12-14
 
 ESM3 moves to esm 3.5.1. Structure queries and the `FoldMatch` class run it in
 less GPU memory, queries take less time, it loads faster on the CPU, and
@@ -300,6 +300,104 @@ change esm-codes and structural-search scores in their last printed digits
   command-line tools got both values from scikit-learn, imported through
   Lightning; the commands that no longer import Lightning (above) rely on this
   default.
+
+## [0.18.0] - 2026-12-14
+
+### Added
+
+- **A query's similarity table, `foldmatch.search.swkern.query_table(qp)`**
+  (a `QueryTable`): build it once per query and pass it as `table=` to
+  `score_fwd_rev`, `align` and `similarity` (without it, each call builds
+  one). The table keeps a read-only copy of `qp`, `table.qp`, and a call
+  refuses a table built for another `qp` (`ValueError`). Pass `table.qp` as
+  the calls' query: the check is then an identity test, while another array
+  is compared with it bit for bit on every call, a cost that shows in many
+  small calls. `similarity` also takes `kernel=`.
+
+### Changed
+
+- **Chain structural search is about 1.3x faster** from three changes that,
+  alone, keep every result bit-identical to 0.17.0 (the similarity change
+  below does not). On 7,897 chains searched all against all on one 64-core
+  node, CPU time drops from 11.4 to 8.7 core-hours: 1.38x for chains of
+  150-250 residues, 1.17x for chains over 1,000. With these three changes
+  alone, every score and alignment of the 62.35 million pairs (7,897 x 7,896)
+  is unchanged, bit for bit. The three changes:
+  - On x86 (SSE2 and AVX2 builds), the Smith-Waterman kernel packs each
+    step's traceback flags with vector instructions and writes them in one
+    16-byte store (GCC had compiled the packing to scalar code); the flags
+    themselves are unchanged.
+  - Its AVX2 build computes the similarity normalisation and the strip layout
+    8 columns per instruction, in the same order of operations as before.
+  - After the alignment, the residue pairs, their CA coordinates and the
+    bounded TM-score of every hit in a chunk come from one call into the
+    `_fmstruct` library (`fmstruct_chain_pairs`) instead of a Python loop.
+    Pairs it cannot score go through 0.17.0's code.
+
+  esm-codes and assembly scoring use the same kernel and gain from the first
+  two changes: esm-codes Stage 2 is 1.07x faster; assembly search, whose time
+  is mostly outside the alignment, is 1.03x faster.
+- **The Stage-2 similarity is a fixed-order table sum.** Every Stage 2 that
+  aligns residue codes (chain structural search, assembly scoring and
+  esm-codes) used one BLAS matrix product per pair for the code similarity.
+  The kernel now builds a small table per query and sums 16 table entries per
+  cell, in a fixed order. Each benchmark's versions measured on the same
+  nodes:
+  - Chain structural search (7,897 chains all against all, one 64-core
+    node): 1.34x faster than with the changes above and 1.76x faster than
+    0.17.0, from 11.4 to 6.5 core-hours (1.85x for chains of 150-250
+    residues, 1.62x for chains over 1,000).
+  - esm-codes Stage 2 (the 7,897 chains' sequences all against all, 64
+    workers): 1.22x faster than with the changes above and 1.31x faster than
+    0.17.0.
+  - Assembly search (4,516 assemblies all against all, timed on one 64-core
+    node from a weighted sample of 112 queries): 1.10x faster than with the
+    changes above and 1.13x faster than 0.17.0, from 43.8 to 38.9
+    core-hours. Code alignment is about 40% of its time in 0.17.0;
+    superposition and refinement, most of the rest, are unchanged. Reading
+    and scoring a query's 500 candidates (the default `--top-k`, one core,
+    64 sampled queries) takes 3.2 s at the median instead of 3.5 s, and
+    9.0 s at the 99th percentile instead of 10.9 s (0.17.0 timed again in
+    the same runs; its README gave 3.4 s and 10.8 s, from an earlier run).
+
+  Smith-Waterman scores change at rounding level (at most 2.6e-6 relative in
+  the chain benchmark), and alignments can change at near-ties. In the chain
+  benchmark, the TM-score of 174 of 62.35 million pairs moves by more than
+  0.01 (5 by more than 0.1, at most 0.184). In the assembly benchmark, 21 of
+  20.39 million hits move by more than 0.01 (4 by more than 0.1, at most
+  0.181). In the esm-codes benchmark, scores move by at most one unit of
+  their last printed digit, 174 of 62.36 million alignments change, and every
+  query's top 10 keeps its order (further down, hits can swap places at
+  near-ties: 15 queries' top 100 change order, none its set). AUC1 is
+  unchanged in all three.
+  The similarity, and so the Smith-Waterman scores and alignments, no longer
+  depend on the BLAS library, the CPU or thread counts. Databases need no
+  rebuild.
+- **`foldmatch.search.swkern`'s similarity calls** (breaking for their
+  callers): `similarity()` no longer takes `decoded=` (`TypeError`) and now
+  computes the table sum, equal to `sim_ref()` bit for bit; `sim_ref()` (the
+  test reference, `fmsw_sim_ref`) evaluates the same definition, so its bits
+  differ from 0.17.0's; `Workspace.decoded()` is gone. The self-test
+  (`python -m foldmatch.search.swkern`) now requires the production scores
+  and paths to equal the reference's bit for bit, and reports
+  `production_identical` (the number of golden pairs checked) instead of
+  `s16_max_score_ratio`, `blas_path_differences` and `blas_path_near_ties`;
+  its `dp_golden_sha256` is `9c05db2c...` (`6b7974aa...` in 0.17.0).
+- **The native libraries must be rebuilt.** `_fmstruct`'s ABI goes from 1 to 2
+  (new: `fmstruct_chain_pairs`), and `_fmsw`'s ABI goes from 1 to 2 (new: the
+  similarity table and its fill, `fmsw_sim_table` and `fmsw_sim_fill`;
+  `fmsw_sim_ref` now evaluates the table sum's definition). The platform
+  wheels include both, and an install from the sdist builds them. In a source
+  checkout, rebuild with `python -m foldmatch._native.build`. A library built
+  from older source is refused, with that command.
+
+### Fixed
+
+- **An esm-codes hit's `metrics.evalue` is `math.exp(log_evalue)`**, the
+  function behind the printed E-value (`inf` beyond the float range, as
+  before), in `align_query_codes` and `align_candidates_esm_codes` hits. It
+  was numpy's float64 `exp`, which on x86 CPUs with AVX-512 can differ from
+  it in the last bit. Printed output is unchanged: it is rendered from ln E.
 
 ## [0.17.0] - 2026-12-11
 
@@ -2597,6 +2695,15 @@ explicit `--format-output` to pin the column order you expect.
 
 Not tracked in this file; see the git history and release tags.
 
+[0.19.0]: https://github.com/rcsb/foldmatch/releases/tag/v0.19.0
+[0.18.0]: https://github.com/rcsb/foldmatch/releases/tag/v0.18.0
+[0.17.0]: https://github.com/rcsb/foldmatch/releases/tag/v0.17.0
+[0.16.0]: https://github.com/rcsb/foldmatch/releases/tag/v0.16.0
+[0.15.0]: https://github.com/rcsb/foldmatch/releases/tag/v0.15.0
+[0.14.0]: https://github.com/rcsb/foldmatch/releases/tag/v0.14.0
+[0.13.0]: https://github.com/rcsb/foldmatch/releases/tag/v0.13.0
+[0.12.0]: https://github.com/rcsb/foldmatch/releases/tag/v0.12.0
+[0.11.0]: https://github.com/rcsb/foldmatch/releases/tag/v0.11.0
 [0.10.0]: https://github.com/rcsb/foldmatch/releases/tag/v0.10.0
 [0.9.0]: https://github.com/rcsb/foldmatch/releases/tag/v0.9.0
 [0.8.0]: https://github.com/rcsb/foldmatch/releases/tag/v0.8.0
