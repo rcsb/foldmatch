@@ -35,8 +35,9 @@ order: the parent holds the round-2 payload of the queries in flight only, and b
 is built once per task and shared by its calls) into a 64-byte-aligned buffer, so a pair's bits depend only on the
 pair: the output is bit-identical for any ``task_cells``, ``block_floats``, ``query_batch``, worker count (in-process
 or pool), candidate order, BLAS library or thread count. The kernel outputs (S_f, S_r, ends, paths) are also the same
-for every kernel ISA and machine; the E-values, ln E and bits computed from them go through numpy's float64 log and
-exp, so they are bit-identical for the same numpy and CPU SIMD features. The pool's workers are started with
+for every kernel ISA and machine; ln E and the bits computed from them go through numpy's float64 log, so they are
+bit-identical for the same numpy and CPU SIMD features, and the E-value is libm's ``math.exp`` of ln E, the function
+behind the printed E-value. The pool's workers are started with
 ``OMP/OPENBLAS/MKL/VECLIB_*_NUM_THREADS=1`` (and limited with threadpoolctl when it is installed); in-process tasks run
 under a threadpoolctl limit of 1 thread, so without threadpoolctl a pool that was asked for workers never runs tasks
 in-process (each worker is meant to use one core).
@@ -2145,7 +2146,7 @@ class QueryCodeAlignment:
     (even with ``q90=`` given) and for a degenerate query. ``degenerate``: the query gets no hits by
     rule (S13b: one row, or every row bitwise equal), not an error. ``skipped``: the targets whose pair exceeds the
     oversize limit (n x m > 2^28 cells), in ``targets`` order: no score, no hit. ``db_residues``: the N the E-values
-    refer to (None: no E-values). ``provenance``: what the bits depend on besides the inputs."""
+    refer to (None: no E-values). ``provenance``: the setup besides the inputs (:class:`Provenance`)."""
     hits: List[Hit]
     paths: Dict[str, AlignedResidues]
     q90: Optional[PanelQ90]
