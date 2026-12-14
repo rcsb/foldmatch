@@ -1,6 +1,6 @@
 # FoldMatch
 
-**Version** 0.18.0
+**Version** 0.19.0
 
 
 ## Overview
@@ -457,7 +457,7 @@ A protein chain is embedded only if it has at least `min_res` residues (default 
 
 A protein chain whose atoms ESM3 cannot take (a coordinate at or beyond ±1e5 Å, no atom with finite coordinates, an atom name over 4 characters, an insertion code over 1 character, non-ASCII text or a line break in an atom name, residue name or insertion code) raises `foldmatch.utils.esm.chain_parser.ChainParseError`, a `ValueError` naming the chain and the reason, before that chain's ESM3 pass (the chains before it in the structure have already been embedded). The methods return float32 tensors with no autograd history: ESM3 and the aggregator run under `torch.inference_mode`, and their results are copied outside it.
 
-**Long chains.** With structure input, chains over 2,000 residues run ESM3's geometric attention and its structure encoder's k-NN graph in blocks, so the memory of these two steps no longer grows with the square of the length. On an A100-80GB, a 12,000-residue chain (3OG2 chain A repeated) took 17.5 GiB in all and 6.4 s (FoldMatch 0.17.0 ran out of memory at 4,000 residues), the structure encoder setting the peak. Chains of 2,000 residues or fewer are not split, so their memory still grows with the square of the length: on an A100-40GB, a 1,962-residue chain took 19.4 GiB and a 2,004-residue chain 5.2 GiB. A 40,000-residue sequence took 4.4 GiB (A100-40GB). `max_res` bounds what one call may take.
+**Long chains.** With structure input, chains over 2,000 residues run ESM3's geometric attention and its structure encoder's k-NN graph in blocks, so the memory of these two steps no longer grows with the square of the length. On an A100-80GB, a 12,000-residue chain (3OG2 chain A repeated) took 17.5 GiB in all and 6.4 s (FoldMatch 0.17.0 ran out of memory at 4,000 residues, as does 0.18.0, whose ESM3 code is 0.17.0's), the structure encoder setting the peak. Chains of 2,000 residues or fewer are not split, so their memory still grows with the square of the length: on an A100-40GB, a 1,962-residue chain took 19.4 GiB and a 2,004-residue chain 5.2 GiB. A 40,000-residue sequence took 4.4 GiB (A100-40GB). `max_res` bounds what one call may take.
 
 ### Methods
 
@@ -857,7 +857,7 @@ Single-query paths (`fm-search query structure`, small `--index-type flat` build
 
 **What this package does by default.** To prevent macOS users from hitting a silent hang out of the box, `foldmatch/__init__.py` calls `os.environ.setdefault("OMP_NUM_THREADS", "1")` on `darwin` only — before any `torch` or `faiss` import. This is option 2 above, applied automatically. Linux installs are not touched (the branch is skipped). A user on macOS who has fixed their environment per option 1 can opt back into parallelism by exporting `OMP_NUM_THREADS=N` before launching Python — `setdefault` respects an existing value.
 
-With two copies of `libomp.dylib` loaded, the second one also aborts the process at its start-up (OMP Error #15: `Initializing libomp.dylib, but found libomp.dylib already initialized`) unless `KMP_DUPLICATE_LIB_OK` is set. `foldmatch/__init__.py` therefore also sets `KMP_DUPLICATE_LIB_OK=True` and `KMP_INIT_AT_FORK=FALSE` on `darwin` (with `setdefault`, so values you export are kept). These are the values scikit-learn's import sets, which the command-line tools used to get through Lightning; since 0.18.0 most commands do not import Lightning, and a program that imports FoldMatch, torch and FAISS without scikit-learn gets them too.
+With two copies of `libomp.dylib` loaded, the second one also aborts the process at its start-up (OMP Error #15: `Initializing libomp.dylib, but found libomp.dylib already initialized`) unless `KMP_DUPLICATE_LIB_OK` is set. `foldmatch/__init__.py` therefore also sets `KMP_DUPLICATE_LIB_OK=True` and `KMP_INIT_AT_FORK=FALSE` on `darwin` (with `setdefault`, so values you export are kept). These are the values scikit-learn's import sets, which the command-line tools used to get through Lightning; since 0.19.0 most commands do not import Lightning, and a program that imports FoldMatch, torch and FAISS without scikit-learn gets them too.
 
 ---
 
