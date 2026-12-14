@@ -1763,6 +1763,15 @@ def _assemble(q: _Query):
     return ends, columns, end_ok, nonstd, distinct, strings
 
 
+def _evalue(lne: float) -> float:
+    """E from ln E with libm's ``math.exp``, the function behind the printed E-value (numpy's float64 exp has its own
+    code on some x86 CPUs and can differ in the last bit). ``inf`` when E is beyond the float range."""
+    try:
+        return math.exp(lne)
+    except OverflowError:
+        return math.inf
+
+
 def _hits(q: _Query, run: _Run) -> List[Hit]:
     """Identity and coverage, filters, ecal (S13) and the S14 order of one query's survivors, from the column
     tallies, string and count lists the round-2 workers returned (:func:`_path_outputs`). The per-hit values come
@@ -1835,7 +1844,7 @@ def _hits(q: _Query, run: _Run) -> List[Hit]:
             if run.need_panel:
                 if lne_l is not None:                # without N (the in-memory API): no ln E, no E-value
                     lne = lne_l[j]
-                    evalue = float(np.exp(lne))
+                    evalue = _evalue(lne)
                 bit_score, s_prime = bits_l[j], sp_l[j]
             n_ident = nid_l[j]
             metrics = AlignmentMetrics(

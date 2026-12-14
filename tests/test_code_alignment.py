@@ -772,6 +772,13 @@ class PathMetricsTest(unittest.TestCase):
 @pytest.mark.usefixtures("fmsw_libs")
 class HitFieldsTest(_WorldCase):
 
+    def test_evalue_is_libm_exp_of_ln_e(self):
+        # metrics.evalue is math.exp(log_evalue) exactly, as the printed E-value; beyond the float range it is inf
+        for x in (-1000.0, -745.5, -708.0, -1.5, 0.0, math.log(12.7), 12.99803135925401, 709.0, 709.78):
+            self.assertEqual(ca._evalue(x), math.exp(x), x)
+        for x in (709.79, 750.0, 3000.5):
+            self.assertEqual(ca._evalue(x), math.inf, x)
+
     def test_fields_strings_and_identity_on_f1(self):
         world = self.f1_world()
         res, _ = world.align(_f1_mixed(range(0, 50, 7), per_query=5), max_evalue=None)
