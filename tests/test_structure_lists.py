@@ -32,8 +32,6 @@ import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 import torch
-from esm.sdk.api import ESMProtein
-from esm.utils.structure.protein_chain import ProteinChain
 from typer.testing import CliRunner
 
 from foldmatch.cli import embedding
@@ -50,8 +48,8 @@ from foldmatch.inference import assembly_complete_inference, assembly_inferece, 
 from foldmatch.types.api_types import Accelerator, OutFormat, SrcAssemblyFrom, SrcEsmFrom, SrcLocation, \
     SrcProteinFrom, SrcTensorFrom, StructureFormat
 from foldmatch.utils.data import collate_seq_embeddings, scan_structure_folder
-from foldmatch.utils.structure_parser import filter_residues, get_assemblies, get_structure_from_src, \
-    protein_chain_iter, rename_atom_attr
+from foldmatch.utils.esm.chain_parser import parse_chain
+from foldmatch.utils.structure_parser import get_assemblies, get_structure_from_src, protein_chain_iter
 
 _RESOURCES = Path(__file__).parent / "resources"
 _PDB = _RESOURCES / "pdb"
@@ -177,9 +175,7 @@ def _csv(values) -> str:
 def _proteins(cif: Path, assembly_id=None) -> dict:
     """The protein chains of a structure, or of one of its assemblies, by chain ID: read as every path reads them."""
     structure = get_structure_from_src(str(cif), StructureFormat.mmcif, assembly_id=assembly_id)
-    return {atoms.chain_id[0]: ESMProtein.from_protein_chain(
-        ProteinChain.from_atomarray(rename_atom_attr(filter_residues(atoms))))
-        for atoms in protein_chain_iter(structure)}
+    return {atoms.chain_id[0]: parse_chain(atoms)[1] for atoms in protein_chain_iter(structure)}
 
 
 def _expected(rows: list, index: list, columns: list) -> pd.DataFrame:
@@ -716,8 +712,7 @@ class ConventionalListTest(_StubModels):
         for cif in (_CIF, _CIF2):
             for assembly_id in get_assemblies(structure=str(cif), structure_format=StructureFormat.mmcif):
                 structure = get_structure_from_src(str(cif), StructureFormat.mmcif, assembly_id=assembly_id)
-                proteins = [ESMProtein.from_protein_chain(ProteinChain.from_atomarray(
-                    rename_atom_attr(filter_residues(atoms)))) for atoms in protein_chain_iter(structure)]
+                proteins = [parse_chain(atoms)[1] for atoms in protein_chain_iter(structure)]
                 residues = torch.cat([_esm3(None, protein) for protein in proteins])
                 expected[f"{cif.stem}-{assembly_id}.csv"] = _csv(_chain_embedding(residues))
         self.assertTrue(expected)

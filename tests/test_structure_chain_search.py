@@ -52,16 +52,14 @@ def _bundle_files():
 
 def _parsed_chains():
     """[(id, ProteinChain, ChainGeometry)] of the test structures, as the build parses them."""
-    from esm.utils.structure.protein_chain import ProteinChain
-    from foldmatch.utils.structure_parser import (filter_residues, get_structure_from_src, protein_chain_iter,
-                                                  rename_atom_attr)
+    from foldmatch.utils.esm.chain_parser import parse_chain
+    from foldmatch.utils.structure_parser import get_structure_from_src, protein_chain_iter
     out = []
     for path in sorted(_PDB.glob("*.cif")):
         for atom_ch in protein_chain_iter(get_structure_from_src(str(path), "mmcif"), 10):
             name = str(atom_ch.chain_id[0])
-            atom_ch = filter_residues(atom_ch)
-            pc = ProteinChain.from_atomarray(rename_atom_attr(atom_ch))
-            out.append((f"{path.stem}.{name}", pc, chain_geometry(atom_ch, pc, name)))
+            pc, _ = parse_chain(atom_ch)
+            out.append((f"{path.stem}.{name}", pc, chain_geometry(pc, name)))
     return out
 
 

@@ -169,8 +169,9 @@ def _system_metadata(kind: str, system) -> dict:
 
 
 def esm_precision(device_type: Optional[str]) -> Optional[str]:
-    """How ESM3 computes on ``device_type``: ``"bf16-autocast"`` on CUDA (esm 3.2.3 runs ``ESM3.logits`` under bf16
-    autocast there, and only there), ``"fp32"`` elsewhere (CPU, Apple MPS); ``None`` for an unknown device."""
+    """How ESM3 computes on ``device_type``: ``"bf16-autocast"`` on CUDA (esm runs ``ESM3.logits`` under bf16 autocast
+    there, and only there, in 3.2.3 as in 3.5.1), ``"fp32"`` elsewhere (CPU, Apple MPS); ``None`` for an unknown
+    device."""
     if device_type is None:
         return None
     return "bf16-autocast" if device_type == "cuda" else "fp32"

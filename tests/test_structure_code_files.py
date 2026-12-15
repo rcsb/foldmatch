@@ -47,13 +47,12 @@ def _fake_rows(sequence, short=False):
 
 def _chains():
     """{id: (sequence, res_id, ins_code, ca float32 [L, 3] NaN for none)} of the test structures, from the parse."""
-    from esm.utils.structure.protein_chain import ProteinChain
-    from foldmatch.utils.structure_parser import (filter_residues, get_structure_from_src, protein_chain_iter,
-                                                  rename_atom_attr)
+    from foldmatch.utils.esm.chain_parser import parse_chain
+    from foldmatch.utils.structure_parser import get_structure_from_src, protein_chain_iter
     out = {}
     for path in sorted(_PDB.glob("*.cif")):
         for atom_ch in protein_chain_iter(get_structure_from_src(str(path), "mmcif"), 0):
-            pc = ProteinChain.from_atomarray(rename_atom_attr(filter_residues(atom_ch).copy()))
+            pc, _ = parse_chain(atom_ch)
             out[f"{path.stem}.{atom_ch.chain_id[0]}"] = (
                 pc.sequence, np.asarray(pc.residue_index, np.int32), [str(c) for c in pc.insertion_code],
                 np.asarray(pc.atom37_positions[:, 1], np.float32))
@@ -379,12 +378,10 @@ class RealEsm3Test(unittest.TestCase):
     """ESM3 on CPU: the parquet codes equal the head applied to ESM3's rows computed directly."""
 
     def test_parquet_codes_match_a_direct_computation(self):
-        from esm.sdk.api import ESMProtein
-        from esm.utils.structure.protein_chain import ProteinChain
+        from foldmatch.utils.esm.chain_parser import parse_chain
         from foldmatch.utils.esm.loaders import per_residue_embedding
         from foldmatch.utils.model import get_residue_model
-        from foldmatch.utils.structure_parser import (filter_residues, get_structure_from_src, protein_chain_iter,
-                                                      rename_atom_attr)
+        from foldmatch.utils.structure_parser import get_structure_from_src, protein_chain_iter
         head = S.load_head(SYSTEM, files=_bundle_files())
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
@@ -401,10 +398,9 @@ class RealEsm3Test(unittest.TestCase):
             for atom_ch in protein_chain_iter(get_structure_from_src(str(path), "mmcif"), 0):
                 key = f"{path.stem}.{atom_ch.chain_id[0]}"
                 with self.subTest(chain=key):
-                    pc = ProteinChain.from_atomarray(rename_atom_attr(filter_residues(atom_ch).copy()))
+                    pc, protein = parse_chain(atom_ch)
                     with torch.inference_mode():
-                        codes = head.encode_target(per_residue_embedding(esm, ESMProtein.from_protein_chain(pc))
-                                                   [1:-1].float()).numpy()
+                        codes = head.encode_target(per_residue_embedding(esm, protein)[1:-1].float()).numpy()
                     np.testing.assert_array_equal(np.array(rows[key]["residue_codes"], np.uint8), codes)
                     np.testing.assert_array_equal(np.array(rows[key]["ca"], np.float32),
                                                   np.asarray(pc.atom37_positions[:, 1], np.float32))

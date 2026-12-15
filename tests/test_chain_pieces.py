@@ -26,7 +26,6 @@ import torch
 from biotite.structure.io.pdb import PDBFile
 from biotite.structure.io.pdbx import CIFCategory, CIFFile, get_structure, set_structure
 from esm.sdk.api import ESMProtein
-from esm.utils.structure.protein_chain import ProteinChain
 
 from foldmatch import FoldMatch
 from foldmatch.dataset.esm_assembly_from_structure import EsmAssemblyFromStructure
@@ -38,8 +37,8 @@ from foldmatch.dataset.residue_embedding_from_structure import ResidueEmbeddingF
 from foldmatch.search.embedding_computer import compute_from_structure_file
 from foldmatch.types.api_types import Accelerator, Granularity, SrcLocation, StructureFormat
 from foldmatch.utils import structure_parser
-from foldmatch.utils.structure_parser import filter_residues, get_protein_chains, get_structure_from_src, \
-    protein_chain_iter, rename_atom_attr
+from foldmatch.utils.esm.chain_parser import parse_chain
+from foldmatch.utils.structure_parser import get_protein_chains, get_structure_from_src, protein_chain_iter
 
 _RESOURCES = Path(__file__).parent / "resources"
 _PDB, _MMCIF = StructureFormat.pdb, StructureFormat.mmcif
@@ -151,7 +150,7 @@ def _write_cif(atoms, path: Path, asym_ids: str = None) -> Path:
 
 def _protein(atoms) -> ESMProtein:
     """The ESMProtein of a chain's atoms, processed as every path processes a chain."""
-    return ESMProtein.from_protein_chain(ProteinChain.from_atomarray(rename_atom_attr(filter_residues(atoms))))
+    return parse_chain(atoms)[1]
 
 
 class _Esm3:

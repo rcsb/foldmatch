@@ -128,7 +128,7 @@ class FoldMatchApiNormalisationTest(unittest.TestCase):
     """FoldMatch.sequence_embedding (Python API) embeds the normalised sequence too."""
 
     class FakeEsm3:
-        """Records the sequence ESM3 is asked to encode; no weights."""
+        """Records the sequence ESM3 is asked to encode; no weights (its rows: ``_forward_rows``, patched)."""
         def __init__(self):
             from types import SimpleNamespace
             self.transformer = SimpleNamespace(blocks=[])
@@ -138,15 +138,16 @@ class FoldMatchApiNormalisationTest(unittest.TestCase):
             self.encoded.append(protein.sequence)
             return protein
 
-        def forward_and_sample(self, tensor, config):
-            import torch
-            from types import SimpleNamespace
-            return SimpleNamespace(per_residue_embedding=torch.zeros(len(tensor.sequence) + 2, 4))
+    @staticmethod
+    def _forward_rows(model, tensor):
+        import torch
+        return torch.zeros(len(tensor.sequence) + 2, 4)
 
     def _embed(self, sequence, **kwargs):
         from foldmatch.foldmatch import FoldMatch
         fake = self.FakeEsm3()
-        with patch("foldmatch.foldmatch._load_res_model", return_value=fake):
+        with patch("foldmatch.foldmatch._load_res_model", return_value=fake), \
+                patch("foldmatch.utils.esm.loaders._forward_rows", self._forward_rows):
             embedding = FoldMatch(**kwargs).sequence_embedding(sequence)
         return fake.encoded, embedding
 

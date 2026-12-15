@@ -8,8 +8,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-# Lightning first, as set_log_level: torch and FAISS each bring a libomp on macOS; scikit-learn sets KMP_DUPLICATE_LIB_OK.
-import lightning  # noqa: F401
+# As the commands run: foldmatch first (on macOS it sets KMP_DUPLICATE_LIB_OK: torch and FAISS each bring a libomp),
+# then torch before FAISS.
+import foldmatch  # noqa: F401
+import torch  # noqa: F401
 import faiss
 import numpy as np
 

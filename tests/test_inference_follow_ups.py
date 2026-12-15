@@ -29,7 +29,6 @@ import torch
 from biotite.structure.io.pdb import PDBFile
 from biotite.structure.io.pdbx import CIFFile, get_structure
 from esm.sdk.api import ESMProtein
-from esm.utils.structure.protein_chain import ProteinChain
 from typer.testing import CliRunner
 
 from foldmatch import FoldMatch
@@ -41,8 +40,8 @@ from foldmatch.inference import assembly_inferece, chain_inference, esm_inferenc
 from foldmatch.search.embedding_computer import compute_from_structure_file
 from foldmatch.types.api_types import Accelerator, Granularity, SrcLocation, SrcProteinFrom, SrcTensorFrom, \
     StructureFormat
-from foldmatch.utils.structure_parser import filter_residues, get_protein_chains, get_structure_from_src, \
-    protein_chain_iter, rename_atom_attr
+from foldmatch.utils.esm.chain_parser import parse_chain
+from foldmatch.utils.structure_parser import get_protein_chains, get_structure_from_src, protein_chain_iter
 from click_messages import no_such_option
 
 _RESOURCES = Path(__file__).parent / "resources"
@@ -421,7 +420,7 @@ def _csv(residues) -> str:
 def _protein(chain_id: str) -> ESMProtein:
     """Archive 1acb's protein chain, read as every path reads it."""
     atoms = next(protein_chain_iter(get_structure_from_src(str(_CIF), _MMCIF), chain_id=chain_id))
-    return ESMProtein.from_protein_chain(ProteinChain.from_atomarray(rename_atom_attr(filter_residues(atoms))))
+    return parse_chain(atoms)[1]
 
 
 class ChainListTest(unittest.TestCase):

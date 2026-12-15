@@ -16,8 +16,8 @@ from typing import Annotated, Any, List, Mapping, Optional, Tuple
 
 from foldmatch import __version__
 from foldmatch.cli.args_utils import DOWNLOAD_MODELS_HELP, DOWNLOAD_MODELS_SYSTEM_HELP, arg_devices, \
-    download_models_command, set_log_level
-from foldmatch.errors import RefusalError
+    download_models_command, import_lightning, set_hub_progress_bars, set_log_level
+from foldmatch.errors import RefusalError, http_errors, refusal_message
 from foldmatch.search.db_path import parse_db_path
 from foldmatch.search.output import (
     ASSEMBLY_STRUCTURE_OUTPUT_FIELDS,
@@ -407,6 +407,7 @@ def build_database_from_structures(
 
     # Read-only, on every rank, before ESM3 (stale structure-store files next to a new index are refused too).
     _refuse_existing_outputs(output_db, _INDEX_SUFFIXES, sidecar_globs=(_STRUCTURE_STORE_GLOB,))
+    import_lightning()  # the pass's modules import it
     structure_system = None
     if structure_store:
         from foldmatch.inference.chain_complete_inference import check_structure_record_pass
@@ -811,9 +812,9 @@ def build_sequences_index(
 
     # Every refusal is a RefusalError, in both modes (D32). Up to the index phase nothing is written but the build lock
     # (and the database's folder when it is missing), which a refusal removes.
-    # The refusals up to the index phase come before torch and Lightning are imported (minutes from a cold file system
-    # on a compute node): the launch checks first, I2 and I3 (their WARNINGs wait for the logging setup), then
-    # set_log_level without its Lightning import, which the second call, before EmbeddingComputer, makes.
+    # The refusals up to the index phase come before torch is imported (minutes from a cold file system on a compute
+    # node): the launch checks first, I2 and I3 (their WARNINGs wait for the logging setup), then set_log_level, which
+    # imports neither. No pass runs, so Lightning is never imported (P12 C7).
     from foldmatch.utils.dist import is_run_id
     if run_id is not None and not is_run_id(run_id):
         raise typer.BadParameter(
@@ -821,7 +822,7 @@ def build_sequences_index(
             f"starting with a letter or digit.", param_hint="--run-id"
         )
     launch_warnings = _refuse_multi_node_job("build sequences-index")
-    set_log_level(log_level, defer_lightning=True)
+    set_log_level(log_level)
     start = time.monotonic()
     for message in launch_warnings:
         logging.warning(message)
@@ -841,10 +842,9 @@ def build_sequences_index(
             paths, preflight, fasta_stat = _split_index_checks(record, fasta_file=fasta_file, output_db=output_db,
                                                                from_shards=from_shards, codes=codes, system=system)
         _log_split_build(record, db_path=db_path, from_shards=from_shards, shards=len(paths), codes=codes)
-        # The Lightning import set_log_level deferred, before EmbeddingComputer imports Lightning and torch, and the
-        # index phase FAISS; not in the build's time, as before.
+        # torch before the index phase's FAISS; not in the build's time, as the Lightning import here was not before
         deferred = time.monotonic()
-        set_log_level(log_level)
+        _import_torch()
         start += time.monotonic() - deferred
         from foldmatch.search.embedding_computer import EmbeddingComputer
         computer = EmbeddingComputer(from_shards, run=run_id)
@@ -900,8 +900,8 @@ def build_sequences_seal(
     FASTA, then writes their record, sealed, so that 'build sequences-index' can build from them. No ESM3 or GPU."""
 
     # Every refusal is a RefusalError, in both modes (D32). Nothing is written but the record, last.
-    # The launch checks come first, as in 'build sequences-index'. The seal never imports torch, Lightning or FAISS,
-    # so set_log_level does not import Lightning: every refusal comes before them.
+    # The launch checks come first, as in 'build sequences-index'. The seal never imports torch, Lightning or FAISS
+    # (nor does set_log_level): every refusal comes before them.
     from foldmatch.utils.dist import is_run_id
     if not is_run_id(run_id):
         raise typer.BadParameter(
@@ -909,7 +909,7 @@ def build_sequences_seal(
             f"starting with a letter or digit.", param_hint="--run-id"
         )
     launch_warnings = _refuse_multi_node_job("build sequences-seal")
-    set_log_level(log_level, defer_lightning=True)
+    set_log_level(log_level)
     for message in launch_warnings:
         logging.warning(message)
 
@@ -1095,6 +1095,7 @@ def query_database_from_structure(
                                                             assembly_id=assembly_id)
     _refuse_output_over_inputs(output_file, files=[("the query structure file", query_structure)],
                                databases=[("the database", db_path)])
+    set_hub_progress_bars(log_level)  # the models and the bundle come from the Hub; no Lightning pass
 
     if scoring is StructureScoring.structure:
         granularity = Granularity(granularity)
@@ -1209,6 +1210,7 @@ def query_database_from_structures(
     files = _query_structure_files(structure_folder, structure_format, file_extension)
     _refuse_output_over_inputs(output_file, files=[("a query structure file", f) for f in files],
                                databases=[("the database", db_path)])
+    set_hub_progress_bars(log_level)  # the models and the bundle come from the Hub; no Lightning pass
 
     def _each(compute):
         skipped = 0
@@ -1682,6 +1684,7 @@ def query_database_from_fasta(
         _check_stage2_stores(subject_store, max_evalue)
         _check_blosum62_kernel()
 
+    import_lightning()  # the pass's modules import it
     from foldmatch.search.embedding_computer import EmbeddingComputer
     embedding_computer = EmbeddingComputer(
         embedding_folder=tmp_embedding_folder,
@@ -2433,8 +2436,10 @@ def _refusals(note: Optional[str] = None):
     """Report a refused check of the block as a :class:`RefusalError` (D20: exit status 1).
 
     The check's own exception (a ``ValueError``, an ``OSError`` such as a
-    missing or existing file or a full disk, or an SQLite file that is not a
-    database) becomes its ``__cause__``; ``note`` is appended to the message.
+    missing or existing file or a full disk, an SQLite file that is not a
+    database, or an httpx error of a Hugging Face Hub download,
+    :func:`~foldmatch.errors.http_errors`) becomes its ``__cause__``; ``note``
+    is appended to the message.
     """
     try:
         yield
@@ -2442,8 +2447,9 @@ def _refusals(note: Optional[str] = None):
         if note is None:
             raise
         raise RefusalError(f"{exc} {note}") from exc
-    except (ValueError, OSError, sqlite3.DatabaseError) as exc:
-        raise RefusalError(str(exc) if note is None else f"{exc} {note}") from exc
+    except (ValueError, OSError, sqlite3.DatabaseError, *http_errors()) as exc:
+        message = refusal_message(exc)
+        raise RefusalError(message if note is None else f"{message} {note}") from exc
 
 
 @dataclass(frozen=True)
@@ -2510,6 +2516,7 @@ def _run_sequence_pass(run: _SequencePass, *, fasta_file: Path, min_res_n: int, 
                        num_nodes: int, accelerator, devices, strategy) -> None:
     """Every rank: the ESM3 pass of a sequence build into this run's shards, ending at the pass barrier
     (``compute_from_fasta``). The caller wraps it in ``run.refusals()``."""
+    import_lightning()  # the pass's modules import it
     run.embedding_computer.compute_from_fasta(
         fasta_file=fasta_file,
         min_res_n=min_res_n,
@@ -3194,6 +3201,12 @@ def _fasta_unchanged_guard(fasta_file: Path, stat, output_db: str):
 _BLAS_THREAD_VARS = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS")
 
 
+def _import_torch():
+    """Import torch before FAISS. On macOS each brings its own libomp (``import foldmatch`` sets what that needs);
+    torch came first in every command while ``set_log_level`` imported Lightning, and still does (P12 C7)."""
+    import torch  # noqa: F401
+
+
 @contextmanager
 def _whole_node_threads():
     """FAISS's OpenMP and the BLAS thread pools at the usable physical cores for the block (D29), restored on exit.
@@ -3448,6 +3461,7 @@ def _residue_codes_preflight(fasta_file: Path, min_res_n: int, output_db: str,
         from foldmatch.search.embedding_computer import EmbeddingComputer
         embedding_computer = EmbeddingComputer(embedding_folder=tmp_embedding_folder)
         embedding_computer.refuse_existing_shards()
+        import_lightning()  # the inference module imports it
         from foldmatch.inference.chain_complete_inference import prepare_scoring_system
         from foldmatch.search.residue_shards import RESIDUE_CODES
         prepared = prepare_scoring_system(residue_output=RESIDUE_CODES, num_nodes=num_nodes)
@@ -4042,6 +4056,7 @@ def resolve_esm_codes_database(db_path: str, max_evalue: Optional[float], *, num
             f"--scoring esm-codes needs the native Smith-Waterman kernel, which cannot be used here: {exc}. "
             f"--scoring blosum62 needs it too, for its Stage 2.") from exc
     # 5. The bundle: one fetch, then cached-only on every other rank.
+    import_lightning()  # the inference module imports it
     from foldmatch.inference.chain_complete_inference import prepare_scoring_system
     from foldmatch.search.residue_shards import QUERY_ENCODING
     with _refusals():
@@ -4275,11 +4290,12 @@ def _is_rank_zero():
 
 
 def main():
-    """Entry point that renders expected errors as clean messages (no traceback)."""
+    """Entry point that renders expected errors as clean messages (no traceback): a ``ValueError``, a missing or an
+    existing file, and an httpx error of a Hugging Face Hub download (:func:`~foldmatch.errors.http_errors`)."""
     try:
         app()
-    except (ValueError, FileNotFoundError, FileExistsError) as exc:
-        typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
+    except (ValueError, FileNotFoundError, FileExistsError, *http_errors()) as exc:
+        typer.secho(f"Error: {refusal_message(exc)}", fg=typer.colors.RED, err=True)
         raise SystemExit(1)
 
 

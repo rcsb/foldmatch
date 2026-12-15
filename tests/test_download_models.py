@@ -18,6 +18,8 @@ import inspect
 import io
 import json
 import os
+import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -28,6 +30,7 @@ from pathlib import Path
 from types import MappingProxyType
 from unittest import mock
 
+import httpx
 import huggingface_hub
 import typer
 from huggingface_hub import constants as hf_constants
@@ -383,6 +386,50 @@ class CacheProblemsTest(_HubCase):
                 self.assertNotIn("Traceback", stderr.getvalue())
 
 
+    def test_a_redownload_that_fails_on_the_network_is_refused(self):
+        """huggingface_hub 1.x raises httpx's errors when a download fails past its retries, and they are not
+        ``OSError``s (requests' were): a failed forced download of a corrupt cached file is still refused with the
+        reason (P12 C2)."""
+        hub = self.hub()
+        self.plant(hub, esm3=b"truncated", aggregator=b"truncated")
+        request = httpx.Request("GET", "https://huggingface.co/rcsb/weights")
+
+        def failing(**kwargs):
+            if kwargs.get("force_download"):
+                raise httpx.RemoteProtocolError("peer closed connection without sending complete message body",
+                                                request=request)
+            return hub.hf_hub_download(**kwargs)
+        reason = r"Downloading it again failed \(RemoteProtocolError: peer closed connection"
+        with mock.patch.object(loaders, "hf_hub_download", failing), \
+                mock.patch.object(model, "hf_hub_download", failing):
+            with self.assertRaisesRegex(loaders.EsmWeightsMismatchError, r"is corrupt.*" + reason) as ctx:
+                loaders.download_esm3_snapshot()
+            self.assertIsInstance(ctx.exception.__cause__, httpx.RemoteProtocolError)
+            with self.assertRaisesRegex(model.AggregatorWeightsMismatchError, r"cached copy is corrupt.*" + reason):
+                model.download_aggregator_weights()
+        self.assertEqual(hub.downloads, [])
+
+    def test_the_clis_report_a_network_failure_as_one_line(self):
+        """An httpx error of a Hub call that no FoldMatch check wraps (the ESM3 snapshot, the aggregator download) ends
+        each CLI with one line, the error's type, message and request, and exit status 1 (P12 C2)."""
+        request = httpx.Request("GET", "https://huggingface.co/api/models/rcsb/rcsb-esm")
+        calls = {"ESM3 snapshot": (loaders, "snapshot_download"), "aggregator": (model, "hf_hub_download")}
+        for what, (owner, name) in calls.items():
+            for label in CLIS:
+                hub = self.hub(f"{what}-{label}".replace(" ", "-"))
+                error = httpx.ReadError("[Errno 54] Connection reset by peer", request=request)
+                with self.subTest(call=what, cli=label), mock.patch.object(owner, name, side_effect=error), \
+                        mock.patch.object(sys, "argv", [label, "download-models"]):
+                    stderr = io.StringIO()
+                    with redirect_stderr(stderr), self.assertRaises(SystemExit) as ctx:
+                        _cli(label).main()
+                    self.assertEqual(ctx.exception.code, 1)
+                    self.assertEqual([line for line in stderr.getvalue().splitlines() if line.strip()],
+                                     ["Error: ReadError: [Errno 54] Connection reset by peer "
+                                      "(GET https://huggingface.co/api/models/rcsb/rcsb-esm)"])
+                    self.assertEqual(bool(hub.downloads), what == "aggregator")      # ESM3 came first
+
+
 # =====================================================================================================================
 # real huggingface_hub in a subprocess: HF_HUB_OFFLINE=1, an unreachable endpoint, torch cannot be imported
 # =====================================================================================================================
@@ -390,13 +437,14 @@ _SCRIPT = textwrap.dedent("""
     import importlib, json, sys
     from pathlib import Path
     sys.modules["torch"] = None                       # any torch import fails
-    cli, pins, stub = sys.argv[1], json.loads(sys.argv[2]), sys.argv[3] == "stub"
+    cli, pins, stub = sys.argv[1], json.loads(sys.argv[2]), sys.argv[3]
     from foldmatch.utils import model
     from foldmatch.utils.esm import loaders
     if pins:                                          # the test's synthetic ESM3 and aggregator files
         loaders.ESM_WEIGHTS_SHA256, model.AGGREGATOR_SHA256 = pins["esm3"], pins["aggregator"]
-    if stub:                                          # the bundle download test does not fetch 3.5 GB of weights
+    if stub in ("stub", "esm3"):                      # the bundle download test does not fetch 3.5 GB of weights
         loaders.download_esm3_snapshot = lambda **kw: Path("/stub/esm3")
+    if stub == "stub":
         model.download_aggregator_weights = lambda **kw: Path("/stub/aggregator/weights.pt")
     sys.argv = [cli, "download-models", *sys.argv[4:]]
     code = "returned"
@@ -408,7 +456,7 @@ _SCRIPT = textwrap.dedent("""
 """)
 
 
-def _env(cache, *, offline=True):
+def _env(cache, *, offline=True, endpoint=None):
     env = dict(os.environ)
     src = str(Path(foldmatch.__file__).resolve().parents[1])
     env["PYTHONPATH"] = src + os.pathsep + env.get("PYTHONPATH", "")
@@ -417,15 +465,26 @@ def _env(cache, *, offline=True):
     env.pop("HF_HUB_OFFLINE", None)
     if offline:
         env.update(HF_HUB_OFFLINE="1", HF_ENDPOINT="http://127.0.0.1:9")       # any network use fails
+    elif endpoint:
+        env["HF_ENDPOINT"] = endpoint
     return env
 
 
-def _run(label, cache, *args, pins=None, stub=False, offline=True):
+def _refused_endpoint():
+    """An endpoint on this machine that refuses connections: a port that was free a moment ago."""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return f"http://127.0.0.1:{s.getsockname()[1]}"
+
+
+def _run(label, cache, *args, pins=None, stub=False, offline=True, endpoint=None):
     """``label download-models args`` in a fresh interpreter without torch; returns (exit code, stdout lines
-    before the result, the result dict, stderr)."""
+    before the result, the result dict, stderr). ``stub``: True stubs ESM3 and the aggregator as downloaded,
+    ``"esm3"`` ESM3 only; ``endpoint``: the Hub's (online only)."""
     r = subprocess.run([sys.executable, "-c", _SCRIPT, CLIS[label], json.dumps(pins or {}),
-                        "stub" if stub else "-", *args],
-                       env=_env(cache, offline=offline), capture_output=True, text=True, timeout=600)
+                        "stub" if stub is True else (stub or "-"), *args],
+                       env=_env(cache, offline=offline, endpoint=endpoint), capture_output=True, text=True,
+                       timeout=600)
     lines = r.stdout.strip().splitlines()
     if not lines:
         raise AssertionError(f"no output (exit {r.returncode}): {r.stderr[-3000:]}")
@@ -461,6 +520,51 @@ class OfflineSubprocessTest(_HubCase):
                       "cache", stderr)
         self.assertNotIn("Traceback", stderr)
         self.assertEqual(_listing(cache), [])
+
+
+class UnreachableHubTest(unittest.TestCase):
+    """The real huggingface_hub, online (``HF_HUB_OFFLINE`` unset), against an endpoint that refuses connections, with
+    an empty cache: each download that cannot be served ends the command with exit status 1, one ``Error:`` line and no
+    traceback (P12 C2). Under huggingface_hub 1.8.0 a file's download ends there in httpx's closed-client
+    ``RuntimeError`` (the Hub retries, after 1 s, on the client it has just closed), which FoldMatch maps; the ESM3
+    snapshot's message spans two lines, which FoldMatch puts on one."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.endpoint = _refused_endpoint()
+
+    def refused(self, label, *args, stub=False):
+        cache = Path(self._tmp.name) / f"{label}-{stub}"
+        cache.mkdir()
+        result, _lines, stderr = _run(label, cache, *args, stub=stub, offline=False, endpoint=self.endpoint)
+        self.assertEqual(result["exit"], 1, stderr[-3000:])
+        self.assertNotIn("Traceback", stderr)
+        errors = [line for line in stderr.splitlines() if line.startswith("Error:")]
+        self.assertEqual(len(errors), 1, stderr[-3000:])
+        return errors[0], stderr
+
+    def test_esm3_snapshot(self):
+        error, stderr = self.refused("fm-search")
+        self.assertEqual([line for line in stderr.splitlines() if line.strip()], [error])
+        self.assertRegex(error, rf"^Error: ESM3 snapshot {loaders.ESM_REPO_ID}@{loaders.ESM_REVISION} is not in the "
+                                r"Hugging Face cache and could not be downloaded \(Got: ConnectError: .+ An error "
+                                r"happened while trying to locate the files on the Hub .+\)$")
+
+    def test_aggregator(self):
+        for label in CLIS:
+            with self.subTest(cli=label):
+                error, _ = self.refused(label, stub="esm3")
+                self.assertEqual(error, f"Error: aggregator weights {model.FILE_NAME} ({model.REPO_ID}@"
+                                        f"{model.REVISION}) are not in the Hugging Face cache and could not be "
+                                        "downloaded (the Hugging Face Hub is unreachable)")
+
+    def test_esm_codes_bundle(self):
+        system = ss.get(ss.DEFAULT_ESM_CODES)
+        error, _ = self.refused("fm-search", "--system", system.name, stub=True)
+        self.assertRegex(error, rf"^Error: esm-codes bundle {re.escape(system.bundle_repo)}@{system.bundle_revision}: "
+                                r"\S+ is not in the Hugging Face cache \(.+\) and the Hugging Face Hub is "
+                                r"unreachable\. Run `fm-embedding download-models`")
 
 
 # =====================================================================================================================

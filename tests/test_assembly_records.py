@@ -28,7 +28,6 @@ import numpy as np
 import torch
 from biotite.structure.io import pdbx
 from biotite.structure.io.pdbx import CIFCategory, CIFFile
-from esm.utils.structure.protein_chain import ProteinChain
 
 from foldmatch.structural import records
 from foldmatch.structural.records import (ASSEMBLY_MAGIC, ASSEMBLY_VERSION, CA, CHAIN, COPY, INS_CODE, RES_ID,
@@ -38,9 +37,10 @@ from foldmatch.structural.records import (ASSEMBLY_MAGIC, ASSEMBLY_VERSION, CA, 
 from foldmatch.types.api_types import StructureFormat
 from foldmatch.utils import structure_parser
 from foldmatch.utils.data import chain_vector, collate_seq_embeddings
+from foldmatch.utils.esm import chain_parser
+from foldmatch.utils.esm.chain_parser import parse_chain
 from foldmatch.utils.structure_parser import (UNKNOWN_ENTITY, WHOLE_FILE_ASSEMBLY_ID, EntityInfo, entity_seq_id,
-                                              filter_residues, get_structure_from_src, protein_chain_iter,
-                                              protein_chains_with_sizes, rename_atom_attr)
+                                              get_structure_from_src, protein_chain_iter, protein_chains_with_sizes)
 from structure_fakes import MaskedMeanAggregator, fake_rows
 from test_assembly_structures import _two_copies, _two_copies_pdb
 
@@ -99,8 +99,7 @@ def _bcif_bytes(cif: CIFFile) -> bytes:
 def _own_sequences(cif_text: str) -> dict:
     """The ESM3 input sequence of each protein chain of the whole file, by chain id."""
     structure = get_structure_from_src(io.StringIO(cif_text), "mmcif")
-    return {str(atom_ch.chain_id[0]): ProteinChain.from_atomarray(rename_atom_attr(filter_residues(atom_ch))).sequence
-            for atom_ch in protein_chain_iter(structure)}
+    return {str(atom_ch.chain_id[0]): parse_chain(atom_ch)[0].sequence for atom_ch in protein_chain_iter(structure)}
 
 
 class EntityInfoTest(unittest.TestCase):
@@ -270,10 +269,9 @@ class AssemblyChainsTest(unittest.TestCase):
         self.assertEqual([(i.geometry.name, i.copy) for i in infos if i.embedded], kept)
         for k, ((protein, info), atom_ch) in enumerate(zip(chains, protein_chain_iter(structure, 0))):
             with self.subTest(chain=k):
-                filtered = filter_residues(atom_ch)
-                pc = ProteinChain.from_atomarray(rename_atom_attr(filtered))
+                pc, _ = parse_chain(atom_ch)
                 self.assertEqual(protein.sequence, pc.sequence)
-                expected = chain_geometry(filtered, pc, info.geometry.name)
+                expected = chain_geometry(pc, info.geometry.name)
                 self.assertTrue(np.array_equal(info.geometry.ca, expected.ca, equal_nan=True))
                 self.assertTrue(np.array_equal(info.geometry.res_id, expected.res_id))
                 self.assertEqual(len(info.geometry), len(protein))
@@ -301,21 +299,21 @@ class AssemblyChainsTest(unittest.TestCase):
     def test_a_chain_whose_input_cannot_be_made(self):
         structure, info = get_structure_from_src(str(_two_copies(self.tmp)), "mmcif", assembly_id="1", entities=True)
         calls = []
-        original = ProteinChain.from_atomarray
+        original = chain_parser.parse_chain
 
         def fail_on_third(*args, **kwargs):
             calls.append(1)
             if len(calls) == 3:
                 raise RuntimeError("boom")
             return original(*args, **kwargs)
-        with mock.patch.object(ProteinChain, "from_atomarray", side_effect=fail_on_third):
+        with mock.patch.object(chain_parser, "parse_chain", side_effect=fail_on_third):
             with self.assertRaisesRegex(StructureRecordError, r"^chain A:1: .*RuntimeError: boom") as refused:
                 assembly_chains(structure, info, 0)
         self.assertIsInstance(refused.exception.__cause__, RuntimeError)
         with mock.patch.object(records, "chain_geometry", side_effect=StructureRecordError("chain A: keys differ")):
             with self.assertRaisesRegex(StructureRecordError, "^chain A: keys differ$"):
                 assembly_chains(structure, info, 0)
-        with mock.patch.object(ProteinChain, "from_atomarray", side_effect=MemoryError):
+        with mock.patch.object(chain_parser, "parse_chain", side_effect=MemoryError):
             with self.assertRaises(MemoryError):
                 assembly_chains(structure, info, 0)
 

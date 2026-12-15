@@ -13,12 +13,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-# Lightning first, as set_log_level: torch and FAISS each bring a libomp on macOS.
-import lightning  # noqa: F401
+# As the commands run: foldmatch first (on macOS it sets KMP_DUPLICATE_LIB_OK: torch and FAISS each bring a libomp),
+# then torch before FAISS.
+import foldmatch  # noqa: F401
+import torch
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
-import torch
 from typer.testing import CliRunner
 
 from foldmatch import aggregator_identity

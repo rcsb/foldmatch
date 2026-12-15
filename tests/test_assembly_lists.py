@@ -33,7 +33,6 @@ import pyarrow.parquet as pq
 import torch
 import typer
 from esm.sdk.api import ESMProtein
-from esm.utils.structure.protein_chain import ProteinChain
 from typer.testing import CliRunner
 
 from foldmatch.cli import inference
@@ -43,8 +42,8 @@ from foldmatch.errors import RefusalError
 # Imported before any test patches their model getters
 from foldmatch.inference import assembly_inferece, chain_inference, esm_inference, structure_inference  # noqa: F401
 from foldmatch.types.api_types import SrcLocation, StructureFormat
-from foldmatch.utils.structure_parser import filter_residues, get_structure_from_src, protein_chain_iter, \
-    rename_atom_attr
+from foldmatch.utils.esm.chain_parser import parse_chain
+from foldmatch.utils.structure_parser import get_structure_from_src, protein_chain_iter
 
 _RESOURCES = Path(__file__).parent / "resources"
 _CIF, _CIF2 = _RESOURCES / "pdb" / "1acb.cif", _RESOURCES / "pdb" / "2uzi.cif"
@@ -109,7 +108,7 @@ def _csv(residues) -> str:
 def _protein(chain_id: str) -> ESMProtein:
     """Archive 1acb's protein chain, read as every path reads it."""
     atoms = next(protein_chain_iter(get_structure_from_src(str(_CIF), StructureFormat.mmcif), chain_id=chain_id))
-    return ESMProtein.from_protein_chain(ProteinChain.from_atomarray(rename_atom_attr(filter_residues(atoms))))
+    return parse_chain(atoms)[1]
 
 
 def _read_assembly_list(*args):

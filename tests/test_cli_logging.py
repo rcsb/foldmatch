@@ -1,5 +1,6 @@
 """``set_log_level``, the logging set-up of every ``fm-search``, ``fm-embedding`` and ``inference`` command
-(``--log-level info|warn|debug``)."""
+(``--log-level info|warn|debug``), and ``import_lightning``, which a command that runs a Lightning pass calls before the
+pass (P12 C7)."""
 import json
 import logging
 import os
@@ -14,7 +15,7 @@ from pathlib import Path
 
 import foldmatch
 from foldmatch.cli import args_utils
-from foldmatch.cli.args_utils import RankFilter, set_log_level
+from foldmatch.cli.args_utils import RankFilter, import_lightning, set_log_level
 from foldmatch.types.api_types import LogLevel
 
 _SRC = str(Path(foldmatch.__file__).resolve().parent.parent)
@@ -26,18 +27,18 @@ _LIGHTNING_LOGGERS = ("lightning.pytorch", "lightning.fabric.utilities.distribut
 
 @contextmanager
 def _logging_restored():
-    """The root logger's handlers and level, the Lightning loggers' levels, the warnings filters and what a deferred
-    ``set_log_level`` recorded, as they were."""
+    """The root logger's handlers and level, the Lightning loggers' levels, the warnings filters and what
+    ``set_log_level`` left for ``import_lightning``, as they were."""
     root = logging.getLogger()
     handlers, level = list(root.handlers), root.level
     levels = {name: logging.getLogger(name).level for name in _LIGHTNING_LOGGERS}
-    recorded = dict(args_utils._ROOT_BEFORE_LIGHTNING)
+    recorded = dict(args_utils._LIGHTNING_PENDING)
     try:
         with warnings.catch_warnings():
             yield root
     finally:
-        args_utils._ROOT_BEFORE_LIGHTNING.clear()
-        args_utils._ROOT_BEFORE_LIGHTNING.update(recorded)
+        args_utils._LIGHTNING_PENDING.clear()
+        args_utils._LIGHTNING_PENDING.update(recorded)
         for handler in list(root.handlers):
             root.removeHandler(handler)
         for handler in handlers:
@@ -78,9 +79,25 @@ class SetLogLevelTest(unittest.TestCase):
                     set_log_level(level)
                 self.assertEqual(root.handlers, before)
 
+    def test_the_deferral_parameter_is_gone(self):
+        """P12 C7: every command starts as ``defer_lightning=True`` did; the parameter is refused."""
+        with _logging_restored(), self.assertRaises(TypeError):
+            set_log_level(LogLevel.info, defer_lightning=True)
+
+    def test_import_lightning_without_set_log_level(self):
+        """Without an earlier ``set_log_level`` (an API user), ``import_lightning`` only imports Lightning: the
+        logging is left as it is."""
+        with _logging_restored() as root:
+            args_utils._LIGHTNING_PENDING.clear()
+            handlers, level = list(root.handlers), root.level
+            import_lightning()
+            import_lightning()
+            self.assertIn("lightning", sys.modules)
+            self.assertEqual((root.handlers, root.level), (handlers, level))
+
 
 # =====================================================================================================================
-# P9.L2: set_log_level(..., defer_lightning=True), and Lightning imported before, by or after set_log_level
+# P9.L2, P12 C7: set_log_level imports no Lightning; import_lightning imports it for a pass
 # =====================================================================================================================
 #: A sitecustomize: any import of torch, Lightning, ESM, FAISS, transformers or huggingface_hub ends the process with
 #: status 97, naming the module (as ``test_cli_split_build._NO_HEAVY_IMPORTS``).
@@ -101,20 +118,32 @@ sys.meta_path.insert(0, _NoHeavyImports())
 #: Sets up logging at $DRIVER_LEVEL as $DRIVER_MODE says, then logs FoldMatch's records, Lightning's own (a Trainer's
 #: INFO lines among them), a warning; prints the logging, warnings and progress-bar state as JSON. The mode and level
 #: come from the environment, so that every run has the same sys.argv (Lightning's srun hint, where srun exists,
-#: quotes it).
+#: quotes it). "imported before" is how every command but two set up logging before P12 C7 (set_log_level imported
+#: Lightning first); the others are a pass command's after it (set_log_level, then import_lightning before the pass).
 _LIGHTNING_DRIVER = r"""
 import json, logging, os, sys, warnings
 mode, level = os.environ["DRIVER_MODE"], os.environ["DRIVER_LEVEL"]
-from foldmatch.cli.args_utils import set_log_level
+from foldmatch.cli.args_utils import import_lightning, set_log_level
 if mode.startswith("configured before"):
     logging.basicConfig(level=logging.WARNING, format="configured before: %(message)s")
-if mode == "imported before":
+if mode.endswith("imported before"):
     import lightning
-elif "deferred" in mode:
-    set_log_level(level, defer_lightning=True)
-    if mode == "deferred, imported meanwhile":
+    set_log_level(level)
+else:
+    set_log_level(level)
+    if mode == "set up twice":
+        set_log_level(level)
+    if mode.startswith("imported meanwhile"):
         import lightning
-set_log_level(level)
+    if mode == "imported meanwhile, set up twice":
+        set_log_level(level)
+    if mode == "set up anew":
+        logging.basicConfig(level=logging.INFO, format="set up anew: %(message)s", force=True)
+    import_lightning()
+    if mode in ("called twice", "two passes"):
+        if mode == "two passes":  # inference complete-embedding: a set-up for each of its passes
+            set_log_level(level)
+        import_lightning()
 sys.stderr.write("=== set up\n")
 sys.stderr.flush()
 logging.debug("fm debug")
@@ -142,11 +171,14 @@ print(json.dumps({"loggers": loggers, "warnings": [repr(f) for f in warnings.fil
                                                          "HF_HUB_DISABLE_PROGRESS_BARS")}}))
 """
 
-#: The deferred set-up alone: FoldMatch's records and a warning, then whether huggingface_hub was imported.
-_DEFERRED_DRIVER = r"""
+#: set_log_level alone (a command before its pass, or one that runs none), or after Lightning's import ("imported
+#: before"): FoldMatch's records and a warning, then the progress-bar variable.
+_SET_UP_DRIVER = r"""
 import json, logging, os, sys, warnings
 from foldmatch.cli.args_utils import set_log_level
-set_log_level(os.environ["DRIVER_LEVEL"], defer_lightning=os.environ["DRIVER_MODE"] == "deferred")
+if os.environ["DRIVER_MODE"] == "imported before":
+    import lightning
+set_log_level(os.environ["DRIVER_LEVEL"])
 logging.debug("fm debug")
 logging.info("fm info")
 logging.warning("fm warning")
@@ -163,13 +195,17 @@ def _line(driver, statement):
 
 
 class LightningLoggingTest(unittest.TestCase):
-    """P9.L2: the log output and the logging state are the same whether Lightning is imported by ``set_log_level``
-    (as before), before it, or by a second ``set_log_level`` after a ``set_log_level(..., defer_lightning=True)``; and
-    when Lightning was imported between the two, from the second call on. At ``info`` Lightning's INFO lines (a
-    Trainer's 'GPU available: ...') stay hidden, at ``debug`` they show; the rank prefix is the launcher's."""
+    """P9.L2, P12 C7: the log output and the logging state of a pass command, ``set_log_level`` then
+    ``import_lightning``, are those of ``set_log_level`` with Lightning imported first, as every command but two set
+    up logging before C7 ("imported before"); also when Lightning was imported between the two (from
+    ``import_lightning`` on), with ``set_log_level`` or ``import_lightning`` called twice, with Lightning imported
+    between two ``set_log_level`` calls, and with a set-up and an import for each of two passes. At ``info``
+    Lightning's INFO lines (a Trainer's 'GPU available: ...') stay hidden, at ``debug`` they show; the rank prefix is
+    the launcher's."""
 
-    MODES = ("by set_log_level", "imported before", "deferred", "deferred, imported meanwhile")
-    CONFIGURED_BEFORE = ("configured before, by set_log_level", "configured before, deferred")
+    MODES = ("imported before", "by import_lightning", "imported meanwhile", "set up twice",
+             "imported meanwhile, set up twice", "called twice", "two passes")
+    CONFIGURED_BEFORE = ("configured before, imported before", "configured before, by import_lightning")
 
     def setUp(self):
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -189,10 +225,10 @@ class LightningLoggingTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return _TIME.sub("TIME", result.stderr), json.loads(result.stdout)
 
-    def test_lightning_imported_before_by_or_after_set_log_level(self):
+    def test_lightning_imported_before_set_log_level_or_by_import_lightning(self):
         for level in LogLevel:
             runs = {mode: self.run_driver(_LIGHTNING_DRIVER, mode, level.value) for mode in self.MODES}
-            stderr, state = runs["by set_log_level"]
+            stderr, state = runs["imported before"]
             lines = stderr.splitlines()
             with self.subTest(level=level):
                 self.assertEqual(lines[0], "=== set up", stderr)
@@ -218,15 +254,15 @@ class LightningLoggingTest(unittest.TestCase):
                 with self.subTest(level=level, mode=mode):
                     other, other_state = runs[mode]
                     self.assertEqual(other_state, state)
-                    if mode == "deferred, imported meanwhile":  # what that import logged is not compared
+                    if mode.startswith("imported meanwhile"):  # what that import logged is not compared
                         self.assertEqual(other.partition("=== set up")[2], stderr.partition("=== set up")[2])
                     else:
                         self.assertEqual(other, stderr)
 
     def test_a_root_logger_configured_before(self):
         """With the root logger configured before ``set_log_level`` (in process), Lightning gives its loggers no
-        handler of their own, and a deferred set-up imports it with the root logger at the level it found: the same
-        output and state as ``set_log_level(level)``."""
+        handler of their own, and ``import_lightning`` imports it with the root logger at the level ``set_log_level``
+        found: the same output and state as with Lightning imported before ``set_log_level``."""
         for level in LogLevel:
             (stderr, state), (other, other_state) = (self.run_driver(_LIGHTNING_DRIVER, mode, level.value)
                                                      for mode in self.CONFIGURED_BEFORE)
@@ -236,28 +272,39 @@ class LightningLoggingTest(unittest.TestCase):
                 self.assertEqual("GPU available" in stderr, level is not LogLevel.info, stderr)
                 self.assertEqual((other, other_state), (stderr, state))
 
-    def test_the_deferred_set_up_imports_nothing_heavy(self):
-        """With ``defer_lightning=True`` the records come in the format of the level, the rank prefix included, as
-        after ``set_log_level(level)``, with nothing imported that imports torch (the hook; ``RankFilter`` imported
-        torch.distributed at the first record before P9.L2), and the progress bars are left alone (no
-        HF_HUB_DISABLE_PROGRESS_BARS)."""
+    def test_set_log_level_imports_nothing_heavy(self):
+        """``set_log_level`` (the set-up of every command; ``defer_lightning=True``'s before P12 C7): the records come
+        in the format of the level, the rank prefix included, as with Lightning imported first, with nothing imported
+        that imports torch (the hook; ``RankFilter`` imported torch.distributed at the first record before P9.L2), and
+        the progress bars are left alone (no HF_HUB_DISABLE_PROGRESS_BARS)."""
         for level in LogLevel:
             with self.subTest(level=level):
-                deferred, state = self.run_driver(_DEFERRED_DRIVER, "deferred", level.value, hook=True)
+                alone, state = self.run_driver(_SET_UP_DRIVER, "alone", level.value, hook=True)
                 self.assertEqual(state, {"HF_HUB_DISABLE_PROGRESS_BARS": None})
-                self.assertEqual(deferred, self.run_driver(_DEFERRED_DRIVER, "by set_log_level", level.value)[0])
-                self.assertIn("[proc-3] fm warning" if level is LogLevel.info else "- [proc-3] - WARNING - ", deferred)
+                self.assertEqual(alone, self.run_driver(_SET_UP_DRIVER, "imported before", level.value)[0])
+                self.assertIn("[proc-3] fm warning" if level is LogLevel.info else "- [proc-3] - WARNING - ", alone)
+
+    def test_logging_set_up_anew_before_import_lightning(self):
+        """When the logging was set up anew after ``set_log_level`` (its root handler is gone), ``import_lightning``
+        only imports Lightning: the other set-up stays."""
+        for level in LogLevel:
+            with self.subTest(level=level):
+                stderr, state = self.run_driver(_LIGHTNING_DRIVER, "set up anew", level.value)
+                root = state["loggers"]["root"]
+                self.assertEqual([h[2] for h in root["handlers"]], ["set up anew: %(message)s"], stderr)
+                self.assertEqual(root["level"], logging.INFO)
+                self.assertIn("set up anew: fm warning", stderr.splitlines())
 
     def test_the_progress_bars_when_huggingface_hub_is_imported(self):
-        """At ``info`` the deferred set-up disables the Hugging Face progress bars as before when huggingface_hub is
+        """At ``info`` ``set_log_level`` disables the Hugging Face progress bars as before when huggingface_hub is
         already imported."""
         from huggingface_hub.utils import are_progress_bars_disabled, enable_progress_bars
         try:
             with _logging_restored():
                 enable_progress_bars()
-                set_log_level(LogLevel.debug, defer_lightning=True)
+                set_log_level(LogLevel.debug)
                 self.assertFalse(are_progress_bars_disabled())
-                set_log_level(LogLevel.info, defer_lightning=True)
+                set_log_level(LogLevel.info)
                 self.assertTrue(are_progress_bars_disabled())
         finally:
             enable_progress_bars()

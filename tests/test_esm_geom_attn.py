@@ -74,7 +74,8 @@ class GeomAttnOffTest(unittest.TestCase):
         self.assertEqual(self._geom_blocks(), [0])
 
     def test_flag_restored_when_esm3_raises(self):
-        with mock.patch.object(self.model, "forward_and_sample", side_effect=RuntimeError("out of memory")):
+        block = self.model.transformer.blocks[5]
+        with mock.patch.object(block, "forward", side_effect=RuntimeError("out of memory")):
             with self.assertRaisesRegex(RuntimeError, "out of memory"):
                 loaders.per_residue_embedding(self.model, self.proteins[0][1])
         self.assertEqual(self._geom_blocks(), [0])
@@ -112,7 +113,8 @@ class GeomAttnOffTest(unittest.TestCase):
 
 
 class _FakeEsm3:
-    """Stands in for ESM3 without weights: records the geometric-attention flag each forward sees.
+    """Stands in for ESM3 without weights: records the geometric-attention flag each forward sees (``rows``, which
+    :func:`_fake_forward_rows` runs in place of ``loaders._forward_rows``).
 
     A forward of a protein named in ``hold`` signals ``inside`` and waits for ``release``.
     """
@@ -127,12 +129,16 @@ class _FakeEsm3:
     def encode(self, protein):
         return protein
 
-    def forward_and_sample(self, protein, config):
+    def rows(self, protein):
         self.seen[protein.name] = self.block.use_geom_attn
         if protein.name in self.hold:
             self.inside.set()
             self.release.wait(10)
-        return SimpleNamespace(per_residue_embedding=torch.zeros(3, 4))
+        return torch.zeros(3, 4)
+
+
+def _fake_forward_rows(model, protein_tensor):
+    return model.rows(protein_tensor)
 
 
 class GeomAttnThreadSafetyTest(unittest.TestCase):
@@ -140,6 +146,9 @@ class GeomAttnThreadSafetyTest(unittest.TestCase):
 
     SEQUENCE = SimpleNamespace(name="sequence", coordinates=None)
     STRUCTURE = SimpleNamespace(name="structure", coordinates=object())
+
+    def setUp(self):
+        self.enterContext(mock.patch.object(loaders, "_forward_rows", _fake_forward_rows))
 
     def _in_thread(self, model, protein):
         thread = threading.Thread(target=loaders.per_residue_embedding, args=(model, protein))
@@ -178,8 +187,7 @@ class GeomAttnThreadSafetyTest(unittest.TestCase):
         test_path = os.path.dirname(__file__)
         cif = f"{test_path}/resources/pdb/2uzi.cif"
         fake = _FakeEsm3()
-        fake.forward_and_sample = lambda protein, config: SimpleNamespace(
-            per_residue_embedding=torch.zeros(len(protein) + 2, 4))
+        fake.rows = lambda protein: torch.zeros(len(protein) + 2, 4)
         spy = mock.Mock(wraps=loaders.per_residue_embedding)
         with mock.patch("foldmatch.foldmatch._load_res_model", return_value=fake), \
                 mock.patch("foldmatch.foldmatch._load_model", return_value=lambda x: x), \

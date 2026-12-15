@@ -1,18 +1,12 @@
-import argparse
-
-import torch
-from esm.models.esm3 import ESM3
-from esm.sdk.api import ESMProtein, SamplingConfig
-from esm.utils.constants.models import ESM3_OPEN_SMALL
-from esm.utils.structure.protein_chain import ProteinChain
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import Dataset
 import pandas as pd
 
 from foldmatch.dataset.utils import CHAIN_LIST_DEFAULT_NAME, get_structure_location, list_source, read_chain_list, \
     refuse_repeated_names, refuse_shared_names
 from foldmatch.types.api_types import StructureFormat, StructureLocation, SrcLocation, FileOrStreamTuple
 from foldmatch.utils.data import stringio_from_url
-from foldmatch.utils.structure_parser import rename_atom_attr, filter_residues, protein_chain_iter
+from foldmatch.utils.esm.chain_parser import parse_chain
+from foldmatch.utils.structure_parser import protein_chain_iter
 from foldmatch.utils.structure_provider import StructureProvider
 
 
@@ -73,10 +67,7 @@ class EsmProtFromChain(Dataset):
         if atom_ch is None:
             raise IOError(f"No protein chain found for {src_name}.{chain_id} in structure {src_structure}.")
         try:
-            atom_ch = filter_residues(atom_ch)
-            atom_ch = rename_atom_attr(atom_ch)
-            protein_chain = ProteinChain.from_atomarray(atom_ch)
-            protein_chain = ESMProtein.from_protein_chain(protein_chain)
+            _, protein_chain = parse_chain(atom_ch)
         except Exception as e:
             raise IOError(f"Error while creating ESMProtein from structure chain {src_name}.{chain_id}: {e}")
 
@@ -85,34 +76,3 @@ class EsmProtFromChain(Dataset):
 
         return protein_chain, item_name
 
-
-if __name__ == '__main__':
-
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--file_list', type=argparse.FileType('r'), required=True)
-    args = parser.parse_args()
-
-    dataset = EsmProtFromChain(
-        src_stream=args.file_list,
-        src_location=SrcLocation.file,
-        structure_format=StructureFormat.bciff,
-    )
-
-    esm3 = ESM3.from_pretrained(
-        ESM3_OPEN_SMALL,
-        torch.device("cpu")
-    )
-
-    dataloader = DataLoader(
-        dataset,
-        batch_size=2,
-        collate_fn=lambda _: _
-    )
-
-    for _batch in dataloader:
-        for esm_prot, prot_name in _batch:
-            protein_tensor = esm3.encode(esm_prot)
-            embeddings = esm3.forward_and_sample(
-                protein_tensor, SamplingConfig(return_per_residue_embeddings=True)
-            ).per_residue_embedding
-            print(prot_name, embeddings.shape)

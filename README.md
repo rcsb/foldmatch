@@ -1,6 +1,6 @@
 # FoldMatch
 
-**Version** 0.18.0
+**Version** 0.19.0
 
 
 ## Overview
@@ -48,14 +48,18 @@ pip install -e .
 **Requirements:**
 
 - Python ≥ 3.12
-- ESM 3.2.3
+- ESM 3.5.1, with huggingface-hub 1.8.0 and transformers 5.17.0
+- PyTorch 2.11 or later (esm 3.5.1's requirement). FoldMatch is checked with 2.15.0 (the version `uv.lock` pins) on
+  Linux and with 2.11.0 on macOS. On Linux, PyTorch from PyPI uses CUDA 13: a GPU host needs an NVIDIA driver of
+  release 580 or later (with an older one, torch sees no GPU, and FoldMatch's default device is then the CPU). On
+  macOS, Apple silicon with macOS 14 or later (the PyTorch and `faiss-cpu` wheels)
 - Lightning 2.6.1
 - Typer 0.24.1
 - Biotite 1.7.1
 - FAISS 1.15.1 (the `faiss-cpu` wheel)
 - igraph 1.0.0
 - SciPy 1.18.1 (the structural Stage 2 of assemblies)
-- PyTorch with CUDA support (recommended for GPU acceleration)
+- A CUDA GPU (recommended for ESM3)
 - A C compiler (GCC 12 or later, or Clang 14 or later) when FoldMatch is built from source (an install from the
   sdist, `pip install -e .`): it compiles two native libraries, the Smith-Waterman kernel of the sequence search's
   Stage 2 and `_fmstruct`, the kernels of the structural search (`--scoring structure`). The platform wheels (Linux
@@ -215,7 +219,7 @@ fm-embedding from-sequences chain --fasta-file seqs.fasta --output-folder out/se
 fm-search build embeddings --embedding-folder out/seq-chain --output-db db/chains
 ```
 
-`from-structures chain` takes `--output-codes-folder FOLDER` too, and writes each chain's **structure codes**: the 8-byte esm-codes-s8 codes, computed from ESM3 with the chain's coordinates (the codes that `fm-search build structures --structure-store` stores; the sequence-only esm-codes-v1 codes are never computed from structures). Each row is one residue of the chain, in the order ESM3 reads it (row `i` is row `i + 1` of `from-structures residue`'s embeddings), with its chain (`label_asym_id` for mmCIF, the chain id for PDB files), residue number (`label_seq_id` for mmCIF, the author number for PDB files) and insertion code, so that the codes are matched to the structure by residue, never by position; `--include-ca` adds the residue's CA coordinates (float32 as parsed; empty in csv, NaN in pt, null in json, NaN in parquet for a residue without a CA atom). Files and checks are those of the sequence codes, with these layouts:
+`from-structures chain` takes `--output-codes-folder FOLDER` too, and writes each chain's **structure codes**: the 8-byte esm-codes-s8 codes, computed from ESM3 with the chain's coordinates (the codes that `fm-search build structures --structure-store` stores; the sequence-only esm-codes-v1 codes are never computed from structures). Each row is one residue of the chain, in the order ESM3 reads it (row `i` is row `i + 1` of `from-structures residue`'s embeddings), with its chain (`label_asym_id` for mmCIF, the chain id for PDB files), residue number (`label_seq_id` for mmCIF, the author number for PDB files) and insertion code, so that the codes are matched to the structure by residue, never by position; `--include-ca` adds the residue's CA coordinates (float32, as ESM3 reads them: rounded to 0.001 Å; empty in csv, NaN in pt, null in json, NaN in parquet for a residue without a CA atom). Files and checks are those of the sequence codes, with these layouts:
 
 | Format | Structure-code files | Layout |
 |---|---|---|
@@ -383,7 +387,7 @@ A row that is not `ok` scores 0 (`tm`, `qtm`, `ttm` 0.0000, `n_aligned` and `n_c
 - **Threads.** The structural scoring (the reranks, `score_chains`, `score_assemblies`, `align_chains`, `align_assemblies` and the construction of an `AssemblyRecord`) runs BLAS at one thread (threadpoolctl) while it runs, process-wide: other threads of the process (torch, FAISS) run BLAS at one thread meanwhile, and so does an OpenMP BLAS's runtime. The thread counts are restored afterwards. threadpoolctl cannot limit Apple Accelerate (numpy's BLAS on macOS). A worker process forked after a structural call reuses its parent's list of BLAS libraries instead of listing them again, which crashes a forked child with libffi 3.5 or later (Linux); a child whose parent called threadpoolctl directly can still crash that way, so start such workers with `spawn`.
 - **From Python.** The per-pair alignment of the chain path is `foldmatch.structural.chain.align_chains` (residue pairs and superposition). That of the assembly path is `foldmatch.structural.assembly.align_assemblies`, which returns the pair's row (`score`), the final chain mapping (`chain_pairs`: query chain, target chain and their number of residue pairs, a chain being a `(chain, copy)` key), the residue pairs of the final score in order (`query_keys`, `target_keys`), which of them lie within d8 (`within_d8`) and the superposition of `max(qtm, ttm)` (`transform`: `(R, t)` with `x_target = R @ x_query + t`). A residue key is `(chain, copy, res_id, ins_code)`: the chain (`label_asym_id` for mmCIF, the chain id for PDB files), its copy in the assembly (0 for the first or only one), the residue number (`label_seq_id` for mmCIF, the author number for PDB files) and the insertion code (`""` for none). A pair that is not `ok` has empty fields and `transform` `None`.
 
-`query structures` searches with every structure file of `--structure-folder` (`--file-extension`, default by format) in one run: the models are loaded once, and each protein chain of each file is a query named `<file stem>.<chain>`, as the build names it; with `--granularity assembly` each file's whole structure is one query, `<file stem>-0`. A file without a chain to embed, or longer than `--max-res`, is skipped with a warning.
+`query structures` searches with every structure file of `--structure-folder` (`--file-extension`, default by format) in one run: the models are loaded once, and each protein chain of each file is a query named `<file stem>.<chain>`, as the build names it; with `--granularity assembly` each file's whole structure is one query, `<file stem>-0`. A file without a chain to embed, with a protein chain whose ESM3 input FoldMatch refuses (see *Python API*), or longer than `--max-res`, is skipped with a warning.
 
 #### Two-stage sequence search (exact identity)
 
@@ -450,6 +454,10 @@ model.load_models()  # Auto-detects CUDA
 ```
 
 A protein chain is embedded only if it has at least `min_res` residues (default 10), counted as polymer amino-acid residues: free amino acids are not counted. With `max_res` (default `None`, no limit), a structure method raises `ValueError`, before any ESM3 pass, when the protein chains it is about to embed have more than `max_res` residues together, counted the same way: the chains with `chain_id` (in an assembly, one per copy), else every protein chain of the structure or assembly. `sequence_embedding` raises `ValueError` when the sequence is shorter than `min_res` or longer than `max_res`.
+
+A protein chain whose atoms ESM3 cannot take (a coordinate at or beyond ±1e5 Å, no atom with finite coordinates, an atom name over 4 characters, an insertion code over 1 character, non-ASCII text or a line break in an atom name, residue name or insertion code) raises `foldmatch.utils.esm.chain_parser.ChainParseError`, a `ValueError` naming the chain and the reason, before that chain's ESM3 pass (the chains before it in the structure have already been embedded). The methods return float32 tensors with no autograd history: ESM3 and the aggregator run under `torch.inference_mode`, and their results are copied outside it.
+
+**Long chains.** With structure input, chains over 2,000 residues run ESM3's geometric attention and its structure encoder's k-NN graph in blocks, so the memory of these two steps no longer grows with the square of the length. On an A100-80GB, a 12,000-residue chain (3OG2 chain A repeated) took 17.5 GiB in all and 6.4 s (FoldMatch 0.17.0 ran out of memory at 4,000 residues, as does 0.18.0, whose ESM3 code is 0.17.0's), the structure encoder setting the peak. Chains of 2,000 residues or fewer are not split, so their memory still grows with the square of the length: on an A100-40GB, a 1,962-residue chain took 19.4 GiB and a 2,004-residue chain 5.2 GiB. A 40,000-residue sequence took 4.4 GiB (A100-40GB). `max_res` bounds what one call may take.
 
 ### Methods
 
@@ -588,7 +596,7 @@ Aggregate residue embeddings into a single structure-level vector.
 **Parameters:**
 - `residue_embedding`: `torch.Tensor` from any of the residue embedding methods (for `residue_embedding_by_chain` and `residue_embedding_by_assembly`, a value of their dict)
 
-**Returns:** `torch.Tensor` of shape `[1536]`
+**Returns:** `torch.Tensor` of shape `[1536]`: a copy, made outside `torch.inference_mode`, with no autograd history. The aggregator runs under inference mode, and its parameters do not require grad; to train it, call `requires_grad_(True)` on the module (`foldmatch.utils.model.get_aggregator_model` returns one).
 
 ```python
 residue_emb = model.residue_embedding("1abc.cif", chain_id="A")
@@ -792,6 +800,13 @@ The embedding model is trained to predict structural similarity by approximating
 ### **Protein Language Model (PLM)**
 Residue-wise embeddings of protein structures are computed using the [ESM3](https://www.evolutionaryscale.ai/) generative protein language model.
 
+FoldMatch runs ESM3 with esm 3.5.1, in its own way where it saves time or memory. Its rows are those of esm's own code, bit for bit, except that on the CPU and Apple GPUs the blocks of **Long chains** below can change the last float32 bits of the rows of a chain over 2,000 residues:
+
+- **Parse.** FoldMatch makes ESM3's input from each protein chain's atoms itself (`foldmatch.utils.esm.chain_parser`), with coordinates rounded to 0.001 Å as esm's PDB text round trip rounded them: every chain that round trip read gets the same input, faster and with its true residue numbers, and chains it could not write (coordinates beyond the PDB columns, NaN atoms) are embedded too.
+- **Load.** ESM3 is built without initialising its weights, and the tensors of the weights file become its parameters: memory-mapped and cast once to float32 on the CPU and Apple GPUs, read onto the GPU and kept bfloat16 on CUDA.
+- **Forward.** ESM3 runs under `torch.inference_mode` and stops after its last transformer block, whose output is the rows; the output heads are not run.
+- **Long chains.** For chains over 2,000 residues, the geometric attention of ESM3's first block and the k-NN graph of its structure encoder run in blocks of 2^18 query-key pairs.
+
 ### **Residue Embedding Aggregator**
 The aggregation component consists of six transformer encoder layers, each with a 3,072-neuron feedforward layer and ReLU activations. After processing through these layers, a summation pooling operation is applied, followed by 12 fully connected residual layers and a final linear layer that produce a single 1,536-dimensional vector.
 
@@ -811,7 +826,7 @@ pytest
 
 ### macOS notes
 
-**The problem.** PyPI wheels for `faiss-cpu` and `torch` (pulled in via `lightning`) each bundle their own copy of `libomp.dylib`. On macOS, both copies get loaded into the same Python process. Whenever FAISS enters an OpenMP-parallel section (batched search with more than one query vector, `IndexHNSWFlat` graph construction, IVF-PQ training) the second OpenMP runtime fails to `pthread_mutex_init` and the call deadlocks — the CLI appears to hang indefinitely — or the process crashes (a segmentation fault at `OMP_NUM_THREADS=4` on an M1 Max, with torch 2.11 and `faiss-cpu` 1.13.2 or 1.15.1). Linux installs are unaffected: there the copies are GNU `libgomp` builds, which can be loaded together, and FoldMatch's commands, which load torch first, run FAISS on torch's copy.
+**The problem.** PyPI wheels for `faiss-cpu` and `torch` (pulled in via `esm` and `lightning`) each bundle their own copy of `libomp.dylib`. On macOS, both copies get loaded into the same Python process. Whenever FAISS enters an OpenMP-parallel section (batched search with more than one query vector, `IndexHNSWFlat` graph construction, IVF-PQ training) the second OpenMP runtime fails to `pthread_mutex_init` and the call deadlocks — the CLI appears to hang indefinitely — or the process crashes (a segmentation fault at `OMP_NUM_THREADS=4` on an M1 Max, with torch 2.11 and `faiss-cpu` 1.13.2 or 1.15.1). Linux installs are unaffected: there the copies are GNU `libgomp` builds, which can be loaded together, and FoldMatch's commands, which load torch first, run FAISS on torch's copy.
 
 **Affected commands** on macOS without mitigation:
 
@@ -841,6 +856,8 @@ Single-query paths (`fm-search query structure`, small `--index-type flat` build
    Sidesteps the parallel section entirely. Toolkit works, but FAISS runs single-threaded so large builds and queries are slower.
 
 **What this package does by default.** To prevent macOS users from hitting a silent hang out of the box, `foldmatch/__init__.py` calls `os.environ.setdefault("OMP_NUM_THREADS", "1")` on `darwin` only — before any `torch` or `faiss` import. This is option 2 above, applied automatically. Linux installs are not touched (the branch is skipped). A user on macOS who has fixed their environment per option 1 can opt back into parallelism by exporting `OMP_NUM_THREADS=N` before launching Python — `setdefault` respects an existing value.
+
+With two copies of `libomp.dylib` loaded, the second one also aborts the process at its start-up (OMP Error #15: `Initializing libomp.dylib, but found libomp.dylib already initialized`) unless `KMP_DUPLICATE_LIB_OK` is set. `foldmatch/__init__.py` therefore also sets `KMP_DUPLICATE_LIB_OK=True` and `KMP_INIT_AT_FORK=FALSE` on `darwin` (with `setdefault`, so values you export are kept). These are the values scikit-learn's import sets, which the command-line tools used to get through Lightning; since 0.19.0 most commands do not import Lightning, and a program that imports FoldMatch, torch and FAISS without scikit-learn gets them too.
 
 ---
 

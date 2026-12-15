@@ -3408,8 +3408,8 @@ class LaterRefusalsBeforeTorchTest(_HookedCommands, _Sealing):
     """P9.L2: the refusals of step 2 up to its index phase, and every refusal of the seal, come before torch or
     Lightning is imported, through the ``fm-search`` console script with ``_NO_HEAVY_IMPORTS`` (before, they came
     after ``set_log_level``'s Lightning import: minutes from a cold file system on a compute node). The control: with
-    nothing to refuse, step 2 reaches its deferred Lightning import after its last check before the index phase; the
-    seal seals without any of them."""
+    nothing to refuse, step 2 reaches its torch import after its last check before the index phase (Lightning's
+    before P12 C7); the seal seals without any of them."""
 
     def setUp(self):
         super().setUp()
@@ -3500,46 +3500,51 @@ class LaterRefusalsBeforeTorchTest(_HookedCommands, _Sealing):
                 self.assertIn("[proc-0] Run run sealed: 2 entries in 1 shard(s) of 1 rank(s)", result.stderr)
                 self.assertTrue(split_run.read_run_record(shards / "emb_run.run.json")["sealed"])
 
-    def test_the_hook_stops_step_2_at_its_deferred_lightning_import(self):
-        """The control: with nothing to refuse, step 2 logs its last line before the index phase, then imports
-        Lightning in set_log_level's second call, which the hook stops; without the hook it builds the database."""
+    def test_the_hook_stops_step_2_at_its_torch_import(self):
+        """The control: with nothing to refuse, step 2 logs its last line before the index phase, then imports torch
+        before the index phase (P12 C7: before it, Lightning in set_log_level's second call), which the hook stops;
+        without the hook it builds the database, without Lightning (no pass runs)."""
         self.embed(fasta=self.fasta)
         args = _index_args(self.fasta, self.db, self.shards)
         result = self.run_command("fm-search", args)
         self.assertEqual(result.returncode, 97, result.stderr)
         *_, building, forbidden, end = result.stderr.split("\n")
         self.assertTrue(building.startswith(f"[proc-0] Building {self.db} from run run in "), result.stderr)
-        self.assertEqual((forbidden, end),
-                         ("FORBIDDEN IMPORT: lightning (from foldmatch.cli.args_utils._import_lightning)", ""))
+        self.assertEqual((forbidden, end), ("FORBIDDEN IMPORT: torch (from foldmatch.cli.search._import_torch)", ""))
         Path(f"{self.db}.build.lock").unlink()  # the hook ended the process inside the lock
         result = self.run_command("fm-search", args, hook=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"[proc-0] Database {self.db} built from run run in ", result.stderr)
 
     def test_set_log_level_and_the_build_time(self):
-        """In process: step 2 sets up logging without Lightning, then again before EmbeddingComputer, which imports
-        it; the build's time leaves that import out, as before. The seal sets up logging once, without Lightning."""
+        """In process: step 2 sets up logging once and never imports Lightning (P12 C7: before it, a second
+        set_log_level imported it before EmbeddingComputer); the build's time leaves out the torch import before the
+        index phase, as it left out that one. The seal sets up logging once, without Lightning."""
         self.embed(fasta=self.fasta)
         calls = []
 
-        def slow_import(level, defer_lightning=False):
-            calls.append((level, defer_lightning))
-            if not defer_lightning:
-                time.sleep(1.5)
+        def slow_import():
+            calls.append("torch")
+            time.sleep(1.5)
 
-        with mock.patch.object(search, "set_log_level", side_effect=slow_import), \
+        with mock.patch.object(search, "set_log_level", side_effect=calls.append), \
+                mock.patch.object(search, "_import_torch", side_effect=slow_import), \
+                mock.patch.object(search, "import_lightning") as import_lightning, \
                 self.assertLogs(level="INFO") as logs:
             self.built(fasta=self.fasta)
-        self.assertEqual(calls, [(LogLevel.info, True), (LogLevel.info, False)])
+        self.assertEqual(calls, [LogLevel.info, "torch"])
+        import_lightning.assert_not_called()
         [built] = [r.getMessage() for r in logs.records if " built from run run in " in r.getMessage()]
         self.assertLess(float(built.rsplit(" in ", 1)[1].removesuffix(" s")), 1.5, built)
         calls.clear()
         unrecorded = self.tmp / "unrecorded"
         unrecorded.mkdir()
         self.embed(fasta=self.fasta, shards=unrecorded, db=self.tmp / "other").unlink()
-        with mock.patch.object(search, "set_log_level", side_effect=slow_import):
+        with mock.patch.object(search, "set_log_level", side_effect=calls.append), \
+                mock.patch.object(search, "import_lightning") as import_lightning:
             self.sealed("--min-res-n", "0", fasta=self.fasta, shards=unrecorded)
-        self.assertEqual(calls, [(LogLevel.info, True)])
+        self.assertEqual(calls, [LogLevel.info])
+        import_lightning.assert_not_called()
 
 
 class CommandLineTest(unittest.TestCase):

@@ -1,13 +1,13 @@
 import torch
 from esm.sdk.api import ESMProtein
-from esm.utils.structure.protein_chain import ProteinChain
 
 from foldmatch.types.api_types import StreamSrc, StructureFormat
+from foldmatch.utils.esm.chain_parser import parse_chain
 from foldmatch.utils.esm.loaders import per_residue_embedding
 from foldmatch.utils.model import get_aggregator_model, get_residue_model
 from foldmatch.utils.sequence import normalize_sequence
-from foldmatch.utils.structure_parser import get_structure_from_src, filter_residues, rename_atom_attr, \
-    protein_chains_with_sizes, WHOLE_FILE_ASSEMBLY_ID
+from foldmatch.utils.structure_parser import get_structure_from_src, protein_chains_with_sizes, \
+    WHOLE_FILE_ASSEMBLY_ID
 
 
 class FoldMatch:
@@ -171,8 +171,14 @@ class FoldMatch:
             self,
             residue_embedding: torch.Tensor
     ):
+        """The aggregator's vector of ESM3 rows (one chain's ``[L + 2, 1536]``, or several chains' concatenated): the
+        aggregator runs under ``torch.inference_mode()`` (its parameters never require grad), and the vector returned
+        is a copy made after leaving inference mode, so outside it the vector is a normal tensor that can be changed in
+        place (inside an enclosing inference mode the copy is an inference tensor)."""
         self.__check_aggregator_embedding()
-        return self.__aggregator_embedding(residue_embedding)
+        with torch.inference_mode():
+            vector = self.__aggregator_embedding(residue_embedding)
+        return vector.clone()
 
     def chain_vector(
             self,
@@ -180,10 +186,11 @@ class FoldMatch:
     ):
         """The chain vector of ONE chain's ESM3 rows ``[L + 2, 1536]`` (float32 ``[d]``): the aggregator on that chain
         alone, as an assembly build records it (:func:`foldmatch.utils.data.chain_vector`; the structural Stage 2's
-        per-chain gate)."""
+        per-chain gate). As :meth:`aggregator_embedding`, the vector returned is a copy made after leaving inference
+        mode, so outside it the vector is a normal tensor that can be changed in place."""
         from foldmatch.utils.data import chain_vector
         self.__check_aggregator_embedding()
-        return chain_vector(self.__aggregator_embedding, rows)
+        return chain_vector(self.__aggregator_embedding, rows).clone()
 
     def __protein_chains(self, structure, chain_id=None, assembly_id=None):
         # The protein chains to embed (protein_chain_iter's), refused before any ESM3 pass when they have more than
@@ -207,16 +214,15 @@ class FoldMatch:
                              f"residues (max {self.max_res} residues)")
 
     def __chain_embedding(self, atom_ch, geometry: bool = False):
-        # One protein chain, read as the build reads it (EsmProtFromStructure, EsmAssemblyFromStructure); with
-        # geometry, (rows, ChainGeometry) as the build's structure records take it
+        # One protein chain, read as the build reads it (parse_chain: EsmProtFromStructure, EsmAssemblyFromStructure);
+        # with geometry, (rows, ChainGeometry) as the build's structure records take it. A chain the parse refuses is
+        # refused before ESM3 (ChainParseError, a ValueError naming the chain and the reason)
         name = str(atom_ch.chain_id[0])
-        atom_ch = filter_residues(atom_ch)
-        protein_chain = ProteinChain.from_atomarray(rename_atom_attr(atom_ch))
+        protein_chain, protein = parse_chain(atom_ch)
         geo = None
         if geometry:
             from foldmatch.structural.records import chain_geometry
-            geo = chain_geometry(atom_ch, protein_chain, name)          # refused before ESM3 if keys differ
-        protein = ESMProtein.from_protein_chain(protein_chain)
+            geo = chain_geometry(protein_chain, name)          # refused before ESM3 (records mode)
         rows = per_residue_embedding(self.__residue_embedding, protein)
         return (rows, geo) if geometry else rows
 
@@ -235,6 +241,7 @@ def _load_model(device=None):
     aggregator_model = get_aggregator_model(device=device)
     aggregator_model.to(device)
     aggregator_model.eval()
+    aggregator_model.requires_grad_(False)  # inference only: autograd never records the aggregator's work
     return aggregator_model
 
 

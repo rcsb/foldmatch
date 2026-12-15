@@ -37,21 +37,23 @@ class RankFilter(logging.Filter):
         return True
 
 
-#: ``(level, has handlers)`` of the root logger when ``set_log_level(..., defer_lightning=True)`` first ran with
-#: Lightning not imported: the state in which ``set_log_level`` imports Lightning when it is called again.
-_ROOT_BEFORE_LIGHTNING = {}
+#: What ``set_log_level`` leaves for :func:`import_lightning` while Lightning is not imported: ``"root"``, the root
+#: logger's ``(level, has handlers)`` before the first ``set_log_level`` call (the state in which Lightning's import
+#: sets up its loggers, as when ``set_log_level`` imported it first); ``"level"``, the :class:`LogLevel` of the last
+#: call; ``"handler"``, the root handler that call installed. Cleared by :func:`import_lightning`.
+_LIGHTNING_PENDING = {}
 
 
-def _import_lightning():
-    """Import Lightning, as ``set_log_level`` does before it sets up logging.
+def _import_lightning(before):
+    """Import Lightning as if the root logger were still in ``before``, ``(level, has handlers)``, the state
+    ``set_log_level`` found (``None``: a plain import).
 
     Lightning sets up its loggers when it is imported, from the state of the root logger: when it has no handler,
     'lightning.pytorch' and 'lightning.fabric' get handlers of their own and stop propagating, and other libraries it
-    imports log as the root logger then allows (matplotlib's DEBUG records, say). After a ``set_log_level(...,
-    defer_lightning=True)`` the import runs with the root logger's handlers and level as that call found them, so that
-    it sets up the same loggers as before the call; when Lightning was imported meanwhile with the handler that call
-    added, those two loggers get the handlers it would have given them."""
-    before = _ROOT_BEFORE_LIGHTNING.pop("root", None)
+    imports log as the root logger then allows (matplotlib's DEBUG records, say). The import runs with the root logger's
+    handlers and level as ``set_log_level`` found them, so that it sets up the same loggers as when it came before
+    ``set_log_level``; when Lightning was imported meanwhile with the handler ``set_log_level`` added, those two loggers
+    get the handlers it would have given them."""
     if "lightning" in sys.modules:
         if before is not None and not before[1]:
             for name in ("lightning.fabric", "lightning.pytorch"):
@@ -81,33 +83,34 @@ def _import_lightning():
         root.setLevel(level)
 
 
-def set_log_level(level: LogLevel, *, defer_lightning: bool = False):
-    """Set up logging for a command at ``level`` (``--log-level``): ``info``, ``warn`` or ``debug``, the values of
-    :class:`LogLevel`. Any other value is refused with ``ValueError``.
+def import_lightning():
+    """Import Lightning for a command's Lightning pass (a ``Trainer``), with the log output of ``set_log_level``.
 
-    Lightning is imported first (:func:`_import_lightning`), so that the levels set here for its loggers, and at
-    ``info`` the filter that ignores every warning, come after those its import sets. Its import also brings torch
-    and (through torchmetrics and transformers) scikit-learn, which sets ``KMP_DUPLICATE_LIB_OK``: the commands rely
-    on that state, as on torch being loaded before FAISS (on macOS a process that runs both, each with its own
-    libomp, aborts or crashes otherwise).
+    The command-line tools call it just before the first module that imports Lightning is imported for a pass (an
+    inference module, a LightningModule, a prediction writer); commands that run no pass never call it, and never
+    import Lightning (P12 C7: the import takes 1.9 s on a Mac, minutes from a cold file system on a compute node).
+    After a ``set_log_level(level)`` it imports Lightning in the root logger's state that call found
+    (:func:`_import_lightning`), then sets up logging at ``level`` again, so that the levels of Lightning's loggers,
+    and at ``info`` the filter that ignores every warning and the disabled Hugging Face progress bars, come after what
+    its import set: the output and the logging state of a command are those it had when ``set_log_level`` imported
+    Lightning first. Its import brings torch before any FAISS import of the pass.
 
-    ``defer_lightning=True`` sets up the same logging without importing Lightning or anything that imports torch, for
-    a command whose refusals should come within seconds of its launch (``build sequences-index`` and ``build
-    sequences-seal``; the import takes minutes from a cold file system on a compute node). Such a command calls
-    ``set_log_level(level)`` again before anything that imports torch, Lightning or FAISS (the seal imports none):
-    that call imports Lightning as this one would have, then sets up logging again, so that the process ends in the
-    state ``set_log_level(level)`` leaves.
-    Meanwhile the Hugging Face progress bars are left as they are, unless huggingface_hub is already imported (no
-    download comes before the second call)."""
-    try:
-        level = LogLevel(level)
-    except ValueError:
-        raise ValueError(f"unknown log level {level!r}: one of {', '.join(m.value for m in LogLevel)}") from None
-    if not defer_lightning:
-        _import_lightning()
-    elif "lightning" not in sys.modules:
-        root = logging.getLogger()
-        _ROOT_BEFORE_LIGHTNING.setdefault("root", (root.level, root.hasHandlers()))
+    Idempotent: once Lightning is imported, a call does nothing more than ``set_log_level`` left to do. Without an
+    earlier ``set_log_level``, or when the logging was set up anew since (its root handler is gone), it only imports
+    Lightning, as importing an inference module does: users of the API keep Lightning's own logging."""
+    pending = dict(_LIGHTNING_PENDING)
+    _LIGHTNING_PENDING.clear()
+    if pending and pending["handler"] not in logging.getLogger().handlers:
+        pending = {}
+    _import_lightning(pending.get("root"))
+    if pending:
+        _set_up_logging(pending["level"], hub_bars=True)
+
+
+def _set_up_logging(level: LogLevel, *, hub_bars: bool) -> logging.Handler:
+    """The root logger at ``level`` with one handler, in the format of ``level``, which this returns. At ``info`` the
+    Lightning loggers go to ERROR, every warning is ignored and, with ``hub_bars``, the Hugging Face progress bars are
+    disabled (which imports huggingface_hub)."""
     handler = logging.StreamHandler()
     handler.addFilter(RankFilter())
     if level is LogLevel.info:
@@ -116,9 +119,8 @@ def set_log_level(level: LogLevel, *, defer_lightning: bool = False):
         logging.getLogger("lightning.fabric.utilities.distributed").setLevel(logging.ERROR)
         handler.setFormatter(logging.Formatter('[proc-%(rank)s] %(message)s'))
         logging.basicConfig(level=logging.INFO, handlers=[handler], force=True)
-        if not defer_lightning or "huggingface_hub" in sys.modules:
-            from huggingface_hub.utils import disable_progress_bars
-            disable_progress_bars()
+        if hub_bars:
+            set_hub_progress_bars(level)
     elif level is LogLevel.warn:
         handler.setFormatter(logging.Formatter(
             '> %(asctime)s - [proc-%(rank)s] - %(levelname)s - %(filename)s:%(lineno)d - %(message)s'
@@ -129,6 +131,43 @@ def set_log_level(level: LogLevel, *, defer_lightning: bool = False):
             '> %(asctime)s - [proc-%(rank)s] - %(levelname)s - %(filename)s:%(lineno)d - %(message)s'
         ))
         logging.basicConfig(level=logging.DEBUG, handlers=[handler], force=True)
+    return handler
+
+
+def set_hub_progress_bars(level: LogLevel) -> None:
+    """The Hugging Face progress bars at ``level``: disabled at ``info`` (which imports huggingface_hub), left as they
+    are otherwise, as ``set_log_level`` set them while it imported Lightning, and with it huggingface_hub. Called by a
+    command that downloads from the Hub without a Lightning pass (``query structure(s)``: ESM3, the aggregator, the
+    structure-code bundle) before its first download; a pass command gets it from :func:`import_lightning`."""
+    if LogLevel(level) is LogLevel.info:
+        from huggingface_hub.utils import disable_progress_bars
+        disable_progress_bars()
+
+
+def set_log_level(level: LogLevel):
+    """Set up logging for a command at ``level`` (``--log-level``): ``info``, ``warn`` or ``debug``, the values of
+    :class:`LogLevel`. Any other value is refused with ``ValueError``.
+
+    Imports neither Lightning nor anything that imports torch (P12 C7; before it, every command but ``build
+    sequences-index`` and ``build sequences-seal`` imported Lightning here), so that a command's refusals come within
+    seconds of its launch and a command that runs no Lightning pass never imports it. A command that runs one calls
+    :func:`import_lightning` before the pass, which sets logging up again after Lightning's import. On macOS
+    ``import foldmatch`` sets ``KMP_DUPLICATE_LIB_OK``, which a process that loads both torch and FAISS needs (each
+    brings its own libomp; before C7 scikit-learn set it through Lightning's import).
+    The Hugging Face progress bars are disabled at ``info`` when huggingface_hub is already imported; otherwise
+    :func:`import_lightning` disables them, or :func:`set_hub_progress_bars` for a command that runs no pass."""
+    try:
+        level = LogLevel(level)
+    except ValueError:
+        raise ValueError(f"unknown log level {level!r}: one of {', '.join(m.value for m in LogLevel)}") from None
+    root = logging.getLogger()
+    # An earlier call's record holds while the logging is still the one it set up: its root state is the one to keep.
+    pending = dict(_LIGHTNING_PENDING) if _LIGHTNING_PENDING.get("handler") in root.handlers else {}
+    before = pending.get("root", (root.level, root.hasHandlers()))
+    handler = _set_up_logging(level, hub_bars="huggingface_hub" in sys.modules)
+    _LIGHTNING_PENDING.clear()
+    if "lightning" not in sys.modules or pending:  # imported since an earlier call: import_lightning still sets it up
+        _LIGHTNING_PENDING.update(root=before, level=level, handler=handler)
 
 
 DOWNLOAD_MODELS_HELP = (
