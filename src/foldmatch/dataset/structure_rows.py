@@ -1,5 +1,6 @@
 """How a list of structures is split among the ranks of a run and the DataLoader workers of each."""
 import logging
+from multiprocessing.context import get_spawning_popen
 
 import pandas as pd
 import torch
@@ -32,21 +33,22 @@ class StructureRowsDataset(IterableDataset):
     The rank is the process group's, which exists once Lightning has started the run, after the dataset is made. A
     worker that is forked inherits the group; one that is not (spawn, the default on macOS; forkserver, Linux's from
     Python 3.14) has none, and would take the whole list on every rank. It gets the dataset by pickle, from its rank's
-    process as the pass starts, so the pickled dataset carries the rank."""
+    process as the pass starts, so the dataset pickled for a new process carries the rank; any other copy does not."""
 
     data: pd.DataFrame
-    _pickled_by = (0, 1)
+    _started_by = (0, 1)
 
     def __getstate__(self):
         state = self.__dict__.copy()
-        state["_pickled_by"] = _process_group()
+        if get_spawning_popen() is not None:
+            state["_started_by"] = _process_group()
         return state
 
     def _rows(self) -> pd.DataFrame:
         worker = get_worker_info()
         rank, world_size = _process_group()
         if worker is not None and world_size == 1:
-            rank, world_size = self._pickled_by
+            rank, world_size = self._started_by
         start, stop = even_range(len(self.data), world_size, rank)
         if worker is not None:
             first, last = even_range(stop - start, worker.num_workers, worker.id)

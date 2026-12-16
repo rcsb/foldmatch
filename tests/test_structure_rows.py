@@ -1,5 +1,6 @@
 """A list of structures is split evenly among the ranks and their DataLoader workers, each structure read by one process,
 also by workers that are not forked (foldmatch.dataset.structure_rows)."""
+import copy
 import json
 import os
 import pickle
@@ -36,9 +37,14 @@ def _process(rank=0, world_size=1, worker=None, num_workers=0, group=True):
     """This process as ``worker`` (None: no worker) of ``rank``, with the process group or, as a worker that was not
     forked, without one."""
     info = None if worker is None else SimpleNamespace(id=worker, num_workers=num_workers)
-    patches = mock.patch.multiple(structure_rows, get_worker_info=lambda: info,
-                                  _process_group=lambda: (rank, world_size) if group else (0, 1))
-    return patches
+    return mock.patch.multiple(structure_rows, get_worker_info=lambda: info,
+                               _process_group=lambda: (rank, world_size) if group else (0, 1))
+
+
+def _sent(dataset):
+    """``dataset`` as a process that this one starts by spawn or forkserver gets it."""
+    with mock.patch.object(structure_rows, "get_spawning_popen", return_value=object()):
+        return pickle.loads(pickle.dumps(dataset))
 
 
 class SplitTest(unittest.TestCase):
@@ -54,45 +60,48 @@ class SplitTest(unittest.TestCase):
 
     def test_even_contiguous_shares(self):
         for granularity in _DATASETS:
-            for n in (1, 3, 7, 15, 60, 63, 255):
+            for n in (1, 3, 5, 7, 15, 60, 63, 255):
                 dataset = _dataset(granularity, n)
                 names = list(dataset.data.stream_name)
                 for ranks, workers in ((1, 0), (1, 1), (1, 8), (2, 0), (4, 0), (4, 1), (4, 16)):
                     with self.subTest(granularity=granularity, n=n, ranks=ranks, workers=workers):
                         shares = self.shares(dataset, ranks, workers)
                         self.assertEqual([name for share in shares for name in share], names)
-                        per_rank = [sum(map(len, shares[i:i + max(workers, 1)]))
-                                    for i in range(0, len(shares), max(workers, 1))]
-                        self.assertLessEqual(max(per_rank) - min(per_rank), 1)
-                        # The busiest process has no more than its part, rounded up
-                        self.assertEqual(max(map(len, shares)), -(-max(per_rank) // max(workers, 1)))
+                        sizes = [list(map(len, shares[i:i + max(workers, 1)]))
+                                 for i in range(0, len(shares), max(workers, 1))]
+                        for parts in (list(map(sum, sizes)), *sizes):
+                            self.assertLessEqual(max(parts) - min(parts), 1)
 
     def test_worker_without_the_process_group(self):
-        """A worker that was not forked takes the rank from the pickled dataset, made in its rank's process."""
+        """A worker that was not forked has the rank of the process that started it."""
         dataset = _dataset("chain", 7)
         with _process(1, 2):
-            sent = pickle.dumps(dataset)
-        received = pickle.loads(sent)
-        with _process(worker=0, num_workers=2, group=False):
-            self.assertEqual(list(received._rows().stream_name), ["s0004", "s0005"])
-            self.assertEqual(len(dataset._rows()), 4)  # never pickled in a group: half of the whole list
-        with _process(worker=1, num_workers=2, group=False):
-            self.assertEqual(list(received._rows().stream_name), ["s0006"])
-        with _process(group=False):  # not a worker: a run of its own
-            self.assertEqual(len(received._rows()), 7)
-            again = pickle.loads(pickle.dumps(received))
-        with _process(worker=0, num_workers=1, group=False):
-            self.assertEqual(len(again._rows()), 7)
+            received = _sent(dataset)
+        for worker, names in enumerate((["s0004", "s0005"], ["s0006"])):
+            with _process(worker=worker, num_workers=2, group=False):
+                self.assertEqual(list(received._rows().stream_name), names)
+                self.assertEqual(list(copy.copy(received)._rows().stream_name), names)
 
-    def test_pickled_before_the_process_group(self):
-        """As ddp_spawn sends it to each rank, which then sends it to its workers."""
+    def test_ranks_started_by_spawn(self):
+        """ddp_spawn sends the dataset to each rank before the process group exists; the rank sends it to its workers."""
         with _process(group=False):
-            at_rank = pickle.loads(pickle.dumps(_dataset("chain", 7)))
+            at_rank = _sent(_dataset("chain", 7))
         with _process(1, 2):
             self.assertEqual(len(at_rank._rows()), 3)
-            at_worker = pickle.loads(pickle.dumps(at_rank))
+            at_worker = _sent(at_rank)
         with _process(worker=0, num_workers=1, group=False):
             self.assertEqual(list(at_worker._rows().stream_name), ["s0004", "s0005", "s0006"])
+
+    def test_copy_made_in_a_rank(self):
+        """A dataset saved or copied in a rank is the whole list for a later run without ranks, forked workers too."""
+        with _process(1, 2):
+            dataset = _dataset("chain", 7)
+            copies = [pickle.loads(pickle.dumps(dataset)), copy.deepcopy(dataset)]
+        for dataset in copies:
+            with _process(group=False):
+                self.assertEqual(len(dataset._rows()), 7)
+            with _process(worker=0, num_workers=1, group=False):
+                self.assertEqual(len(dataset._rows()), 7)
 
 
 #: A pass on a structure list in several processes on the CPU (gloo), with everything real but the models. The fakes are
