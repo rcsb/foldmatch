@@ -10,19 +10,26 @@ While the major version is `0`, breaking changes are released in a minor bump.
 
 ### Fixed
 - **Structure lists are split evenly among GPUs and workers**
-  (`fm-embedding from-structures chain` and `assembly`, `fm-search build
-  structures`, `query structures`). Each rank, and each DataLoader worker of a
+  (`fm-embedding from-structures residue`, `chain` and `assembly`, `fm-search
+  build structures`). Each rank, and each DataLoader worker of a
   rank, got the rounded-down share and the last one also the whole remainder:
   255 structures on 4 GPUs with 16 workers each gave the last worker of three
   of the GPUs 18 structures and the others 3. The shares now differ by one
   structure at most. At `--batch-size 1`, the default, embeddings are the same.
   A larger batch can group other chains together, which can change the last
   digits of their vectors. With 0 or 1 worker per rank (0 is the default) the
-  ranks' rows, one rank after the other, are in the same order as before; with
-  more workers the order can change.
+  ranks' rows, one rank after the other, are in the order of the list, as
+  before; with more workers the order can change.
 - **Multi-rank runs with workers that are not forked** (macOS; Linux from
   Python 3.14) embedded the whole list on every rank, so each chain or
   assembly was written once per rank. Each structure is now read by one rank.
+- **`fm-search build structures` reads the structure folder in file name
+  order.** Each rank listed the folder itself, in the file system's order, and
+  took its share by position, so ranks that saw different orders (copies of the
+  folder on several nodes, for example) skipped some structures and embedded
+  others twice, without an error. Rows of a new database therefore follow the
+  file names, not the order of an older build. All ranks must still see the same
+  files.
 
 ## [0.19.0] - 2026-12-14
 
