@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While the major version is `0`, breaking changes are released in a minor bump.
 
+## [Unreleased]
+
+### Changed
+- **The assembly stage no longer builds assemblies to list their chains**
+  (`fm-embedding inference assembly-embedding` and `complete-embedding`, mmCIF
+  and BinaryCIF). It reads the file's own atoms and repeats the chain IDs as
+  the assembly's records say, instead of building every symmetry copy. The
+  chains and their order are the same, so embeddings do not change: checked on
+  7,667 assemblies of 6,759 PDB entries, all those with several generator rows
+  or product operators in a set of 37,737 entries among them. Large assemblies
+  gain most, on an M1 Max with `.cif.gz` files: 6NCL (60 operators, 6,900 chain
+  copies) takes 2.8 s and 0.6 GiB instead of 25 s and 8.5 GiB, and 60
+  assemblies of 10 or more operators 14 s instead of 104 s. Assemblies of one
+  operator take as long as before. PDB files are still built.
+
 ## [0.19.0] - 2026-12-14
 
 ESM3 moves to esm 3.5.1. Structure queries and the `FoldMatch` class run it in

@@ -48,6 +48,14 @@ class TestResidueAssemblyEmbeddingFromParquet(unittest.TestCase):
         pq.write_table(table, parquet_path)
         return parquet_path
 
+    def test_min_res_n(self):
+        """Chain B of 1acb has 63 residues: with 64, the assembly is chain A alone."""
+        dataset = ResidueAssemblyEmbeddingFromParquet(
+            src_stream=[("1acb", f"{self.__test_path}/resources/pdb/1acb.cif", "1", "1acb.1")],
+            parquet_path=self._build_parquet_from_tensor_files(), src_location=SrcLocation.stream, min_res_n=64)
+        chain_a = torch.load(os.path.join(self.__embeddings_path, "1acb.A.pt"), map_location="cpu")
+        self.assertEqual(dataset[0][0].shape, chain_a.shape)
+
     def test_assembly_from_parquet_matches_tensor_files(self):
         parquet_path = self._build_parquet_from_tensor_files()
 

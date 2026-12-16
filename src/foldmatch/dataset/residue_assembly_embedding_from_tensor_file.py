@@ -10,7 +10,7 @@ from foldmatch.dataset.utils import ASSEMBLY_LIST_DEFAULT_NAME, get_structure_lo
 from foldmatch.types.api_types import StructureLocation, StructureFormat, SrcLocation, ResEmbeddingFormat, \
     FileOrStreamTuple
 from foldmatch.utils.data import stringio_from_url, concatenate_tensors
-from foldmatch.utils.structure_parser import WHOLE_FILE_ASSEMBLY_ID, get_protein_chains
+from foldmatch.utils.structure_parser import WHOLE_FILE_ASSEMBLY_ID
 from foldmatch.utils.structure_provider import StructureProvider
 
 
@@ -56,8 +56,8 @@ class ResidueAssemblyEmbeddingFromTensorFile(Dataset):
                               ASSEMBLY_LIST_DEFAULT_NAME)
 
     def __source(self, src_structure):
-        # A URL is given lazily: the provider downloads it only if it holds neither its structure nor its file, so that
-        # the chains or the assemblies of an entry, read one after the other, share one download
+        # A URL is given lazily: the provider downloads it only if it holds neither the assembly's chain IDs nor the
+        # file, so that the assemblies of an entry, read one after the other, share one download
         if get_structure_location(src_structure) == StructureLocation.remote:
             return lambda: stringio_from_url(src_structure, self.structure_format)
         return src_structure
@@ -71,14 +71,15 @@ class ResidueAssemblyEmbeddingFromTensorFile(Dataset):
         item_name = self.data.iloc[idx][ResidueAssemblyEmbeddingFromTensorFile.ITEM_NAME_ATTR]
         assembly_id = self._assembly_id(self.data.iloc[idx][ResidueAssemblyEmbeddingFromTensorFile.ASSEMBLY_ATTR],
                                         item_name)
-        structure = self.__structure_provider.get_structure(
+        chain_ids = self.__structure_provider.get_assembly_chains(
             src_name=src_name,
             src_structure=self.__source(src_structure),
             structure_format=self.structure_format,
-            assembly_id=assembly_id
+            assembly_id=assembly_id,
+            min_res_n=self.min_res_n
         )
         residue_embedding_files = [
-            f"{self.res_embedding_location}/{src_name}.{ch}.{self.res_embedding_format.value}" for ch in get_protein_chains(structure, self.min_res_n)
+            f"{self.res_embedding_location}/{src_name}.{ch}.{self.res_embedding_format.value}" for ch in chain_ids
         ]
         if len(residue_embedding_files) == 0:
             key = WHOLE_FILE_ASSEMBLY_ID if assembly_id is None else assembly_id
