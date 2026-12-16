@@ -2,7 +2,7 @@ import logging
 from pathlib import Path
 
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, SequentialSampler
 from lightning import Trainer
 
 from foldmatch.dataset.esm_prot_from_structure import EsmProtFromStructure
@@ -15,6 +15,7 @@ from foldmatch.types.api_types import StructureFormat, Accelerator, Devices, Str
 from foldmatch.utils.data import identity_collate
 from foldmatch.utils.model import get_residue_model, get_aggregator_model
 from foldmatch.utils.output_files import check_outputs
+from foldmatch.utils.worker_blocks import worker_block_sampler
 from foldmatch.writer.batch_writer import ParquetBatchWriter
 
 
@@ -55,9 +56,12 @@ def predict(
                       inputs=list_inputs(inference_set.data, src_stream, src_location, list_name=list_name))
     logger.info(f"structure-inference set running as iterator")
 
+    # A chain list in blocks, so that few workers read an entry of many chains, as in esm_inference
+    batches = dict(batch_sampler=worker_block_sampler(SequentialSampler(inference_set), batch_size, num_workers)) \
+        if src_from == SrcProteinFrom.chain else dict(batch_size=batch_size)
     inference_dataloader = DataLoader(
         dataset=inference_set,
-        batch_size=batch_size,
+        **batches,
         num_workers=num_workers,
         collate_fn=identity_collate
     )

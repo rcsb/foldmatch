@@ -21,6 +21,25 @@ While the major version is `0`, breaking changes are released in a minor bump.
   assemblies of 10 or more operators 14 s instead of 104 s. Assemblies of one
   operator take as long as before. PDB files are still built.
 
+### Fixed
+- **An entry with many chains no longer fills the host memory of the passes on
+  a chain list**: `inference residue-embedding`, and so `inference
+  complete-embedding`, and `inference structure-embedding`. The DataLoader
+  dealt the batches of the list, sorted by entry, to its workers in turn, so
+  every worker of every GPU read and kept its own copy of such an entry: with
+  4 GPUs and 16 workers each, 36ZA (2,888 chains, 11.2 million atoms) was read
+  by 64 workers, and the run was killed for lack of memory. Each worker now
+  gets one contiguous block of its rank's batches: on the same list of 49,082
+  chains, 8 workers read 36ZA (2 of each GPU's 16), and no entry is read by
+  more than 8.
+  - The chains, batches and embeddings are the same, and so is the split of
+    the list among the GPUs. With 2 or more workers, the order changes in
+    which a rank embeds its batches: that of the rows in its Parquet or JSON
+    file, and of the predictions that `esm_inference.predict` and
+    `structure_inference.predict` return.
+  - The chain and assembly stages of `inference complete-embedding` deal their
+    lists to the workers as before.
+
 ## [0.19.0] - 2026-12-14
 
 ESM3 moves to esm 3.5.1. Structure queries and the `FoldMatch` class run it in
