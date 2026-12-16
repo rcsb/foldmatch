@@ -273,6 +273,27 @@ class ShardIsolationTest(unittest.TestCase):
             other.compute_from_fasta(fasta, accelerator=Accelerator.cpu)
         self.assertEqual(_ids(other), ["q0"])
 
+    def test_every_rank_lists_the_structures_in_one_order(self):
+        """Each rank lists the folder itself, and the file system may give each another order."""
+        structures = self.tmp / "structures"
+        structures.mkdir()
+        names = ["1abc", "1ABD", "2xyz", "3aaa"]
+        for name in names:
+            (structures / f"{name}.cif").write_text("")
+        in_folder_order = Path.glob
+        for granularity in ("chain", "assembly"):
+            listed = []
+            for rank, reverse in enumerate((False, True)):
+                predict = unittest.mock.Mock()
+                with patch(f"foldmatch.search.embedding_computer.{granularity}_predict", predict), \
+                        patch.object(Path, "glob", lambda folder, pattern: iter(
+                            sorted(in_folder_order(folder, pattern), reverse=reverse))):
+                    self._computer(FOLDMATCH_RUN_ID=f"{granularity}{rank}").compute_from_structures(
+                        structures, granularity=granularity, accelerator=Accelerator.cpu)
+                listed.append([name for name, _, _ in predict.call_args.kwargs["src_stream"]])
+            with self.subTest(granularity=granularity):
+                self.assertEqual(listed, [sorted(names)] * 2)
+
     def test_id_prefix_does_not_leak(self):
         short = self._computer(FOLDMATCH_RUN_ID="abc")
         longer = self._computer(FOLDMATCH_RUN_ID="abc-1")

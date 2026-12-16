@@ -1,9 +1,8 @@
 import logging
 
 import pandas as pd
-import torch
-from torch.utils.data import IterableDataset, get_worker_info
 
+from foldmatch.dataset.structure_rows import StructureRowsDataset
 from foldmatch.dataset.utils import STRUCTURE_LIST_DEFAULT_NAME, get_structure_location, list_source, \
     read_structure_list, refuse_repeated_names, refuse_shared_names
 from foldmatch.types.api_types import StructureLocation, StructureFormat, SrcLocation, FileOrStreamTuple
@@ -16,7 +15,7 @@ from foldmatch.utils.structure_provider import StructureProvider
 
 logger = logging.getLogger(__name__)
 
-class EsmAssemblyFromStructure(IterableDataset):
+class EsmAssemblyFromStructure(StructureRowsDataset):
     """The ESM3 inputs of each assembly of each structure: one item per assembly the file lists, <name>-<assembly ID>,
     or, for a file that lists none, one item for the whole file, <name>-0 (WHOLE_FILE_ASSEMBLY_ID, the id a query of
     the whole file gets).
@@ -62,40 +61,8 @@ class EsmAssemblyFromStructure(IterableDataset):
                               STRUCTURE_LIST_DEFAULT_NAME)
 
     def __iter__(self):
-        # Handle multiple workers by splitting data across workers
-        worker_info = get_worker_info()
-
-        # Get distributed info
-        if torch.distributed.is_available() and torch.distributed.is_initialized():
-            rank = torch.distributed.get_rank()
-            world_size = torch.distributed.get_world_size()
-        else:
-            rank = 0
-            world_size = 1
-
-        if worker_info is None:
-            # Single worker: just handle DDP split
-            per_rank = int(len(self.data) / world_size)
-            iter_start = rank * per_rank
-            iter_end = iter_start + per_rank if rank < world_size - 1 else len(self.data)
-            iter_data = self.data.iloc[iter_start:iter_end]
-            logging.debug(f"Rank {rank} processing {iter_start}:{iter_end} structures")
-        else:
-            # Multiple workers: split by rank first, then by worker
-            per_rank = int(len(self.data) / world_size)
-            rank_start = rank * per_rank
-            rank_end = rank_start + per_rank if rank < world_size - 1 else len(self.data)
-            rank_data = self.data.iloc[rank_start:rank_end]
-
-            per_worker = int(len(rank_data) / worker_info.num_workers)
-            worker_id = worker_info.id
-            iter_start = worker_id * per_worker
-            iter_end = iter_start + per_worker if worker_id < worker_info.num_workers - 1 else len(rank_data)
-            iter_data = rank_data.iloc[iter_start:iter_end]
-            logging.debug(f"Rank {rank} processing {rank_start}:{rank_end} worker {worker_id} processing {iter_start}:{iter_end} structures")
-
-        # Iterate through structures and yield chains
-        for idx, row in iter_data.iterrows():
+        # This rank's and this worker's structures
+        for idx, row in self._rows().iterrows():
             src_name = row[EsmAssemblyFromStructure.STREAM_NAME_ATTR]
             src_structure = row[EsmAssemblyFromStructure.STREAM_ATTR]
             item_name = row[EsmAssemblyFromStructure.ITEM_NAME_ATTR]
