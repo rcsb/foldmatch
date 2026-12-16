@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While the major version is `0`, breaking changes are released in a minor bump.
 
+## [Unreleased]
+
+### Fixed
+- **Structure lists are split evenly among GPUs and workers**
+  (`fm-embedding from-structures chain` and `assembly`, `fm-search build
+  structures`, `query structures`). Each rank, and each DataLoader worker of a
+  rank, got the rounded-down share and the last one also the whole remainder:
+  255 structures on 4 GPUs with 16 workers each gave the last worker of three
+  of the GPUs 18 structures and the others 3. The shares now differ by one
+  structure at most. At `--batch-size 1`, the default, embeddings are the same.
+  A larger batch can group other chains together, which can change the last
+  digits of their vectors. With 0 or 1 worker per rank (0 is the default) the
+  ranks' rows, one rank after the other, are in the same order as before; with
+  more workers the order can change.
+- **Multi-rank runs with workers that are not forked** (macOS; Linux from
+  Python 3.14) embedded the whole list on every rank, so each chain or
+  assembly was written once per rank. Each structure is now read by one rank.
+
 ## [0.19.0] - 2026-12-14
 
 ESM3 moves to esm 3.5.1. Structure queries and the `FoldMatch` class run it in
