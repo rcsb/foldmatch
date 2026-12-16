@@ -3,6 +3,7 @@ with many chains is read, and kept in memory, by few workers instead of all (fol
 import collections
 import json
 import os
+import pickle
 import subprocess
 import sys
 import tempfile
@@ -91,6 +92,13 @@ class WorkerBlockSamplerTest(unittest.TestCase):
         rebuilt = type(sampler)(range(1, 40, 3), batch_size=sampler.batch_size, drop_last=False)
         self.assertEqual(list(rebuilt), list(worker_block_sampler(range(1, 40, 3), 2, 4)))
         self.assertNotEqual(list(rebuilt), list(BatchSampler(range(1, 40, 3), 2, False)))
+
+    def test_pickled(self):
+        """As Lightning's ddp_spawn strategy sends it to the process of each rank; the copy can be rebuilt too."""
+        sampler = worker_block_sampler(range(40), 2, 4)
+        copy = pickle.loads(pickle.dumps(sampler))
+        self.assertEqual(list(copy), list(sampler))
+        self.assertEqual(list(type(copy)(range(30), batch_size=3, drop_last=False)), _order(30, 4, 3))
 
 
 class ResidueStageDDPTest(unittest.TestCase):

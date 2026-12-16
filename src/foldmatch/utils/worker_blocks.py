@@ -28,6 +28,11 @@ class WorkerBlockBatchSampler(BatchSampler):
             step, worker = divmod(i, workers)
             yield batches[worker * size + min(worker, extra) + step]
 
+    def __reduce__(self):
+        # The class is made for its number of workers, so pickle cannot find it by name: Lightning's ddp_spawn strategy
+        # pickles the DataLoader
+        return worker_block_sampler, (self.sampler, self.batch_size, self.num_workers)
+
 
 def worker_block_sampler(sampler, batch_size: int, num_workers: int) -> WorkerBlockBatchSampler:
     """The batches of ``sampler``, every one of its items kept, in the order that gives each of the ``num_workers``
