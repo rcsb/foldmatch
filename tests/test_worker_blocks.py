@@ -1,5 +1,6 @@
-"""The residue stage deals the chains of a chain list to its DataLoader workers in contiguous blocks, so that an entry
-with many chains is read, and kept in memory, by few workers instead of all (foldmatch.utils.worker_blocks)."""
+"""The passes on a chain list (inference residue-embedding and structure-embedding) deal its chains to the DataLoader
+workers in contiguous blocks, so that an entry with many chains is read, and kept in memory, by few workers instead of
+all (foldmatch.utils.worker_blocks)."""
 import collections
 import json
 import os
@@ -21,9 +22,10 @@ _SRC = str(Path(foldmatch.__file__).resolve().parent.parent)
 _RANKS, _WORKERS, _BATCH = 3, 4, 2
 _GIANT, _GIANT_CHAINS = "5GNT", 48
 
-#: esm_inference.predict on a chain list under DDP on the CPU, with everything real but ESM3 and the structure files:
-#: an item is the id of the worker that made it (-1 without workers), which the output holds as its embedding. The
-#: classes are at module level and the run is guarded, for DataLoader workers that are spawned (macOS).
+#: The predict of esm_inference or structure_inference on a chain list under DDP on the CPU, with everything real but
+#: the models and the structure files: an item is the id of the worker that made it (-1 without workers), which the
+#: output holds as its embedding. The classes are at module level and the run is guarded, for DataLoader workers that
+#: are spawned (macOS).
 _CHILD = r"""
 import json, sys
 from unittest import mock
@@ -32,8 +34,8 @@ import torch
 from torch.utils.data import get_worker_info
 
 from foldmatch.dataset.esm_prot_from_chain import EsmProtFromChain
-from foldmatch.inference import esm_inference
-from foldmatch.modules import esm_module
+from foldmatch.inference import esm_inference, structure_inference
+from foldmatch.modules import chain_complete_module, esm_module
 from foldmatch.types.api_types import Accelerator, OutFormat, Strategy
 
 
@@ -43,15 +45,24 @@ class WorkerIds(EsmProtFromChain):
         return -1 if info is None else info.id, self.data.iloc[idx]["item_name"]
 
 
+class FirstRow(torch.nn.Module):
+    def forward(self, rows, mask):
+        return rows[:, 0]
+
+
 if __name__ == "__main__":
-    chain_list, out_folder, options = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
-    with mock.patch.object(esm_inference, "EsmProtFromChain", WorkerIds), \
-            mock.patch.object(esm_inference, "get_residue_model", lambda device: torch.nn.Linear(1, 1)), \
-            mock.patch.object(esm_module, "esm_to_device", lambda model, device: None), \
-            mock.patch.object(esm_module, "per_residue_embedding", lambda model, worker: torch.full((1, 1), worker)):
-        esm_inference.predict(src_stream=chain_list, accelerator=Accelerator.cpu, strategy=Strategy.ddp,
-                              out_format=OutFormat.parquet, out_name="res", out_folder=out_folder,
-                              return_predictions=False, **options)
+    stage, chain_list, out_folder, options = *sys.argv[1:4], json.loads(sys.argv[4])
+    inference, module = {"residue": (esm_inference, esm_module),
+                         "structure": (structure_inference, chain_complete_module)}[stage]
+    if stage == "residue":
+        options["out_format"] = OutFormat.parquet
+    with mock.patch.object(inference, "EsmProtFromChain", WorkerIds), \
+            mock.patch.object(inference, "get_residue_model", lambda device: torch.nn.Linear(1, 1)), \
+            mock.patch.object(inference, "get_aggregator_model", lambda device: FirstRow(), create=True), \
+            mock.patch.object(module, "esm_to_device", lambda model, device: None), \
+            mock.patch.object(module, "per_residue_embedding", lambda model, worker: torch.full((1, 1), float(worker))):
+        inference.predict(src_stream=chain_list, accelerator=Accelerator.cpu, strategy=Strategy.ddp, out_name="res",
+                          out_folder=out_folder, return_predictions=False, **options)
 """
 
 # The launch and rendezvous state of this process or of an earlier in-process DDP pass, which the run must not inherit
@@ -101,8 +112,8 @@ class WorkerBlockSamplerTest(unittest.TestCase):
         self.assertEqual(list(type(copy)(range(30), batch_size=3, drop_last=False)), _order(30, 4, 3))
 
 
-class ResidueStageDDPTest(unittest.TestCase):
-    """The residue stage in _RANKS processes (gloo): a list of small entries around one of _GIANT_CHAINS chains."""
+class ChainListDDPTest(unittest.TestCase):
+    """A pass on a chain list in _RANKS processes (gloo): small entries around one of _GIANT_CHAINS chains."""
 
     @classmethod
     def setUpClass(cls):
@@ -112,7 +123,7 @@ class ResidueStageDDPTest(unittest.TestCase):
         cls.rows = [f"{name.split('.')[0]},/no/{name.split('.')[0]}.cif,{name.split('.')[1]},{name}\n"
                     for name in cls.names]
 
-    def run_residue_stage(self, num_workers):
+    def run_stage(self, stage, num_workers):
         """{rank: [(chain name, worker id), ...]}, in the order of the rank's output file."""
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
@@ -125,13 +136,14 @@ class ResidueStageDDPTest(unittest.TestCase):
             env["PYTHONPATH"] = os.pathsep.join([_SRC] + [p for p in [os.environ.get("PYTHONPATH")] if p])
             options = dict(devices=_RANKS, num_workers=num_workers, batch_size=_BATCH)
             run = subprocess.run(
-                [sys.executable, str(tmp / "child.py"), str(tmp / "chains.csv"), str(out), json.dumps(options)],
+                [sys.executable, str(tmp / "child.py"), stage, str(tmp / "chains.csv"), str(out), json.dumps(options)],
                 env=env, capture_output=True, text=True, timeout=900)
             self.assertEqual(run.returncode, 0, run.stderr[-4000:])
             tables = {rank: pq.read_table(out / f"res-{rank}.parquet").to_pydict() for rank in range(_RANKS)}
             self.assertEqual(len(list(out.iterdir())), _RANKS)
-        return {rank: [(name, int(embedding[0][0])) for name, embedding in zip(t["id"], t["embedding"])]
-                for rank, t in tables.items()}
+        # The embedding is [[worker]] (rows of residues) or [worker] (one vector)
+        return {rank: [(name, int(embedding[0][0] if stage == "residue" else embedding[0]))
+                       for name, embedding in zip(t["id"], t["embedding"])] for rank, t in tables.items()}
 
     def check_every_row_once(self, ranks):
         written = [name for rows in ranks.values() for name, _ in rows]
@@ -139,8 +151,14 @@ class ResidueStageDDPTest(unittest.TestCase):
         sizes = [len(rows) for rows in ranks.values()]
         self.assertLessEqual(max(sizes) - min(sizes), 1)
 
-    def test_a_giant_entry_reaches_few_workers(self):
-        ranks = self.run_residue_stage(_WORKERS)
+    def test_residue_embedding(self):
+        self.check_a_giant_entry_reaches_few_workers("residue")
+
+    def test_structure_embedding(self):
+        self.check_a_giant_entry_reaches_few_workers("structure")
+
+    def check_a_giant_entry_reaches_few_workers(self, stage):
+        ranks = self.run_stage(stage, _WORKERS)
         self.check_every_row_once(ranks)
         batches = _GIANT_CHAINS // _RANKS // _BATCH
         self.assertGreaterEqual(batches, 2 * _WORKERS)  # dealt in turn, they reach every worker
@@ -157,7 +175,7 @@ class ResidueStageDDPTest(unittest.TestCase):
                 self.assertLessEqual(sum(len(workers) - 1 for workers in entries.values()), _WORKERS - 1)
 
     def test_without_workers(self):
-        ranks = self.run_residue_stage(0)
+        ranks = self.run_stage("residue", 0)
         self.check_every_row_once(ranks)
         self.assertEqual({w for rows in ranks.values() for _, w in rows}, {-1})
         entries = [name.split(".")[0] for name, _ in ranks[0]]
