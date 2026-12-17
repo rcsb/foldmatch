@@ -22,6 +22,15 @@ While the major version is `0`, breaking changes are released in a minor bump.
   - `WorkerPoolError`, the error of the esm-codes Stage 2 in the same case, is
     now defined in `foldmatch.search.workerpool`; importing it from
     `foldmatch.search.code_alignment` works as before.
+- **An empty `.pt` embedding file, or one that is not a `torch.save` file, is
+  refused with the right cause on every torch version** (`fm-search build
+  embeddings` and `query embedding`). torch 2.16 refuses any such file with
+  an error that the refusal read as a file of pickled objects other than
+  tensors; torch 2.15 gave `EOFError` or `KeyError: 101`. The refusal now says
+  that the file is empty, or that it is not in the zip format that
+  `torch.save` writes. A file in `torch.save`'s legacy format
+  (`_use_new_zipfile_serialization=False`) still loads with torch 2.15; torch
+  2.16 refuses it with that cause.
 
 ## [0.19.1] - 2026-12-16
 
