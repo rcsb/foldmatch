@@ -2,6 +2,7 @@ import gzip
 import hashlib
 import os
 import zlib
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,6 +15,8 @@ from biotite.structure import filter_amino_acids, filter_polymer, get_chain_star
     filter_peptide_backbone, residue_iter, BadStructureError
 from biotite.structure.io.pdb import PDBFile, get_structure as get_pdb_structure, get_assembly as get_pdb_assembly, list_assemblies as list_pdb_assemblies
 from biotite.structure.io.pdbx import CIFFile, get_structure, get_assembly, BinaryCIFFile, list_assemblies
+# biotite's own reading of an assembly's generator records (biotite is pinned), for get_assembly_chains
+from biotite.structure.io.pdbx.convert import _get_transformations, _parse_operation_expression
 
 from foldmatch.errors import InternalError, RefusalError
 
@@ -166,6 +169,44 @@ def get_protein_chains(structure, min_res_n=0):
     return tuple(str(atom_ch.chain_id[0]) for atom_ch in protein_chain_iter(structure, min_res_n))
 
 
+def get_assembly_chains(src_structure, structure_format="mmcif", *, assembly_id, min_res_n=0):
+    """get_protein_chains of get_structure_from_src(src_structure, structure_format, assembly_id=assembly_id): the same
+    chain IDs in the same order, and the same errors, without building the assembly, whose copies of a capsid can be 60
+    times its file's atoms.
+
+    mmCIF/BinaryCIF: the chains are read from the file's own atoms, then listed once per copy as the assembly's records
+    say (_assembly_copies). The assembly is built for PDB input and for records that _assembly_copies leaves to
+    biotite. assembly_id None is the whole file."""
+    structure_format = _check_format(structure_format)
+    if structure_format == "pdb" or assembly_id is None:
+        return get_protein_chains(
+            get_structure_from_src(src_structure, structure_format, assembly_id=assembly_id), min_res_n)
+    _check_source(src_structure, structure_format)
+    _check_assembly_id(assembly_id)
+    with _opened(src_structure, structure_format) as src, _refusing("structure", src_structure, structure_format):
+        cif_file = (CIFFile if structure_format == "mmcif" else BinaryCIFFile).read(src)
+        copies = _assembly_copies(cif_file.block, assembly_id)
+        if copies is not None:
+            # As biotite's get_assembly reads it
+            structure = get_structure(cif_file, model=1, extra_fields=["label_asym_id"], use_author_fields=False)
+            if not (np.array_equal(structure.chain_id, structure.label_asym_id)
+                    and np.isin(structure.chain_id, list(frozenset().union(*copies))).any()):
+                copies = None
+        if copies is None:
+            structure = get_assembly(cif_file, assembly_id=assembly_id, model=1, use_author_fields=False)
+    if copies is None:
+        return get_protein_chains(structure, min_res_n)
+
+    names = {}
+    for chain_ids in copies:
+        if chain_ids not in names:
+            # Their atoms alone, as in the assembly: pieces of a chain that another chain's atoms separate in the file
+            # are one piece where that chain is not
+            atoms = np.isin(structure.chain_id, list(chain_ids))
+            names[chain_ids] = get_protein_chains(structure[atoms], min_res_n) if atoms.any() else ()
+    return tuple(name for chain_ids in copies for name in names[chain_ids])
+
+
 def get_assemblies(structure, structure_format="mmcif"):
     """The assembly IDs of a file (a path or a stream, as get_structure_from_src reads it), in file order. A file that
     is not a valid structure file of that format, or lists no assemblies, is refused (RefusalError); other errors
@@ -236,6 +277,38 @@ def __protein_chains(structure, starts, min_res_n):
         if n_pol > 0 and n_pol >= min_res_n:
             atoms = np.concatenate([starts[k] + np.flatnonzero(aa[starts[k]:starts[k + 1]]) for k in kept])
             yield structure[atoms], n_pol
+
+
+def _assembly_copies(block, assembly_id):
+    """The label_asym_ids (a frozenset) of each run of atoms of the assembly, in its order, as biotite's get_assembly
+    makes it: every generator row (pdbx_struct_assembly_gen) gives each of its chains one copy per operation, numbered
+    (sym_id) from the copies that earlier rows gave that chain; then the atoms are sorted by copy number, those of one
+    number by row, then by operation. None for records that are better left to biotite: those it refuses, so that it says why, and a
+    chain listed twice in one row, whose copies it can number alike."""
+    try:
+        transformations = _get_transformations(block["pdbx_struct_oper_list"])
+        generators = block["pdbx_struct_assembly_gen"]
+        rows = [(asym_ids.split(","), _parse_operation_expression(operations)) for row_id, operations, asym_ids in zip(
+            *(generators[column].as_array(str) for column in ("assembly_id", "oper_expression", "asym_id_list")))
+            if row_id == assembly_id]
+    except Exception:  # noqa: BLE001  (whatever it is, biotite's get_assembly meets it too)
+        return None
+    if not rows or any(len(set(asym_ids)) < len(asym_ids) for asym_ids, _ in rows) or any(
+            step not in transformations for _, operations in rows for operation in operations for step in operation):
+        return None
+    runs = {}
+    numbered = Counter()
+    for asym_ids, operations in rows:
+        # The chains that have as many copies so far get the same numbers in this row
+        together = {}
+        for asym_id in asym_ids:
+            together.setdefault(numbered[asym_id], []).append(asym_id)
+        numbered.update(dict.fromkeys(asym_ids, len(operations)))
+        together = [(first, frozenset(chains)) for first, chains in together.items()]
+        for k in range(len(operations)):
+            for first, chains in together:
+                runs.setdefault(first + k, []).append(chains)
+    return [chains for copy in sorted(runs) for chains in runs[copy]]
 
 
 def _entity_info(block) -> EntityInfo:

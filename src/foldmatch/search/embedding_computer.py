@@ -111,7 +111,8 @@ class EmbeddingComputer:
         self.refuse_existing_shards()
 
         logging.info(f"Listing structure files from: {structure_folder}")
-        structure_files = tuple(structure_folder.glob(f"*{file_extension}"))
+        # Sorted: every rank lists the folder itself and takes its share of the list by position
+        structure_files = sorted(structure_folder.glob(f"*{file_extension}"))
         if not structure_files:
             raise ValueError(
                 f"No structure files found with extension {file_extension} in {structure_folder}"

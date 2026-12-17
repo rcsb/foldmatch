@@ -11,7 +11,6 @@ from foldmatch.dataset.utils import ASSEMBLY_LIST_DEFAULT_NAME, get_structure_lo
     read_assembly_list, refuse_repeated_names, refuse_shared_names
 from foldmatch.types.api_types import StructureLocation, StructureFormat, SrcLocation, FileOrStreamTuple
 from foldmatch.utils.data import residue_embeddings_from_parquet, stringio_from_url
-from foldmatch.utils.structure_parser import get_protein_chains
 from foldmatch.utils.structure_provider import StructureProvider
 
 
@@ -58,8 +57,8 @@ class ResidueAssemblyEmbeddingFromParquet(Dataset):
                               ASSEMBLY_LIST_DEFAULT_NAME)
 
     def __source(self, src_structure):
-        # A URL is given lazily: the provider downloads it only if it holds neither its structure nor its file, so that
-        # the chains or the assemblies of an entry, read one after the other, share one download
+        # A URL is given lazily: the provider downloads it only if it holds neither the assembly's chain IDs nor the
+        # file, so that the assemblies of an entry, read one after the other, share one download
         if get_structure_location(src_structure) == StructureLocation.remote:
             return lambda: stringio_from_url(src_structure, self.structure_format)
         return src_structure
@@ -73,13 +72,13 @@ class ResidueAssemblyEmbeddingFromParquet(Dataset):
         src_structure = self.data.iloc[idx][ResidueAssemblyEmbeddingFromParquet.STREAM_ATTR]
         assembly_id = self.data.iloc[idx][ResidueAssemblyEmbeddingFromParquet.ASSEMBLY_ATTR]
         item_name = self.data.iloc[idx][ResidueAssemblyEmbeddingFromParquet.ITEM_NAME_ATTR]
-        structure = self.__structure_provider.get_structure(
+        chain_ids = self.__structure_provider.get_assembly_chains(
             src_name=src_name,
             src_structure=self.__source(src_structure),
             structure_format=self.structure_format,
-            assembly_id=assembly_id
+            assembly_id=assembly_id,
+            min_res_n=self.min_res_n
         )
-        chain_ids = get_protein_chains(structure, self.min_res_n)
         tensors = []
         total_residues = 0
         for ch in chain_ids:

@@ -6,6 +6,61 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While the major version is `0`, breaking changes are released in a minor bump.
 
+## [Unreleased]
+
+### Changed
+- **The assembly stage no longer builds assemblies to list their chains**
+  (`fm-embedding inference assembly-embedding` and `complete-embedding`, mmCIF
+  and BinaryCIF). It reads the file's own atoms and repeats the chain IDs as
+  the assembly's records say, instead of building every symmetry copy. The
+  chains and their order are the same, so embeddings do not change: checked on
+  7,667 assemblies of 6,759 PDB entries, all those with several generator rows
+  or product operators in a set of 37,737 entries among them. Large assemblies
+  gain most, on an M1 Max with `.cif.gz` files: 6NCL (60 operators, 6,900 chain
+  copies) takes 2.8 s and 0.6 GiB instead of 25 s and 8.5 GiB, and 60
+  assemblies of 10 or more operators 14 s instead of 104 s. Assemblies of one
+  operator take as long as before. PDB files are still built.
+
+### Fixed
+- **An entry with many chains no longer fills the host memory of the passes on
+  a chain list**: `inference residue-embedding`, and so `inference
+  complete-embedding`, and `inference structure-embedding`. The DataLoader
+  dealt the batches of the list, sorted by entry, to its workers in turn, so
+  every worker of every GPU read and kept its own copy of such an entry: with
+  4 GPUs and 16 workers each, 36ZA (2,888 chains, 11.2 million atoms) was read
+  by 64 workers, and the run was killed for lack of memory. Each worker now
+  gets one contiguous block of its rank's batches: on the same list of 49,082
+  chains, 8 workers read 36ZA (2 of each GPU's 16), and no entry is read by
+  more than 8.
+  - The chains, batches and embeddings are the same, and so is the split of
+    the list among the GPUs. With 2 or more workers, the order changes in
+    which a rank embeds its batches: that of the rows in its Parquet or JSON
+    file, and of the predictions that `esm_inference.predict` and
+    `structure_inference.predict` return.
+  - The chain and assembly stages of `inference complete-embedding` deal their
+    lists to the workers as before.
+- **Structure lists are split evenly among GPUs and workers**
+  (`fm-embedding from-structures residue`, `chain` and `assembly`, `fm-search
+  build structures`). Each rank, and each DataLoader worker of a
+  rank, got the rounded-down share and the last one also the whole remainder:
+  255 structures on 4 GPUs with 16 workers each gave the last worker of three
+  of the GPUs 18 structures and the others 3. The shares now differ by one
+  structure at most. At `--batch-size 1`, the default, embeddings are the same.
+  A larger batch can group other chains together, which can change the last
+  digits of their vectors. With 0 or 1 worker per rank (0 is the default) the
+  ranks' rows, one rank after the other, are in the order of the list, as
+  before; with more workers the order can change.
+- **Multi-rank runs with workers that are not forked** (macOS; Linux from
+  Python 3.14) embedded the whole list on every rank, so each chain or
+  assembly was written once per rank. Each structure is now read by one rank.
+- **`fm-search build structures` reads the structure folder in file name
+  order.** Each rank listed the folder itself, in the file system's order, and
+  took its share by position, so ranks that saw different orders (copies of the
+  folder on several nodes, for example) skipped some structures and embedded
+  others twice, without an error. Rows of a new database therefore follow the
+  file names, not the order of an older build. All ranks must still see the same
+  files.
+
 ## [0.19.0] - 2026-12-14
 
 ESM3 moves to esm 3.5.1. Structure queries and the `FoldMatch` class run it in
