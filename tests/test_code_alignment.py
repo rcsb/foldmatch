@@ -24,7 +24,6 @@ import tempfile
 import textwrap
 import time
 import unittest
-from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from unittest import mock
 
@@ -113,6 +112,40 @@ def _run_script(source: str, folder: Path, timeout: float = 120.0):
         os.killpg(proc.pid, signal.SIGKILL)
         out, _ = proc.communicate()
         return None, out
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+#: The top of a script for _run_script: a worker setup that loads nothing (its error is kept, and the tasks below do
+#: not use it), and a task that sleeps ``task`` seconds, or for "die" is SIGKILLed once 1000 bytes of its answer, far
+#: larger than a pipe holds, are written (spawn workers import these from the script).
+_FAULT_FUNCTIONS = textwrap.dedent("""
+    import os, signal, threading, time
+    import multiprocessing.connection
+    from foldmatch.search import code_alignment as ca
+    INIT = ca._WorkerInit(isa="x", spec=None, codes=("", 0, 8), queries=("", 0, 64), block_floats=1, max_pair_cells=1)
+
+    def dies_while_answering(task):
+        if task != "die":
+            time.sleep(task)
+            return task
+        threading.Timer(0.5, os.kill, (os.getpid(), signal.SIGKILL)).start()
+        write = os.write
+
+        def stall(fd, data):
+            n = write(fd, bytes(data[:1000]))
+            time.sleep(60)
+            return n
+        multiprocessing.connection.Connection._write = staticmethod(stall)
+        multiprocessing.connection.Connection._send.__defaults__ = (stall,)
+        return b"x" * (4 << 20)
+""")
 
 
 class _ListHandler(logging.Handler):
@@ -420,11 +453,12 @@ class InvarianceTest(_WorldCase):
             got_b = self._run(self.workload_b, pool, task_cells=1 << 14)
             self.assertEqual(pool.start_method, "spawn")
             self.assertEqual((pool.starts, pool.workers), (1, 3))          # one persistent pool, both rounds, 2 calls
-            heavy = list(pool._pool.map(eval, ["sorted(m for m in __import__('sys').modules "
-                                               "if m.split('.')[0] in ('torch', 'biotite'))"] * 12))
+            heavy = list(pool.run(eval, ["sorted(m for m in __import__('sys').modules "
+                                         "if m.split('.')[0] in ('torch', 'biotite'))"] * 12, pool._init))
             # the workers were spawned with BLAS on one thread (S6), the parent's environment is left as it was
-            blas_env = list(pool._pool.map(eval, [f"tuple(__import__('os').environ.get(k) "
-                                                  f"for k in {ca._BLAS_THREAD_VARS!r})"] * 12))
+            blas_env = list(pool.run(eval, [f"tuple(__import__('os').environ.get(k) "
+                                            f"for k in {ca._BLAS_THREAD_VARS!r})"] * 12, pool._init))
+            self.assertEqual((pool.starts, pool.processes), (1, 3))
         self.assertEqual(set(blas_env), {("1",) * len(ca._BLAS_THREAD_VARS)})
         self.assertEqual(tuple(os.environ.get(k) for k in ca._BLAS_THREAD_VARS), parent_env)
         self.assertEqual(got_a[1]["workers"], 3)
@@ -1347,8 +1381,9 @@ class PoolAndWorkerTest(_WorldCase):
             with _deadline(60), self.assertRaises(ca.WorkerPoolError) as ctx:
                 list(pool.run(signal.raise_signal, [int(signal.SIGKILL)] * 3, init))
             self.assertLess(time.perf_counter() - t0, 30)
-            self.assertIsInstance(ctx.exception.__cause__, BrokenProcessPool)
-            for text in ("out-of-memory killer", "if __name__ == \"__main__\":", "The worker pool was stopped"):
+            self.assertIsInstance(ctx.exception.__cause__, (EOFError, OSError))       # the end of the worker's pipe
+            for text in ("esm-codes Stage 2: a worker process was killed by SIGKILL without returning its task",
+                         "out-of-memory killer", "max_pair_cells", "--align-workers", "The worker pool was stopped"):
                 self.assertIn(text, str(ctx.exception))
             self.assertEqual((pool.workers, pool._pool, pool.starts), (0, None, 1))
             t1, tp, _ = self._tasks(world)
@@ -1394,6 +1429,80 @@ class PoolAndWorkerTest(_WorldCase):
             rc, out = _run_script(body.format(guard="if __name__ == '__main__':"), Path(d))
             self.assertEqual(rc, 0, out[-2000:])
             self.assertIn("RESULTS [1, 2, 3]", out)
+
+    def test_a_worker_killed_while_answering_stops_the_run(self):
+        """A worker killed (SIGKILL) once its answer, larger than a pipe holds, is partly written raises
+        WorkerPoolError, in a session and in run(), instead of a wait for the rest of the answer that never ends; no
+        worker is left behind. The script is killed if it hangs."""
+        with tempfile.TemporaryDirectory() as d:
+            rc, out = _run_script(_FAULT_FUNCTIONS + textwrap.dedent("""
+                if __name__ == "__main__":
+                    import multiprocessing, time
+                    from foldmatch.search import code_alignment as ca
+                    with ca.CodeAlignmentPool(2) as pool:
+                        for how in ("session", "run"):
+                            t0 = time.monotonic()
+                            try:
+                                if how == "session":
+                                    with pool.session(INIT, 10 ** 12, 10) as session:
+                                        for task in (0.01, "die", 0.01, 0.01):
+                                            session.submit(dies_while_answering, task, task)
+                                        while not session.idle:
+                                            session.next()
+                                else:
+                                    list(pool.run(dies_while_answering, [0.01, "die", 0.01, 0.01], INIT))
+                            except ca.WorkerPoolError as e:
+                                print("LOST", how, round(time.monotonic() - t0), "LEFT",
+                                      len(multiprocessing.active_children()), "STOPPED", pool.workers, e)
+                        print("STARTS", pool.starts)
+                """), Path(d), timeout=90)
+        self.assertIsNotNone(rc, f"the run waited for ever for a half-written answer:\n{out[-3000:]}")
+        self.assertEqual(rc, 0, out[-3000:])
+        for how in ("session", "run"):
+            line = next((x for x in out.splitlines() if x.startswith(f"LOST {how} ")), None)
+            self.assertIsNotNone(line, out[-3000:])
+            seconds, left, stopped = int(line.split()[2]), int(line.split()[4]), int(line.split()[6])
+            self.assertLess(seconds, 20, line)
+            self.assertEqual((left, stopped), (0, 0), line)
+            self.assertIn("killed by SIGKILL", line)
+        self.assertIn("STARTS 2", out)                 # the run started a new pool after the session lost its own
+
+    def test_the_workers_end_with_a_killed_parent(self):
+        """When the process that holds the pool is killed (SIGKILL: no clean-up runs), its workers end too: an idle
+        one at once, one in a task when the task ends."""
+        with tempfile.TemporaryDirectory() as d:
+            script = Path(d) / "script.py"
+            script.write_text(_FAULT_FUNCTIONS + textwrap.dedent("""
+                if __name__ == "__main__":
+                    import multiprocessing, os, signal, time
+                    from foldmatch.search import code_alignment as ca
+                    pool = ca.CodeAlignmentPool(2)
+                    with pool.session(INIT, 10 ** 12, 10) as session:          # both workers started, now idle
+                        for k in range(4):
+                            session.submit(dies_while_answering, 0.2, k)
+                        while not session.idle:
+                            session.next()
+                    session = pool.session(INIT, 10 ** 12, 10)
+                    session.submit(dies_while_answering, 4.0, "busy")          # one busy, one idle
+                    time.sleep(1.0)
+                    print(*[p.pid for p in multiprocessing.active_children()], flush=True)
+                    os.kill(os.getpid(), signal.SIGKILL)
+                """))
+            src = str(Path(foldmatch.__file__).resolve().parents[1])
+            env = dict(os.environ, PYTHONPATH=os.pathsep.join(p for p in (src, os.environ.get("PYTHONPATH")) if p))
+            proc = subprocess.Popen([sys.executable, str(script)], cwd=d, env=env, stdout=subprocess.PIPE, text=True)
+            try:
+                pids = [int(pid) for pid in proc.stdout.readline().split()]
+            finally:
+                proc.stdout.close()
+                proc.wait(60)
+            self.addCleanup(lambda: [os.kill(pid, signal.SIGKILL) for pid in pids if _alive(pid)])
+            self.assertEqual(proc.returncode, -signal.SIGKILL)
+            self.assertEqual(len(pids), 2)
+            start = time.monotonic()
+            while any(map(_alive, pids)) and time.monotonic() < start + 20:
+                time.sleep(0.05)
+            self.assertEqual([pid for pid in pids if _alive(pid)], [], "workers outlived their parent")
 
     def test_oversize_pairs_are_reported_once_with_a_pool(self):
         """swkern warns once per process about pairs above max_pair_cells; in pool workers that bypassed the

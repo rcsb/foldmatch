@@ -22,6 +22,21 @@ While the major version is `0`, breaking changes are released in a minor bump.
   - `WorkerPoolError`, the error of the esm-codes Stage 2 in the same case, is
     now defined in `foldmatch.search.workerpool`; importing it from
     `foldmatch.search.code_alignment` works as before.
+- **A worker killed while it sends its answer no longer leaves the esm-codes
+  Stage 2 waiting for ever** (`CodeAlignmentPool`,
+  `align_candidates_esm_codes`, and so `fm-search query` with esm-codes
+  scoring). A worker killed in its task already raised `WorkerPoolError`, but
+  one killed once part of a large answer was written left the call waiting for
+  the rest. It now raises `WorkerPoolError` too, and the next batch starts new
+  workers. The workers of a process that is killed (a service that aligns, say)
+  no longer stay behind: an idle one ends at once, a busy one when its task
+  ends. The pool now runs on `foldmatch.search.workerpool.WorkerPool` instead
+  of `concurrent.futures.ProcessPoolExecutor`; hits and their order are the
+  same, and runs with many small tasks are faster. `CodeAlignmentPool.close`
+  now stops the workers at once whether or not `terminate` is passed. The
+  `WorkerPoolError` of a worker killed in its task now says how it ended (the
+  signal, or exit code); its cause is the end of the worker's pipe
+  (`EOFError` or `OSError`), no longer `BrokenProcessPool`.
 - **An empty `.pt` embedding file, or one that is not a `torch.save` file, is
   refused with the right cause on every torch version** (`fm-search build
   embeddings` and `query embedding`). torch 2.16 refuses any such file with

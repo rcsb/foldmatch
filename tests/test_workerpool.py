@@ -4,6 +4,7 @@ import contextlib
 import multiprocessing
 import multiprocessing.pool
 import os
+import queue
 import signal
 import struct
 import subprocess
@@ -271,6 +272,153 @@ class RunTasksTest(unittest.TestCase):
                 proc.stdout.close()
                 self.assertFalse(any(map(_alive, pids)), "workers outlived their parent")
                 self.assertGreater(left[0], left[1] + 2)
+
+
+def _raise_key_error(task):
+    raise KeyError(task)
+
+
+@unittest.skipIf(sys.platform == "win32", "no SIGKILL, no SIGALRM")
+class WorkerPoolTest(unittest.TestCase):
+    """The persistent pool (spawn workers, as the esm-codes Stage 2 uses it)."""
+
+    def setUp(self):
+        self.addCleanup(self._nothing_left)                # the last cleanup: after the pools are closed
+        deadline = _deadline(60)
+        deadline.__enter__()
+        self.addCleanup(deadline.__exit__, None, None, None)
+
+    def _nothing_left(self):
+        self.assertEqual(multiprocessing.active_children(), [], "a worker was left behind")
+        self.assertEqual([t.name for t in threading.enumerate() if t.name.startswith("foldmatch")], [])
+
+    def _pool(self, size=3, initializer=_nothing):
+        pool = workerpool.WorkerPool(size, context=multiprocessing.get_context("spawn"), initializer=initializer)
+        self.addCleanup(pool.close)
+        return pool
+
+    def _take(self, done, n):
+        got = {}
+        for _ in range(n):
+            tag, ok, value = done.get()
+            if ok is None:
+                raise value
+            got[tag] = workerpool.answer(value) if ok else value
+        return got
+
+    def test_every_result_comes_back(self):
+        """Tasks and answers far larger than a pipe, two tasks per worker at a time: no wait on either side."""
+        pool = self._pool()
+        done = queue.SimpleQueue()
+        big = [bytes([i]) * BIG for i in range(12)]
+        for k, task in enumerate(big):
+            pool.submit(_echo, task, k, done)
+        self.assertEqual(self._take(done, 12), dict(enumerate(big)))
+        for k in range(200):
+            pool.submit(_echo, k, k, done)
+        self.assertEqual(self._take(done, 200), {k: k for k in range(200)})
+        self.assertEqual(pool.processes, 3)
+
+    def test_the_workers_start_as_they_are_needed(self):
+        pool = self._pool(4)
+        done = queue.SimpleQueue()
+        pool.submit(_echo, 1, 1, done)
+        self.assertEqual(self._take(done, 1), {1: 1})
+        self.assertEqual(pool.processes, 1)
+        pool.submit(_echo, 2, 2, done)                 # the worker is idle again: no new one
+        self.assertEqual(self._take(done, 1), {2: 2})
+        self.assertEqual(pool.processes, 1)
+        for k in range(3):
+            pool.submit(_sleep, 0.3, k, done)
+        self.assertEqual(self._take(done, 3), {k: 0.3 for k in range(3)})
+        self.assertEqual(pool.processes, 3)
+        for k in range(8):
+            pool.submit(_sleep, 0.1, k, done)
+        self._take(done, 8)
+        self.assertEqual(pool.processes, 4)
+
+    def test_a_task_error_is_its_answer_and_the_pool_goes_on(self):
+        pool = self._pool()
+        done = queue.SimpleQueue()
+        pool.submit(_raise_key_error, "three", "a", done)
+        tag, ok, value = done.get()
+        self.assertEqual((tag, ok), ("a", True))
+        with self.assertRaisesRegex(KeyError, "three") as ctx:
+            workerpool.answer(value)
+        self.assertIn("_raise_key_error", str(ctx.exception.__cause__))           # the worker's traceback
+        pool.submit(lambda x: x, 1, "b", done)                                   # not picklable
+        tag, ok, value = done.get()
+        self.assertEqual((tag, ok), ("b", False))
+        self.assertIsInstance(value, Exception)
+        pool.submit(_unpicklable, 1, "c", done)
+        with self.assertRaises(multiprocessing.pool.MaybeEncodingError):
+            workerpool.answer(done.get()[2])
+        pool.submit(_echo, 4, "d", done)
+        self.assertEqual(self._take(done, 1), {"d": 4})
+
+    def test_cancel_drops_the_tasks_not_sent(self):
+        pool = self._pool(1)
+        old, new = queue.SimpleQueue(), queue.SimpleQueue()
+        for k in range(10):
+            pool.submit(_sleep, 0.3, k, old)
+        time.sleep(0.6)                                 # the worker holds two tasks; the rest wait in the parent
+        pool.cancel(old)
+        pool.submit(_echo, "next", "next", new)
+        self.assertEqual(self._take(new, 1), {"next": "next"})
+        got = []
+        while not old.empty():
+            got.append(old.get()[0])
+        self.assertLessEqual(len(got), 4, got)          # the ones sent before the cancel, and none after
+        self.assertEqual(got, sorted(got))
+
+    def test_a_lost_worker_stops_the_pool(self):
+        for fn in (_killed, _killed_while_answering):
+            with self.subTest(fn=fn.__name__):
+                pool = self._pool()
+                done, other = queue.SimpleQueue(), queue.SimpleQueue()
+                for k in range(8):
+                    pool.submit(fn, k, k, done)
+                pool.submit(_sleep, 5, "other", other)
+                errors = []
+                while not errors:
+                    tag, ok, value = done.get()
+                    if ok is None:
+                        errors.append(value)
+                self.assertIsInstance(errors[0], WorkerPoolError)
+                self.assertRegex(str(errors[0]), "killed by SIGKILL without returning its task")
+                self.assertEqual(other.get()[1:], (None, errors[0]))         # every caller with a task is told
+                with self.assertRaises(WorkerPoolError):
+                    pool.submit(_echo, 1, 1, done)
+                pool.close()
+
+    @unittest.skipUnless("fork" in METHODS, "needs fork")
+    def test_a_killed_worker_whose_pipe_is_held_elsewhere_is_an_error(self):
+        """As in run_tasks: its pipe does not end, so its exit code tells."""
+        context = _ForkWhileStarting()
+        self.addCleanup(lambda: [(other.kill(), other.join()) for other in context.others])
+        with warnings.catch_warnings():
+            # the pool's thread runs while the fork context starts the other process and the worker
+            warnings.filterwarnings("ignore", r"This process \(pid=\d+\) is multi-threaded", DeprecationWarning)
+            pool = workerpool.WorkerPool(1, context=context, initializer=_nothing)
+            self.addCleanup(pool.close)
+            done = queue.SimpleQueue()
+            start = time.monotonic()
+            for k in range(8):
+                pool.submit(_killed, k, k, done)
+            while True:
+                tag, ok, value = done.get()
+                if ok is None:
+                    break
+        self.assertLess(time.monotonic() - start, 10)
+        self.assertRegex(str(value), "killed by SIGKILL without returning its task")
+
+    def test_a_worker_that_cannot_start_is_an_error(self):
+        pool = self._pool(initializer=_exit_7)
+        done = queue.SimpleQueue()
+        pool.submit(_echo, 1, 1, done)
+        tag, ok, value = done.get()
+        self.assertIsNone(ok)
+        self.assertRegex(str(value), "exit code 7 before it was ready")
 
 
 # argv: the tests folder, the start method. Killed 3 s in, when two workers are in a task that ends a second later and
