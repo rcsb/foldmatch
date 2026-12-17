@@ -155,7 +155,7 @@ class CsvEmbeddingsTest(unittest.TestCase):
         expected = {"tensor.pt": "holds no values.",
                     "table.csv": "is not a CSV of numbers (No columns to parse from file). A .csv embedding holds one "
                                  "vector",
-                    "file.pt": "could not be read as a tensor (EOFError). A .pt embedding holds one vector"}
+                    "file.pt": "could not be read as a tensor (the file is empty). A .pt embedding holds one vector"}
         for name, text in expected.items():
             with self.subTest(file=name):
                 self.assertIn(f"{folder / name} {text}", self.refusal(folder / name))
@@ -176,7 +176,8 @@ class CsvEmbeddingsTest(unittest.TestCase):
         expected = {"cut.pt": "could not be read as a tensor (PytorchStreamReader failed",
                     "pickled.pt": "could not be read as a tensor (it holds pickled objects other than tensors, such as "
                                   "a numpy array, or is not a torch file). A .pt embedding holds one vector",
-                    "text.pt": "could not be read as a tensor (KeyError: 101). A .pt embedding holds one vector",
+                    "text.pt": "could not be read as a tensor (it is not in the zip format that torch.save writes). "
+                               "A .pt embedding holds one vector",
                     "dict.pt": "holds a dict, not a tensor. A .pt embedding holds one vector",
                     "sparse.pt": "holds a tensor that is not D dense values (can't convert Sparse layout tensor"}
         for name, text in expected.items():
