@@ -6,19 +6,32 @@ killer, say): ``multiprocessing.Pool`` starts another worker but not the task, a
 worker was killed while writing it (all workers share one result pipe, so it never ends). The executor's workers also
 stay behind when the parent itself is killed.
 
-Here every worker has a pipe of its own, whose other end only the parent holds, so a lost worker always reads as the
-end of its pipe, whatever it was doing, and a lost parent as the end of the worker's. The calling thread does all the
-work: there are no helper threads and no shared locks, so a process that forks workers stays as it was.
+Here every worker has a pipe of its own, whose other end only the parent holds, so a lost worker reads as the end of
+its pipe, whatever it was doing, and a lost parent as the end of the worker's. A process that another thread forks
+during a run holds these ends too. A worker lost between two messages is then noticed by its exit code, within
+``_CHECK_SECONDS``, but one lost in the middle of a message still leaves the parent waiting, and the workers of a lost
+parent wait for that process to end. The calling thread does all the work: there are no helper threads and no shared
+locks, so a process that forks workers stays as it was.
+
+No call here waits in ``waitpid`` (as ``Process.join`` does): when SIGCHLD is ignored, macOS does not always wake it.
+A worker reaped elsewhere (SIGCHLD ignored, a handler that calls ``waitpid``, another thread's multiprocessing
+cleanup) has an exit code that is never known; it has ended when its process id is gone.
 """
+import contextlib
 import logging
+import os
 import pickle
 import signal
+import time
 from collections import deque
 from multiprocessing import connection
 from multiprocessing.pool import ExceptionWithTraceback, MaybeEncodingError
 from typing import Callable, Iterable, List
 
 logger = logging.getLogger(__name__)
+
+#: Seconds without a message after which the waiting workers are checked for having ended.
+_CHECK_SECONDS = 1.0
 
 
 class WorkerPoolError(RuntimeError):
@@ -69,12 +82,35 @@ def _start(context, earlier, fn, initializer, initargs):
     return ours, process
 
 
+def _ended(process) -> bool:
+    """Whether a worker has ended, without waiting."""
+    if process.exitcode is not None:
+        return True
+    try:
+        os.kill(process.pid, 0)
+    except ProcessLookupError:
+        return True                                       # reaped elsewhere
+    return False
+
+
+def _wait_ended(process, timeout=None) -> bool:
+    """Wait for a worker to end, for at most ``timeout`` seconds (``None``: for ever); whether it has."""
+    deadline = None if timeout is None else time.monotonic() + timeout
+    delay = 0.0005
+    while not _ended(process):
+        if deadline is not None and time.monotonic() >= deadline:
+            return False
+        time.sleep(delay)
+        delay = min(2 * delay, 0.05)
+    return True
+
+
 def _lost(process, ready: bool) -> WorkerPoolError:
-    """The error for a worker whose pipe has ended."""
-    process.join(1)
+    """The error for a worker that ended without answering: its pipe ended, or it has an exit code."""
+    ended = _wait_ended(process, 1)
     code = process.exitcode
     if code is None:
-        how = "closed its pipe"
+        how = "ended" if ended else "closed its pipe"
     elif code < 0:
         try:
             how = f"was killed by {signal.Signals(-code).name}"
@@ -120,7 +156,14 @@ def run_tasks(fn: Callable, tasks: Iterable, *, workers: int, context, initializ
             processes[ours] = process
         waiting = set(processes)                          # the ends that will send something
         while missing:
-            for conn in connection.wait(waiting):
+            answered = connection.wait(waiting, timeout=_CHECK_SECONDS)
+            if not answered:
+                # A process that another thread forked while a worker was starting holds the worker's end of its pipe
+                # as well, so that the pipe does not end with the worker. Whether it has ended tells instead.
+                for conn in waiting:
+                    if _ended(processes[conn]) and not conn.poll():
+                        raise _lost(processes[conn], conn in ready)
+            for conn in answered:
                 try:
                     message = conn.recv_bytes()
                     # The next task first: the worker need not wait while its result is unpickled.
@@ -141,10 +184,14 @@ def run_tasks(fn: Callable, tasks: Iterable, *, workers: int, context, initializ
         return results
     finally:
         # SIGKILL, not SIGTERM: forked workers have the parent's signal handlers, and one that ignores SIGTERM
-        # (uvicorn's, say) would make join() wait for ever. The workers hold nothing that needs cleaning up.
+        # (uvicorn's, say) would make the wait below last for ever. The workers hold nothing that needs cleaning up.
         for process in processes.values():
             process.kill()
         for conn, process in processes.items():
             conn.close()
-            process.join()
-            process.close()
+            _wait_ended(process)
+            # Reaped elsewhere, it has ended but its exit code is unknown, and close() refuses it. That must not fail
+            # a run. Its Process stays among multiprocessing's children, with two open files, as in a
+            # multiprocessing.Pool.
+            with contextlib.suppress(ValueError):
+                process.close()

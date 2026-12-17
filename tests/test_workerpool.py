@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import unittest
+import warnings
 
 from foldmatch.search import workerpool
 from foldmatch.search.workerpool import WorkerPoolError, run_tasks
@@ -74,10 +75,14 @@ def _exit_7():
     os._exit(7)
 
 
+class _Expired(Exception):
+    """Not an OSError (as TimeoutError is), which the pool would take for a lost worker."""
+
+
 @contextlib.contextmanager
 def _deadline(seconds: float):
     def expired(*_):
-        raise TimeoutError(f"still waiting after {seconds} s")
+        raise _Expired(f"still waiting after {seconds} s")
     previous = signal.signal(signal.SIGALRM, expired)
     signal.setitimer(signal.ITIMER_REAL, seconds)
     try:
@@ -85,6 +90,26 @@ def _deadline(seconds: float):
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)
+
+
+class _ForkWhileStarting:
+    """The fork context, with a process forked (as another thread of the caller could) right after the first
+    worker's pipe is made: it lives 30 s and holds that worker's end of the pipe."""
+
+    def __init__(self):
+        self.context = multiprocessing.get_context("fork")
+        self.others = []
+
+    def __getattr__(self, name):
+        return getattr(self.context, name)
+
+    def Pipe(self):
+        ends = self.context.Pipe()
+        if not self.others:
+            other = self.context.Process(target=time.sleep, args=(30,), daemon=True)
+            other.start()
+            self.others.append(other)
+        return ends
 
 
 def _alive(pid: int) -> bool:
@@ -156,6 +181,51 @@ class RunTasksTest(unittest.TestCase):
         with self.assertRaises(WorkerPoolError):
             self._run(_killed, range(8), method="fork")
 
+    @unittest.skipUnless("fork" in METHODS, "needs fork")
+    def test_a_killed_worker_whose_pipe_is_held_elsewhere_is_an_error(self):
+        """Its pipe does not end, so its exit code tells; before, the run waited until the other process ended."""
+        context = _ForkWhileStarting()
+        try:
+            start = time.monotonic()
+            with self.assertRaisesRegex(WorkerPoolError, "killed by SIGKILL without returning its task"):
+                run_tasks(_killed, range(8), workers=1, context=context, initializer=_nothing)
+            self.assertLess(time.monotonic() - start, 10)
+        finally:
+            for other in context.others:
+                other.kill()
+                other.join()
+
+    @unittest.skipUnless("fork" in METHODS, "needs fork")
+    def test_workers_reaped_elsewhere(self):
+        """With SIGCHLD ignored the workers' exit codes are unknown: a run still returns its results, and a killed
+        worker still raises WorkerPoolError, also when its pipe is held elsewhere. Process.close() refused such
+        workers and failed the run."""
+        proc = subprocess.run([sys.executable, "-c", _SIGCHLD_IGNORED, os.path.dirname(__file__)],
+                              capture_output=True, text=True, timeout=50)
+        self.assertEqual(proc.stdout.split(), ["results", "WorkerPoolError", "WorkerPoolError"], proc.stderr)
+
+    @unittest.skipUnless("fork" in METHODS, "needs fork")
+    def test_several_threads_at_once(self):
+        """Each thread's multiprocessing cleanup reaps the others' workers now and then."""
+        errors = []
+        stop = time.monotonic() + 3
+
+        def run():
+            while time.monotonic() < stop and not errors:
+                try:
+                    self.assertEqual(sorted(self._run(_echo, range(8), workers=4, method="fork")), list(range(8)))
+                except BaseException as exc:  # noqa: BLE001  (reported below)
+                    errors.append(exc)
+        threads = [threading.Thread(target=run) for _ in range(4)]
+        with warnings.catch_warnings():
+            # forking from several threads is the point here
+            warnings.filterwarnings("ignore", r"This process \(pid=\d+\) is multi-threaded", DeprecationWarning)
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        self.assertEqual(errors, [])
+
     def test_no_open_files_are_left(self):
         count = lambda: len(os.listdir("/dev/fd"))  # noqa: E731
         self._run(_echo, range(8))
@@ -218,6 +288,32 @@ def kill():
 
 threading.Thread(target=kill, daemon=True).start()
 run_tasks(_sleep, [9, 4, 4, 4], workers=3, context=multiprocessing.get_context(sys.argv[2]), initializer=_nothing)
+"""
+
+
+# argv: the tests folder. A process of its own: workers whose exit codes are unknown stay among multiprocessing's
+# children for good, which the other tests check.
+_SIGCHLD_IGNORED = """
+import multiprocessing, signal, sys
+sys.path.insert(0, sys.argv[1])
+from test_workerpool import _ForkWhileStarting, _echo, _killed, _nothing
+from foldmatch.search.workerpool import WorkerPoolError, run_tasks
+
+signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+context = multiprocessing.get_context("fork")
+if sorted(run_tasks(_echo, range(8), workers=3, context=context, initializer=_nothing)) == list(range(8)):
+    print("results")
+try:
+    run_tasks(_killed, range(8), workers=3, context=context, initializer=_nothing)
+except WorkerPoolError:
+    print("WorkerPoolError")
+held = _ForkWhileStarting()                               # its exit code unknown, its pipe held elsewhere
+try:
+    run_tasks(_killed, range(8), workers=1, context=held, initializer=_nothing)
+except WorkerPoolError:
+    print("WorkerPoolError")
+finally:
+    held.others[0].kill()
 """
 
 
