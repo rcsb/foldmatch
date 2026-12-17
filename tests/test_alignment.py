@@ -2,7 +2,7 @@ import contextlib
 import csv
 import math
 import multiprocessing
-import multiprocessing.pool
+import os
 import random
 import re
 import signal
@@ -18,7 +18,7 @@ import numpy as np
 import pytest
 
 import blosum62_reference as ref
-from foldmatch.search import alignment, output, swint, swkern
+from foldmatch.search import alignment, output, swint, swkern, workerpool
 from foldmatch.search.alignment import _chunk_candidate_tasks
 from foldmatch.types.api_types import FormatMode, SignificanceMode
 from foldmatch.search.output import (
@@ -187,7 +187,7 @@ class TestAlignCandidatesParallelism(unittest.TestCase):
 class StartMethodTest(unittest.TestCase):
     """The Stage-2 pool's start method is pinned to the pre-3.14 platform default (G12).
 
-    ``mp.Pool`` follows the interpreter's global default, which Python 3.14 changes
+    A bare ``mp.Process`` follows the interpreter's global default, which Python 3.14 changes
     to 'forkserver' on Linux and which an embedding application can change with
     ``set_start_method``. The pool goes through ``mp.get_context`` with the method
     that was the default before ('fork' on Linux, 'spawn' on macOS), so neither
@@ -229,16 +229,15 @@ class StartMethodTest(unittest.TestCase):
     def test_pool_ignores_the_global_default(self):
         recorded = []
 
-        class SpyPool(multiprocessing.pool.Pool):
-            def __init__(self, *args, context=None, **kwargs):
-                recorded.append(context.get_start_method())
-                super().__init__(*args, context=context, **kwargs)
+        def spy(*args, context, **kwargs):
+            recorded.append(context.get_start_method())
+            return workerpool.run_tasks(*args, context=context, **kwargs)
 
         saved = multiprocessing.get_start_method(allow_none=True)
         # Python 3.14's POSIX default, and never the pinned method.
         multiprocessing.set_start_method("forkserver", force=True)
         try:
-            with mock.patch("multiprocessing.pool.Pool", SpyPool):
+            with mock.patch.object(alignment, "run_tasks", spy):
                 pooled = self._run(num_workers=2)
         finally:
             multiprocessing.set_start_method(saved, force=True)
@@ -954,7 +953,7 @@ class NativeKernelOnlyTest(unittest.TestCase):
     @unittest.skipIf(sys.platform == "win32", "no SIGALRM")
     def test_a_worker_that_cannot_start_fails_stage2(self):
         """The workers load the ISA the parent loaded; here they are told one that does not exist, so their
-        initializer fails. multiprocessing.Pool would start new workers for ever; the tasks raise the error."""
+        initializer fails; the tasks raise the error."""
         real_load = swint.load
 
         def load(isa=None, **kw):
@@ -978,6 +977,70 @@ def _deadline(seconds: float):
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)
+
+
+# Run as a script. Spawn workers import it again as their main module, so the patch is in place in fork and spawn
+# workers alike. argv: the start method.
+_KILLED_WORKER_SCRIPT = """
+import os, signal, sys, time
+from foldmatch.search import alignment
+
+align_query = alignment._align_query
+
+def killed_at_s5(task):
+    if any(sid == "s5" for sid, _, _ in task[2]):
+        os.kill(os.getpid(), signal.SIGKILL)
+    return align_query(task)
+
+alignment._align_query = killed_at_s5
+
+if __name__ == "__main__":
+    # as uvicorn does: a handler that only takes note, which fork workers inherit
+    signal.signal(signal.SIGTERM, lambda *_: None)
+    alignment._TASK_CELLS_FLOOR = 1
+    alignment._pool_start_method = lambda: sys.argv[1]
+    seq = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ"
+    ids = [f"s{i}" for i in range(64)]
+    for _ in range(2):                                    # the process can go on: a second call ends as well
+        try:
+            alignment.align_candidates({"q": seq}, {"q": (ids, [0.5] * 64)}, lambda ids: {i: seq for i in ids},
+                                       max_evalue=None, num_workers=4)
+        except RuntimeError as exc:
+            print(type(exc).__name__, exc, flush=True)
+    del ids[5]
+    hits = alignment.align_candidates({"q": seq}, {"q": (ids, [0.5] * 63)}, lambda ids: {i: seq for i in ids},
+                                      max_evalue=None, num_workers=4)
+    print("hits", len(hits["q"]), flush=True)
+"""
+
+
+@pytest.mark.usefixtures("fmsw_libs")
+@unittest.skipIf(sys.platform == "win32", "no SIGKILL")
+class KilledWorkerTest(unittest.TestCase):
+    """A worker killed in the middle of a batch (the out-of-memory killer) fails Stage 2 with an error. A
+    multiprocessing.Pool replaced the worker but not its task, and align_candidates never returned."""
+
+    def test_a_killed_worker_is_an_error(self):
+        for method in ("fork", "spawn"):
+            with self.subTest(start_method=method), tempfile.TemporaryDirectory() as tmp:
+                script = Path(tmp) / "killed_worker.py"
+                script.write_text(_KILLED_WORKER_SCRIPT)
+                proc = subprocess.Popen([sys.executable, str(script), method], stdout=subprocess.PIPE,
+                                        stderr=subprocess.PIPE, text=True, start_new_session=True)
+                try:
+                    out, err = proc.communicate(timeout=60)
+                except subprocess.TimeoutExpired:
+                    self.fail("align_candidates still waits for a killed worker after 60 s")
+                finally:
+                    with contextlib.suppress(ProcessLookupError, PermissionError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    proc.communicate()
+                self.assertEqual(proc.returncode, 0, err)
+                lines = out.splitlines()
+                self.assertEqual(len(lines), 3, out + err)
+                for line in lines[:2]:
+                    self.assertRegex(line, "^WorkerPoolError .*SIGKILL.*out-of-memory")
+                self.assertEqual(lines[2], "hits 63")
 
 
 class GapCostsTest(unittest.TestCase):

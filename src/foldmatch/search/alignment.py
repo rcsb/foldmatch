@@ -12,6 +12,7 @@ from foldmatch.types.api_types import SignificanceMode
 
 from . import karlin_altschul, swint
 from .output import DEFAULT_OUTPUT_FIELDS
+from .workerpool import run_tasks
 
 logger = logging.getLogger(__name__)
 
@@ -195,8 +196,8 @@ _OUTPUT_NEEDS: "_FieldNeeds" = _FieldNeeds(False, False, False, False, False)
 # per-process by the pool initializer.
 _COMP_BIAS_SCALE: Optional[float] = None
 # A pool worker whose initializer failed keeps the error here and every task it
-# gets raises it: an initializer that raised would make multiprocessing.Pool
-# start a new worker for ever, and Stage 2 would hang instead of failing.
+# gets raises it, so Stage 2 fails with that error and not only with the news
+# that a worker could not start.
 _INIT_ERROR: Optional[BaseException] = None
 # Cell-based dispatch (as the esm-codes Stage 2): tasks of contiguous candidates
 # of at most max(floor, total / (TASKS_PER_WORKER * workers)) DP cells, queued
@@ -458,7 +459,7 @@ def _worker_init(gap_open: int, gap_extend: int, lam: Optional[float], k: Option
 def _pool_worker_init(*init_args):
     """The pool's initializer: :func:`_worker_init` with its error kept for the
     tasks, which raise it (as the esm-codes Stage 2 does), so a worker that
-    cannot load the kernel fails Stage 2 instead of hanging it."""
+    cannot load the kernel fails Stage 2 with the reason."""
     global _INIT_ERROR
     try:
         _worker_init(*init_args)
@@ -862,7 +863,10 @@ def align_candidates(
 
     The alignments run on the native kernel (:mod:`swint`), loaded before any
     sequence is read: :class:`~foldmatch.search.swkern.KernelError` (with the
-    rebuild command) when it cannot be used. There is no fallback.
+    rebuild command) when it cannot be used. There is no fallback. A worker
+    process that is killed (for lack of memory, say) raises
+    :class:`~foldmatch.search.workerpool.WorkerPoolError`; a later call starts
+    new workers.
     """
     start_time = time.perf_counter()
     # An E-value threshold only means something once the significance pass has
@@ -970,21 +974,18 @@ def align_candidates(
             f"(kernel {kernel.isa})"
         )
         import multiprocessing as mp
-        with mp.get_context(_pool_start_method()).Pool(
-            processes=n_workers,
-            initializer=_pool_worker_init,
-            initargs=init_args,
-        ) as pool:
-            # chunksize=1: each slice is its own dispatch unit (we've already
-            # sized them), queued longest first so the largest ones do not end
-            # the run alone. The results are put back by task index, so the
-            # per-query hit lists below are built in input order and the stable
-            # sort sees the same input whatever the completion order.
-            order = sorted(range(len(pair_tasks)), key=lambda i: -chunk_cells[i])
-            raw = [None] * len(pair_tasks)
-            for index, result in pool.imap_unordered(
-                    _align_indexed, [(i, pair_tasks[i]) for i in order], chunksize=1):
-                raw[index] = result
+        # Each slice is its own dispatch unit (we've already sized them),
+        # started longest first so the largest ones do not end the run alone.
+        # The results are put back by task index, so the per-query hit lists
+        # below are built in input order and the stable sort sees the same
+        # input whatever the completion order. A worker that is killed fails
+        # the run (WorkerPoolError) instead of leaving it waiting.
+        order = sorted(range(len(pair_tasks)), key=lambda i: -chunk_cells[i])
+        raw = [None] * len(pair_tasks)
+        for index, result in run_tasks(
+                _align_indexed, [(i, pair_tasks[i]) for i in order], workers=n_workers,
+                context=mp.get_context(_pool_start_method()), initializer=_pool_worker_init, initargs=init_args):
+            raw[index] = result
     else:
         _worker_init(*init_args)
         raw = [_align_query(task) for task in pair_tasks]

@@ -90,6 +90,7 @@ from foldmatch.search import swkern
 from foldmatch.search.alignment import (
     _BIOTITE_ALPHABET, AlignmentMetrics, Hit, _expand_cpu_affinity,
 )
+from foldmatch.search.workerpool import WorkerPoolError
 from foldmatch.utils.sequence import STANDARD_AMINO_ACIDS, normalize_sequence, seq_sha1
 from foldmatch.utils import threadpools
 
@@ -125,12 +126,6 @@ _BLAS_THREAD_VARS = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS
                      "BLIS_NUM_THREADS")
 _PANEL, _CODES = 0, 1
 _EXAMPLES = 10
-
-
-class WorkerPoolError(RuntimeError):
-    """A Stage-2 worker process ended without returning its task's result: it was killed (for example by the
-    out-of-memory killer) or could not start (a script without an ``if __name__ == "__main__":`` guard). The pool
-    is stopped; a persistent :class:`CodeAlignmentPool` starts a new one at its next batch."""
 
 
 #: swkern's once-per-process warning about pairs above ``max_pair_cells``. Stage 2 drops it (in a pool worker it

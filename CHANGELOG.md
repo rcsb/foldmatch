@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While the major version is `0`, breaking changes are released in a minor bump.
 
+## [Unreleased]
+
+### Fixed
+
+- **A killed worker no longer leaves the BLOSUM62 Stage 2 waiting for ever**
+  (`foldmatch.search.alignment.align_candidates`, and so `fm-search query` with
+  BLOSUM62 scoring). When a worker process was killed, for lack of memory for
+  example, its alignments were lost but still waited for, and the call never
+  returned. It now raises `WorkerPoolError`, which says how the worker ended,
+  and the next call starts new workers. The workers are also stopped when they
+  inherit a signal handler that ignores SIGTERM, and they still end by
+  themselves when the calling process is killed. Hits, their order, speed and
+  memory are the same.
+  - `WorkerPoolError`, the error of the esm-codes Stage 2 in the same case, is
+    now defined in `foldmatch.search.workerpool`; importing it from
+    `foldmatch.search.code_alignment` works as before.
+
 ## [0.19.1] - 2026-12-16
 
 An entry with many chains is kept in memory by far fewer DataLoader workers,
