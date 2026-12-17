@@ -6,9 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While the major version is `0`, breaking changes are released in a minor bump.
 
-## [Unreleased]
+## [0.19.1] - 2026-12-16
+
+An entry with many chains is kept in memory by far fewer DataLoader workers,
+the assembly stage no longer builds large assemblies, and lists of structures
+are split evenly among GPUs and workers. Nothing needs to be changed to
+upgrade from 0.19.0. Embeddings are the same, but for the last digits of some
+vectors at batch sizes over 1, and the order of the rows can change (*Fixed*).
+Existing databases stay valid; one built from a structure folder by ranks that
+listed it in different orders can lack structures, and needs to be built again.
 
 ### Changed
+
 - **The assembly stage no longer builds assemblies to list their chains**
   (`fm-embedding inference assembly-embedding` and `complete-embedding`, mmCIF
   and BinaryCIF). It reads the file's own atoms and repeats the chain IDs as
@@ -18,10 +27,12 @@ While the major version is `0`, breaking changes are released in a minor bump.
   or product operators in a set of 37,737 entries among them. Large assemblies
   gain most, on an M1 Max with `.cif.gz` files: 6NCL (60 operators, 6,900 chain
   copies) takes 2.8 s and 0.6 GiB instead of 25 s and 8.5 GiB, and 60
-  assemblies of 10 or more operators 14 s instead of 104 s. Assemblies of one
-  operator take as long as before. PDB files are still built.
+  assemblies of 10 or more operators 14 s instead of 104 s. Most assemblies
+  of one operator take as long as before. For PDB files the assembly is still
+  built.
 
 ### Fixed
+
 - **An entry with many chains no longer fills the host memory of the passes on
   a chain list**: `inference residue-embedding`, and so `inference
   complete-embedding`, and `inference structure-embedding`. The DataLoader
@@ -2776,6 +2787,7 @@ explicit `--format-output` to pin the column order you expect.
 
 Not tracked in this file; see the git history and release tags.
 
+[0.19.1]: https://github.com/rcsb/foldmatch/releases/tag/v0.19.1
 [0.19.0]: https://github.com/rcsb/foldmatch/releases/tag/v0.19.0
 [0.18.0]: https://github.com/rcsb/foldmatch/releases/tag/v0.18.0
 [0.17.0]: https://github.com/rcsb/foldmatch/releases/tag/v0.17.0

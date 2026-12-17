@@ -1,6 +1,6 @@
 [project]
 name = "foldmatch"
-version = "0.19.0"
+version = "0.19.1"
 authors = [
     { name="Joan Segura", email="joan.segura@rcsb.org" },
 ]
