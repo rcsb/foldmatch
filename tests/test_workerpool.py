@@ -113,6 +113,29 @@ class _ForkWhileStarting:
         return ends
 
 
+class _OneForkAtATime:
+    """The fork context, whose workers start one at a time across threads. Once filelock (4.6 and later) has been
+    used in a process, os.fork raises RuntimeError while another thread is forking."""
+
+    lock = threading.Lock()
+
+    def __init__(self):
+        self.context = multiprocessing.get_context("fork")
+
+    def __getattr__(self, name):
+        return getattr(self.context, name)
+
+    def Process(self, *args, **kwargs):
+        process = self.context.Process(*args, **kwargs)
+        start = process.start
+
+        def start_alone():
+            with self.lock:
+                start()
+        process.start = start_alone
+        return process
+
+
 def _alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
@@ -207,14 +230,17 @@ class RunTasksTest(unittest.TestCase):
 
     @unittest.skipUnless("fork" in METHODS, "needs fork")
     def test_several_threads_at_once(self):
-        """Each thread's multiprocessing cleanup reaps the others' workers now and then."""
+        """Each thread's multiprocessing cleanup reaps the others' workers now and then. The runs overlap; their
+        forks do not (_OneForkAtATime)."""
         errors = []
         stop = time.monotonic() + 3
+        context = _OneForkAtATime()
 
         def run():
             while time.monotonic() < stop and not errors:
                 try:
-                    self.assertEqual(sorted(self._run(_echo, range(8), workers=4, method="fork")), list(range(8)))
+                    results = run_tasks(_echo, range(8), workers=4, context=context, initializer=_nothing)
+                    self.assertEqual(sorted(results), list(range(8)))
                 except BaseException as exc:  # noqa: BLE001  (reported below)
                     errors.append(exc)
         threads = [threading.Thread(target=run) for _ in range(4)]
