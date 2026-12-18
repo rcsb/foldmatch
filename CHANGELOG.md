@@ -33,7 +33,11 @@ While the major version is `0`, breaking changes are released in a minor bump.
   ends. The pool now runs on `foldmatch.search.workerpool.WorkerPool` instead
   of `concurrent.futures.ProcessPoolExecutor`; hits and their order are the
   same, and runs with many small tasks are faster. `CodeAlignmentPool.close`
-  now stops the workers at once whether or not `terminate` is passed. The
+  now stops the workers at once whether or not `terminate` is passed, and a
+  session still waiting for an answer then gets `WorkerPoolError`. A Ctrl-C
+  (`KeyboardInterrupt`) that reaches the workers while they start now stops
+  the pool with `WorkerPoolError`, and the next batch starts new workers;
+  before, every later batch of the pool raised `KeyboardInterrupt`. The
   `WorkerPoolError` of a worker killed in its task now says how it ended (the
   signal, or exit code); its cause is the end of the worker's pipe
   (`EOFError` or `OSError`), no longer `BrokenProcessPool`.

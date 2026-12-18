@@ -283,9 +283,11 @@ def _init_worker(init: _WorkerInit, raise_errors: bool = False) -> None:
         if init.profile:
             st.init_record = stage2_profile.init_record(t_unix, time.perf_counter() - t0)
         _STATE = st
-    except BaseException as e:  # noqa: BLE001  (re-raised by every task of this worker)
+    except Exception as e:  # noqa: BLE001  (re-raised by every task of this worker)
         if raise_errors:
             raise
+        # Not KeyboardInterrupt or SystemExit (Ctrl-C while the worker starts, say), which would be the answer of
+        # every task for good: the worker ends instead, and the pool with it (the next batch starts a new one).
         _STATE = _WorkerState(init, error=e)
 
 
@@ -720,8 +722,9 @@ class CodeAlignmentPool:
         logger.info(f"esm-codes Stage 2: a pool of up to {workers} {self.start_method} workers")
 
     def close(self, terminate: bool = False) -> None:
-        """Stop the workers and release the in-process state. The workers are stopped at once either way: no task
-        is left whose answer could still be taken (``terminate`` is kept for callers that pass it)."""
+        """Stop the workers and release the in-process state. The workers are stopped at once either way
+        (``terminate`` is kept for callers that pass it): a session still waiting for an answer gets
+        :class:`WorkerPoolError`."""
         pool, self._pool = self._pool, None
         if pool is not None:
             self._init, self.workers = None, 0
@@ -785,7 +788,7 @@ class _Session:
         try:
             self._workers.submit(fn, task, tag, self.done)
         except WorkerPoolError:
-            self.pool.close(terminate=True)
+            self._stop_pool()
             raise
         self.inflight += 1
 
@@ -794,13 +797,18 @@ class _Session:
         if self.local:
             return self.local.popleft()
         tag, ok, value = self.done.get()
-        if ok is None:                                     # a worker was lost: the pool is stopped
-            self.pool.close(terminate=True)
+        if ok is None:                                     # a worker was lost, or the pool closed: it is stopped
+            self._stop_pool()
             raise value
         self.inflight -= 1
         if not ok:
             raise value
         return tag, workerpool.answer(value)
+
+    def _stop_pool(self) -> None:
+        """Close the pool's workers if they are still this session's: the pool may have started new ones since."""
+        if self.pool._pool is self._workers:
+            self.pool.close(terminate=True)
 
     @property
     def idle(self) -> bool:
