@@ -56,7 +56,7 @@ def main():
             entries={q: [int(e.offset), int(e.length), bytes(e.seq_sha1).hex()] for q, e in query_index.entries.items()},
             prefilter_results={q: [list(v[0]), [float(s) for s in v[1]]] for q, v in prefilter_results.items()},
             query_sequences=dict(kw.get("query_sequences") or {}), db_residues=int(db_residues),
-            code_store_bin=str(code_store.bin_path), pool=dict(repr=repr(pool), workers=getattr(pool, "workers", None)),
+            code_store_bin=str(code_store.bin_path), pool=dict(repr=repr(pool), workers=pool.workers()),
             options=opts, stage2_s=dt, signature=signature(res), hits=sum(len(v) for v in res.values()),
             stats=kw["stats"])
         (out / f"capture{suffix}.json").write_text(json.dumps(cap, default=str))

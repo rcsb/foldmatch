@@ -18,9 +18,10 @@ While the major version is `0`, breaking changes are released in a minor bump.
   aligns no longer needs an `if __name__ == "__main__":` guard.
   `--align-workers` and `num_workers` are now numbers of threads.
   - `CodeAlignmentPool` no longer takes `start_method` and `min_worker_cells`,
-    and `WorkerPoolError` is gone: there is no worker process to lose. If the
-    process runs out of memory, the system now ends the whole process instead
-    of one worker.
+    its `workers` is now a method (`workers()`, the number of threads a call
+    uses), and `WorkerPoolError` is gone: there is no worker process to lose.
+    If the process runs out of memory, the system now ends the whole process
+    instead of one worker.
   - The BLOSUM62 Stage 2 applies the identity, coverage and E-value limits
     before it builds the hits, so a search in which most candidates fail them
     does less work.
