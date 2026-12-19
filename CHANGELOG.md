@@ -56,6 +56,14 @@ While the major version is `0`, breaking changes are released in a minor bump.
   another thread replaced them in the middle of it: wrong scores without an
   error, or a `TypeError`. Calls from one thread were not affected; their hits,
   order and speed are the same.
+- **Several threads can run the esm-codes Stage 2 in-process at once**
+  (`align_candidates_esm_codes` without a pool, or with a `CodeAlignmentPool`
+  of 0 or 1 workers or a small batch). The database, the queries and the
+  kernel's buffers of a call were kept in a module global, so two threads
+  replaced each other's, and the calls failed with `ValueError` or
+  `InternalError`, even with one pool each. Every call now has its own, which
+  its pool keeps for the next one. Hits, their order and speed are the same.
+  `align_query_codes` was not affected.
 - **A process forked while another thread aligns can align too**
   (`align_query_codes`, `panel_q90` and the in-process esm-codes Stage 2 of
   `foldmatch.search.code_alignment`, and the structural scoring). It inherited

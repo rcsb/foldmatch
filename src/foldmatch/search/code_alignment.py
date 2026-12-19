@@ -18,7 +18,7 @@ number of build ranks), :func:`align_candidates_esm_codes` runs::
 
 **Tasks.** A round-1 task is ``(task id, source, query memmap offset, query length, [(offset, length), ...])``: the
 rows of its targets in the panel codes or in the code store; a round-2 task also carries the query and target
-sequences and which strings the output needs. Workers hold everything else (:func:`_init_worker`: the kernel,
+sequences and which strings the output needs. Workers hold everything else (:func:`_load_state`: the kernel,
 the scoring npz through :meth:`~foldmatch.search.scoring_system.WorkerSpec.load_panel`, the code-store memmap, the
 query memmap and a :class:`~foldmatch.search.swkern.Workspace`) and return numpy arrays. The task size adapts to the
 batch: at most ``task_cells`` similarity cells, and small enough for at least 4 tasks per worker (but not below
@@ -232,6 +232,9 @@ class _WorkerState:
         self.init_record = None       # profiling: this process's start-up, sent with its first task
 
 
+#: The state of a worker process, set by :func:`_init_worker` there only. In-process tasks are given theirs
+#: (:class:`_Session`): several threads of one process can align at once, and a state (its workspace, its database)
+#: serves one at a time.
 _STATE: Optional[_WorkerState] = None
 
 
@@ -263,29 +266,33 @@ def _blas_controllable() -> bool:
     return any(info.get("user_api") == "blas" for info in threadpools.info())
 
 
-def _init_worker(init: _WorkerInit, raise_errors: bool = False) -> None:
-    """Load what every task needs, once per process. In a pool worker an error is kept and raised by every task
-    instead (a failing initializer would only report a broken pool)."""
-    global _STATE
-    _STATE = None
+def _load_state(init: _WorkerInit, limit_blas: bool = False) -> _WorkerState:
+    """Load what every task needs: in a pool worker once (``limit_blas``: its BLAS at one thread for good), in-process
+    once per state of a pool (:meth:`CodeAlignmentPool._take_state`)."""
     if init.profile:
         t_unix, t0 = time.time(), time.perf_counter()
+    st = _WorkerState(init)
+    st.kernel = swkern.load(init.isa)
+    st.params = init.spec.dp_params()
+    st.panel_codes, _ = init.spec.load_panel()
+    st.codes = _open_rows(*init.codes, dtype=np.uint8)
+    st.queries = _open_rows(*init.queries, dtype=np.float16)
+    st.workspace = swkern.Workspace()
+    if limit_blas:
+        st.blas_limit = _limit_blas_threads()
+    if init.profile:
+        st.init_record = stage2_profile.init_record(t_unix, time.perf_counter() - t0)
+    return st
+
+
+def _init_worker(init: _WorkerInit) -> None:
+    """Load the state of this worker process. An error is kept and raised by every task instead (a failing
+    initializer would only report a broken pool)."""
+    global _STATE
+    _STATE = None
     try:
-        st = _WorkerState(init)
-        st.kernel = swkern.load(init.isa)
-        st.params = init.spec.dp_params()
-        st.panel_codes, _ = init.spec.load_panel()
-        st.codes = _open_rows(*init.codes, dtype=np.uint8)
-        st.queries = _open_rows(*init.queries, dtype=np.float16)
-        st.workspace = swkern.Workspace()
-        if not raise_errors:
-            st.blas_limit = _limit_blas_threads()
-        if init.profile:
-            st.init_record = stage2_profile.init_record(t_unix, time.perf_counter() - t0)
-        _STATE = st
+        _STATE = _load_state(init, limit_blas=True)
     except Exception as e:  # noqa: BLE001  (re-raised by every task of this worker)
-        if raise_errors:
-            raise
         # Not KeyboardInterrupt or SystemExit (Ctrl-C while the worker starts, say), which would be the answer of
         # every task for good: the worker ends instead, and the pool with it (the next batch starts a new one).
         _STATE = _WorkerState(init, error=e)
@@ -298,12 +305,8 @@ def _init_pool_worker(init: _WorkerInit) -> None:
     _init_worker(init)
 
 
-def _reset_worker_state() -> None:
-    global _STATE
-    _STATE = None
-
-
 def _state() -> _WorkerState:
+    """The state of this worker process."""
     st = _STATE
     if st is None:
         raise InternalError("esm-codes Stage-2 task run in a process whose worker state was not initialised")
@@ -338,11 +341,12 @@ def _score_rows(qp: np.ndarray, codes: np.ndarray, pairs: np.ndarray, *, params,
     return r
 
 
-def _round1_task(task):
+def _round1_task(task, st: Optional[_WorkerState] = None):
     """Round 1: ``(task id, S_f float32 [k], S_r float32 [k], skipped bool [k])`` of one query against a chunk of
-    panel members or candidates (profiling mode: plus the task's timing record)."""
+    panel members or candidates (profiling mode: plus the task's timing record). ``st``: the state of an in-process
+    task (default: the worker process's)."""
     tid, source, q_off, n, pairs = task
-    st = _state()
+    st = _state() if st is None else st
     timer = _task_timer(st)
     table = swkern.query_table(_query_prep(st, q_off, n), st.kernel)   # S6 table: once per task
     qp = table.qp                                        # its read-only copy: each call's table check is an identity
@@ -378,16 +382,16 @@ _COLUMNS = ("aln_len", "n_ident", "mismatch", "gap_open", "q_aligned", "t_aligne
             "t_end")
 
 
-def _round2_task(task):
+def _round2_task(task, st: Optional[_WorkerState] = None):
     """Round 2: the forward traceback of survivors, and what the output needs from their paths, so the parent only
     builds the hits: ``(task id, S_f float32 [k], ends int32 [k, 2], columns int64 [k, len(_COLUMNS)] (S12 tallies),
     end_ok bool [k] (a nonempty path ends at the best cell), non-standard residues int64 [k], distinct codes int64 [k]
     (counted up to ``target_min_distinct_codes``), skipped bool [k], strings)``; ``strings`` holds the CIGAR, qaln,
     taln and tseq strings asked for by ``want`` (else None each). The task is ``(task id, query memmap offset,
     query length, [(offset, length), ...], query sequence, [target sequences], want (cigar, qaln, taln, tseq))``
-    (profiling mode: plus the task's timing record)."""
+    (profiling mode: plus the task's timing record). ``st``: as for :func:`_round1_task`."""
     tid, q_off, n, pairs, qseq, t_seqs, want = task
-    st = _state()
+    st = _state() if st is None else st
     timer = _task_timer(st)
     table = swkern.query_table(_query_prep(st, q_off, n), st.kernel)   # S6 table: once per task
     qp = table.qp                                        # its read-only copy: each call's table check is an identity
@@ -616,7 +620,7 @@ class CodeAlignmentPool:
         self._pool: Optional[workerpool.WorkerPool] = None
         self._init: Optional[_WorkerInit] = None
         self._requested: Optional[int] = None
-        self._in_process: Optional[_WorkerInit] = None
+        self._idle: List[_WorkerState] = []      # in-process states that no session uses now
         self.workers = 0          # worker processes the running pool may start (0 = in-process or not started)
         self.starts = 0           # process pools started so far
 
@@ -662,8 +666,8 @@ class CodeAlignmentPool:
     def run(self, fn, tasks: list, init: _WorkerInit, profile: Optional[stage2_profile.Stage2Profile] = None,
             workers: Optional[int] = None) -> Iterator:
         """The results of ``fn`` over ``tasks``, in completion order, on ``workers`` workers (default: the budget;
-        the aligner passes :meth:`plan_workers`). ``profile`` (profiling mode) receives the pool's start-up and
-        each task's submit time."""
+        the aligner passes :meth:`plan_workers`); in-process, of ``fn(task, state)``. ``profile`` (profiling mode)
+        receives the pool's start-up and each task's submit time."""
         if not tasks:
             return
         if self._pool is not None and self._init != init:
@@ -682,12 +686,21 @@ class CodeAlignmentPool:
         yield from self._run_in_pool(fn, tasks, profile)
 
     def _run_here(self, fn, tasks, init):
-        if _STATE is None or _STATE.init != init or _STATE.error is not None:
-            _init_worker(init, raise_errors=True)
-        self._in_process = init
-        with _in_process_regime():
+        with _Session(self, init, True, None) as session:
             for task in tasks:
-                yield fn(task)
+                yield fn(task, session.state)
+
+    def _take_state(self, init: _WorkerInit) -> _WorkerState:
+        """An in-process state for ``init`` that nobody else uses: the one an earlier call gave back, else a new one
+        (its errors are raised). States of another setup are dropped."""
+        while self._idle:
+            try:
+                st = self._idle.pop()
+            except IndexError:                             # another thread took the last one
+                break
+            if st.init == init:
+                return st
+        return _load_state(init)
 
     def _run_in_pool(self, fn, tasks, profile=None):
         """Submit every task (longest first: the caller's order), then yield the results as they complete. Tasks not
@@ -741,9 +754,7 @@ class CodeAlignmentPool:
         if pool is not None:
             self._init, self.workers = None, 0
             pool.close()
-        if self._in_process is not None and _STATE is not None and _STATE.init == self._in_process:
-            _reset_worker_state()
-        self._in_process = None
+        self._idle = []                                    # a session still running gives its state to the old list
 
 
 class _Session:
@@ -751,7 +762,11 @@ class _Session:
     pool's workers (at most :attr:`window` in flight: twice the pool's workers, so every worker has its next task
     queued while the parent bounds what it holds) or in-process (each task runs when it is submitted, one in flight).
     ``with`` it: leaving drops the tasks not sent to a worker yet (the answers of those running are thrown away). A
-    worker that ends without returning its task raises :class:`WorkerPoolError` (the pool is stopped)."""
+    worker that ends without returning its task raises :class:`WorkerPoolError` (the pool is stopped). An in-process
+    session has a :class:`_WorkerState` of its own (:attr:`state`) from the pool, and gives it back when it is left,
+    for the next call: sessions of several threads, of one pool or of several, never share one."""
+
+    state: Optional[_WorkerState] = None
 
     def __init__(self, pool: CodeAlignmentPool, init: _WorkerInit, in_process: bool,
                  profile: Optional[stage2_profile.Stage2Profile]):
@@ -762,9 +777,8 @@ class _Session:
         self._exit = None
         self._workers: Optional[workerpool.WorkerPool] = None
         if in_process:
-            if _STATE is None or _STATE.init != init or _STATE.error is not None:
-                _init_worker(init, raise_errors=True)
-            pool._in_process = init
+            self._idle = pool._idle
+            self.state = pool._take_state(init)
             self.workers, self.window = 1, 1
         else:
             self._workers = pool._pool
@@ -785,15 +799,19 @@ class _Session:
             for cm in self._exit:
                 cm.__exit__(None, None, None)
             self._exit = None
+        if self.state is not None:
+            st, self.state = self.state, None
+            self._idle.append(st)
 
     @property
     def full(self) -> bool:
         return (len(self.local) if self.in_process else self.inflight) >= self.window
 
     def submit(self, fn, task, tag, rnd: Optional[int] = None) -> None:
-        """Run ``fn(task)``; its result comes back from :meth:`next` with ``tag`` (``rnd``: the profile's round)."""
+        """Run ``fn(task)`` (in-process ``fn(task, state)``); its result comes back from :meth:`next` with ``tag``
+        (``rnd``: the profile's round)."""
         if self.in_process:
-            self.local.append((tag, fn(task)))
+            self.local.append((tag, fn(task, self.state)))
             return
         if self.profile is not None:
             self.profile.submitted(task, rnd)

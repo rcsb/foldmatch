@@ -26,6 +26,7 @@ import threading
 import time
 import unittest
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -336,8 +337,8 @@ class F1DifferentialTest(_WorldCase):
         world = self.f1_world()
         real = ca._round2_task
 
-        def perturbed(task):
-            out = list(real(task))
+        def perturbed(*args):
+            out = list(real(*args))
             out[1] = out[1].copy()
             out[1][0] = np.nextafter(out[1][0], np.float32(np.inf))
             return tuple(out)
@@ -420,9 +421,9 @@ class InvarianceTest(_WorldCase):
                     align=swkern.align)
 
         def task(kind):
-            def run(t):
+            def run(*args):
                 log.append(("task", None))
-                return real[kind](t)
+                return real[kind](*args)
             return run
 
         def table(*a, **kw):
@@ -1306,12 +1307,9 @@ class PoolAndWorkerTest(_WorldCase):
         world = self.f1_world()
         init = self._init(world)
         t1, tp, t2 = self._tasks(world)
-        ca._init_worker(init, raise_errors=True)
-        try:
-            with ca._blas_one_thread_here():                     # as in a worker: BLAS on one thread
-                want = (ca._round1_task(t1), ca._round1_task(tp), ca._round2_task(t2))
-        finally:
-            ca._reset_worker_state()
+        st = ca._load_state(init)
+        with ca._blas_one_thread_here():                         # as in a worker: BLAS on one thread
+            want = (ca._round1_task(t1, st), ca._round1_task(tp, st), ca._round2_task(t2, st))
         src = str(Path(foldmatch.__file__).resolve().parents[1])
         with tempfile.TemporaryDirectory() as d:
             inp, out = Path(d) / "in.pkl", Path(d) / "out.pkl"
@@ -1358,18 +1356,15 @@ class PoolAndWorkerTest(_WorldCase):
         world = self.f1_world()
         init = self._init(world)
         bad = dataclasses.replace(init, spec=dataclasses.replace(init.spec, scoring_sha256="0" * 64))
-        ca._init_worker(bad)
-        self.assertNotIn(ca._DROP_SKIP_WARNING, logging.getLogger("foldmatch.search.swkern").filters)  # pool only
-        try:
+        with mock.patch.object(ca, "_STATE", None):                         # this process is no worker
+            ca._init_worker(bad)
+            self.assertNotIn(ca._DROP_SKIP_WARNING, logging.getLogger("foldmatch.search.swkern").filters)  # pool only
             with self.assertRaisesRegex(ss.BundleMismatchError, "sha256"):
                 ca._round1_task(self._tasks(world)[0])
-        finally:
-            ca._reset_worker_state()
         with self.assertRaises(InternalError):
             ca._round1_task(self._tasks(world)[0])
-        with self.assertRaises(ss.BundleMismatchError):                     # in-process: raised at once
-            ca._init_worker(bad, raise_errors=True)
-        ca._reset_worker_state()
+        with ca.CodeAlignmentPool(0) as pool, self.assertRaises(ss.BundleMismatchError):  # in-process: raised at once
+            pool.session(bad, 1, 1)
 
     _mixed = _f1_mixed(range(0, 50, 5), per_query=6)
 
@@ -1754,15 +1749,15 @@ class PoolAndWorkerTest(_WorldCase):
         pre = self.__class__._mixed
         with ca.CodeAlignmentPool(0) as pool:
             ref, _ = world.align(pre, pool, max_evalue=None, panel_policy="never")
-            kept = ca._STATE.workspace.nbytes()
+            kept = pool._idle[0].workspace.nbytes()
             self.assertGreater(kept, 0)
             self.assertLessEqual(kept, ca.WORKSPACE_KEEP_BYTES)
         seen = []
 
         def after(fn):
-            def run(task):
-                out = fn(task)
-                seen.append((fn.__name__, ca._STATE.workspace.nbytes()))
+            def run(task, st):
+                out = fn(task, st)
+                seen.append((fn.__name__, st.workspace.nbytes()))
                 return out
             return run
 
@@ -1778,11 +1773,58 @@ class PoolAndWorkerTest(_WorldCase):
         world = self.f1_world()
         pool = ca.CodeAlignmentPool(0)
         world.align(_f1_own_target(), pool, max_evalue=None, panel_policy="never")
-        self.assertIsNotNone(ca._STATE)                 # kept between calls of a persistent pool
+        kept = list(pool._idle)
+        self.assertEqual(len(kept), 1)                  # kept between calls of a persistent pool, and used again
+        with mock.patch.object(ca, "_load_state", side_effect=AssertionError("the state was loaded again")):
+            world.align(_f1_own_target(), pool, max_evalue=None, panel_policy="never")
+        self.assertIs(pool._idle[0], kept[0])
         pool.close()
-        self.assertIsNone(ca._STATE)
-        world.align(_f1_own_target(), None, max_evalue=None, panel_policy="never")
-        self.assertIsNone(ca._STATE)                    # a pool owned by the call is closed after it
+        self.assertEqual(pool._idle, [])
+        self.assertIsNone(ca._STATE)                    # this process is no worker
+
+    def test_in_process_calls_of_several_threads_at_once(self):
+        """A second thread's whole in-process call (and the close of its pool) runs in the middle of the first one's,
+        in round 1 and in round 2: with another database, or with the same one, through a pool of its own or the same
+        one. The state was a module global: the first call went on with the second one's database, with none, or with
+        a kernel workspace in use in both threads."""
+        f1 = _f1()
+        world = self.f1_world()
+        other = World(self.tmp, [(p["tid"], p["tseq"], p["codes"]) for p in reversed(f1)],
+                      [(p["qid"], p["qseq"], p["q16"]) for p in f1], name="f1_reversed")
+        pre, pre2 = _f1_mixed(range(3), per_query=6), _f1_mixed(range(3, 6), per_query=6)
+
+        def call(w, prefilter, pool):
+            return _signature(w.align(prefilter, pool, max_evalue=None)[0])
+        want, want2 = call(world, pre, None), call(world, pre2, None)
+        self.assertEqual(call(other, pre2, None), want2)              # the same hits, other rows of the code store
+        for leaf in ("_score_rows", "_trace_rows"):
+            for name, second, shared in (("other database", other, False), ("same database", world, False),
+                                         ("same pool", world, True)):
+                used, results = {}, []
+                real = getattr(ca, leaf)
+                pool = ca.CodeAlignmentPool(0)
+
+                def second_call():
+                    if shared:
+                        results.append(call(second, pre2, pool))
+                    else:
+                        with ca.CodeAlignmentPool(0) as own:
+                            results.append(call(second, pre2, own))
+
+                def interrupted(*args, **kwargs):
+                    used.setdefault(threading.get_ident(), []).append(kwargs["workspace"])
+                    if not results:
+                        with ThreadPoolExecutor(1) as ex:
+                            if threading.get_ident() == main:
+                                ex.submit(second_call).result(timeout=120)
+                    return real(*args, **kwargs)
+                main = threading.get_ident()
+                with self.subTest(leaf=leaf, second=name), pool, mock.patch.object(ca, leaf, interrupted):
+                    self.assertEqual(call(world, pre, pool), want)
+                    self.assertEqual(results, [want2])
+                    self.assertEqual(len(used), 2)
+                    first, then = ({id(ws) for ws in spaces} for spaces in used.values())
+                    self.assertFalse(first & then, "two threads used one kernel workspace")
 
 
 
