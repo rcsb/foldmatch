@@ -49,6 +49,18 @@ While the major version is `0`, breaking changes are released in a minor bump.
   another thread loaded the native kernel, or imported biotite for its first
   alignment, inherited a lock that nobody would release and waited for it for
   ever.
+- **Several threads can align in-process at once, each with its own options**
+  (`align_candidates` with `num_workers` 0 or 1, or with so few pairs that they
+  make one task). The options of a call were kept in module globals, so a call
+  with other gap costs, significance, output columns or composition bias in
+  another thread replaced them in the middle of it: wrong scores without an
+  error, or a `TypeError`. Calls from one thread were not affected; their hits,
+  order and speed are the same.
+- **A process forked while another thread aligns can align too**
+  (`align_query_codes`, `panel_q90` and the in-process esm-codes Stage 2 of
+  `foldmatch.search.code_alignment`, and the structural scoring). It inherited
+  the locks that the other thread held, or the one held while the structural
+  kernel library is loaded, and waited for them for ever.
 - **An empty `.pt` embedding file, or one that is not a `torch.save` file, is
   refused with the right cause on every torch version** (`fm-search build
   embeddings` and `query embedding`). torch 2.16 refuses any such file with

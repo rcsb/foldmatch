@@ -269,9 +269,6 @@ class TestStage2AgainstBiotite(unittest.TestCase):
     """The Stage 2 on the kernel against the biotite path it replaced (tests/blosum62_reference.py): every
     AlignmentMetrics field, every heavy string, the significance columns, the order."""
 
-    def tearDown(self):
-        alignment._worker_init(11, 1, None, None, None)
-
     def test_align_candidates_equals_the_biotite_path(self):
         alp = karlin_altschul.params_for(11, 1)
         for workers in (1, 2):
@@ -308,9 +305,9 @@ class TestStage2AgainstBiotite(unittest.TestCase):
                     dict(gap=(1, 1)), dict(gap=(3, 3)), dict(gap=(20, 5)), dict(gap=(2, 0))]
         for s in settings:
             with self.subTest(**{k: v for k, v in s.items() if k != "alp"}):
-                alignment._worker_init(s["gap"][0], s["gap"][1], s.get("lam"), s.get("k"), s.get("db_residues"),
-                                       s.get("alp"), ALL_NEEDS, s.get("comp_bias_scale"))
-                qid, hits = alignment._align_query(("q", query, cands))
+                state = alignment._run_state(s["gap"][0], s["gap"][1], s.get("lam"), s.get("k"),
+                                             s.get("db_residues"), s.get("alp"), ALL_NEEDS, s.get("comp_bias_scale"))
+                qid, hits = alignment._align_query(("q", query, cands), state)
                 want = [ref.reference_metrics(query, seq, needs=ALL_NEEDS, **s) for _, seq, _ in cands]
                 self.assertEqual(qid, "q")
                 self.assertEqual([h.subject_id for h in hits], [c[0] for c, w in zip(cands, want) if w is not None])

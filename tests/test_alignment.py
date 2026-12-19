@@ -812,9 +812,6 @@ class IdentityVectorisedTest(unittest.TestCase):
 
     ALL_NEEDS = alignment._FieldNeeds(True, True, True, True, True)
 
-    def tearDown(self):
-        alignment._worker_init(11, 1, None, None, None)
-
     @staticmethod
     def _naive_identity(trace, query, subject):
         matches = 0
@@ -829,9 +826,8 @@ class IdentityVectorisedTest(unittest.TestCase):
         Returns the metrics, or ``None`` for an empty alignment.
         """
         import biotite.sequence.align as align
-        alignment._worker_init(11, 1, None, None, None, needs=self.ALL_NEEDS,
-                               comp_bias_scale=comp_bias_scale)
-        _, hits = alignment._align_query(("q", query, [("s", subject, 0.5)]))
+        state = alignment._run_state(11, 1, None, None, None, needs=self.ALL_NEEDS, comp_bias_scale=comp_bias_scale)
+        _, hits = alignment._align_query(("q", query, [("s", subject, 0.5)]), state)
         metrics = hits[0].metrics
         q_clean, s_clean = alignment.sanitize_sequence(query), alignment.sanitize_sequence(subject)
 
@@ -915,9 +911,6 @@ class NativeKernelOnlyTest(unittest.TestCase):
         max_evalue=None,
     )
 
-    def tearDown(self):
-        alignment._worker_init(11, 1, None, None, None)
-
     def test_biotite_aligns_nothing(self):
         import biotite.sequence.align as align
         with mock.patch.object(align, "align_optimal", side_effect=AssertionError("biotite align_optimal")), \
@@ -942,15 +935,15 @@ class NativeKernelOnlyTest(unittest.TestCase):
 
     def test_initializer_errors_are_raised_by_tasks(self):
         task = ("q", "MKTAYIAKQRQ", [("s", "MKTAYIAKQRQ", 0.5)])
-        alignment._pool_worker_init(11, 1, None, None, None, None, None, None, "bogus")
-        with self.assertRaisesRegex(swkern.KernelError, "bogus"):
-            alignment._align_query(task)
-        with self.assertRaisesRegex(swkern.KernelError, "bogus"):
-            alignment._align_indexed((0, task))
-        alignment._worker_init(11, 1, None, None, None)              # a good initialisation clears it
-        self.assertEqual(len(alignment._align_query(task)[1]), 1)
-        with self.assertRaisesRegex(swkern.KernelError, "bogus"):  # in-process: raised at once
-            alignment._worker_init(11, 1, None, None, None, None, None, None, "bogus")
+        with mock.patch.object(alignment, "_WORKER_STATE", None):     # this process is no worker
+            alignment._pool_worker_init(11, 1, None, None, None, None, None, None, "bogus")
+            with self.assertRaisesRegex(swkern.KernelError, "bogus"):
+                alignment._align_indexed((0, task))
+            alignment._pool_worker_init(11, 1, None, None, None)     # a good initialisation clears it
+            index, (_, hits) = alignment._align_indexed((3, task))
+            self.assertEqual((index, len(hits)), (3, 1))
+        with self.assertRaisesRegex(swkern.KernelError, "bogus"):    # in-process: raised at once
+            alignment._run_state(11, 1, None, None, None, None, None, None, "bogus")
 
     @unittest.skipIf(sys.platform == "win32", "no SIGALRM")
     def test_a_worker_that_cannot_start_fails_stage2(self):
@@ -965,6 +958,46 @@ class NativeKernelOnlyTest(unittest.TestCase):
         with mock.patch.object(swint, "load", load), _deadline(120):
             with self.assertRaisesRegex(swkern.KernelError, "bogus"):
                 alignment.align_candidates(num_workers=2, **self.COMMON)
+
+
+@pytest.mark.usefixtures("fmsw_libs")
+class ConcurrentCallsTest(unittest.TestCase):
+    """In-process calls of several threads at once, each with its own options."""
+
+    OPTIONS = {
+        "defaults": dict(subject_db_size=1000, max_evalue=1e9),
+        "other gaps": dict(gap_open=5, gap_extend=2, compute_significance=False, max_evalue=None),
+        "bias and strings": dict(comp_bias_corr=True, max_evalue=None, subject_db_size=10**6,
+                                 output_fields=list(output.SUPPORTED_OUTPUT_FIELDS)),
+    }
+
+    @staticmethod
+    def _call(options):
+        ids = sorted(_STORE)
+        return alignment.align_candidates(
+            {"q1": _STORE["s1"], "q2": _STORE["s7"]}, {q: (ids, [0.5] * len(ids)) for q in ("q1", "q2")}, _fetch,
+            min_seq_identity=0.0, min_coverage=0.0, num_workers=1, **options)
+
+    def test_a_call_in_the_middle_of_another_changes_neither(self):
+        """A second thread's whole call runs while the first one's first task does. The options were module globals,
+        so the rest of the first call ran with the second one's: wrong scores, or a TypeError."""
+        want = {name: self._call(options) for name, options in self.OPTIONS.items()}
+        align_batch = swint.align_batch
+        for first in self.OPTIONS:
+            for second in self.OPTIONS:
+                if first == second:
+                    continue
+                got = {}
+                other = threading.Thread(target=lambda: got.update({second: self._call(self.OPTIONS[second])}))
+
+                def interrupted(*args, **kwargs):
+                    if other.ident is None:
+                        other.start()
+                        other.join()
+                    return align_batch(*args, **kwargs)
+                with self.subTest(first=first, second=second), mock.patch.object(swint, "align_batch", interrupted):
+                    got[first] = self._call(self.OPTIONS[first])
+                    self.assertEqual(got, {name: want[name] for name in (first, second)})
 
 
 @contextlib.contextmanager
@@ -989,10 +1022,10 @@ from foldmatch.search import alignment
 
 align_query = alignment._align_query
 
-def killed_at_s5(task):
+def killed_at_s5(task, state):
     if any(sid == "s5" for sid, _, _ in task[2]):
         os.kill(os.getpid(), signal.SIGKILL)
-    return align_query(task)
+    return align_query(task, state)
 
 alignment._align_query = killed_at_s5
 

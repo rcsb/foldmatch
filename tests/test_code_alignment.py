@@ -25,6 +25,7 @@ import textwrap
 import threading
 import time
 import unittest
+import warnings
 from pathlib import Path
 from unittest import mock
 
@@ -1341,6 +1342,17 @@ class PoolAndWorkerTest(_WorldCase):
                     self.assertEqual(a, b)
         self.assertEqual(got[2][3].shape, (6, len(ca._COLUMNS)))   # round 2 returned the S12 column tallies
         self.assertTrue(all(x for x in got[2][8][0]))              # and the CIGARs it was asked for
+
+    @unittest.skipUnless(hasattr(os, "register_at_fork"), "needs fork")
+    def test_a_forked_child_gets_the_locks_free(self):
+        """Whatever a thread of the parent holds at the fork (test_code_pairs runs align_query_codes in the child)."""
+        for name in ("_API_LOCK", "_REGIME_LOCK"):
+            with self.subTest(lock=name), getattr(ca, name), warnings.catch_warnings():
+                warnings.filterwarnings("ignore", r"This process \(pid=\d+\) is multi-threaded", DeprecationWarning)
+                pid = os.fork()
+                if pid == 0:
+                    os._exit(0 if getattr(ca, name).acquire(blocking=False) else 1)
+                self.assertEqual(os.waitpid(pid, 0)[1], 0)
 
     def test_worker_initialisation_errors_are_raised_by_tasks(self):
         world = self.f1_world()

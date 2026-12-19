@@ -15,8 +15,10 @@ import platform
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -161,3 +163,22 @@ def test_kernel_version_mismatch_is_refused(lib, monkeypatch):
     monkeypatch.setitem(native.KERNEL_VERSIONS, "d1x_version", 1)
     with pytest.raises(native.FmstructError, match="d1x_version"):
         native.open_library()
+
+
+@pytest.mark.skipif(not hasattr(os, "register_at_fork"), reason="needs fork")
+def test_a_child_forked_during_the_load_loads_the_library(lib, monkeypatch):
+    """Another thread of the parent holds the lock while it loads the library: the child's copy stayed locked, and
+    load() waited for it for ever."""
+    monkeypatch.setattr(native, "_LOADED", None)
+    with native._LOCK, warnings.catch_warnings():
+        warnings.filterwarnings("ignore", r"This process \(pid=\d+\) is multi-threaded", DeprecationWarning)
+        pid = os.fork()
+        if pid == 0:                                       # never back to pytest; a load that waits is killed
+            status = 1
+            try:
+                signal.signal(signal.SIGALRM, signal.SIG_DFL)
+                signal.alarm(30)
+                status = 0 if native.load().abi == native.ABI else 2
+            finally:
+                os._exit(status)
+        assert os.waitpid(pid, 0)[1] == 0

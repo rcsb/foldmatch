@@ -535,6 +535,18 @@ _REGIME_USERS = 0
 _REGIME_STACK: Optional[ExitStack] = None
 
 
+def _fresh_locks() -> None:
+    """In a forked child: another thread of the parent can have held a lock at the fork, and the child's copy would
+    stay locked for good (every in-process alignment of the child then waits for it). What the locks guard is whole at
+    any fork. A child forked during another thread's regime keeps that regime: nobody is left to leave it."""
+    global _REGIME_LOCK, _API_LOCK
+    _REGIME_LOCK, _API_LOCK = threading.Lock(), threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_fresh_locks)
+
+
 @contextmanager
 def _in_process_regime():
     """The in-process regime of every in-process user (fm-search's in-process Stage 2 and the in-memory API):

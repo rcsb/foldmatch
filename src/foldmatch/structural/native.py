@@ -15,6 +15,7 @@ process (thread-safe).
 from __future__ import annotations
 
 import ctypes as C
+import os
 import threading
 from pathlib import Path
 from typing import Dict, Iterable, Optional
@@ -170,6 +171,17 @@ class Library:
 
 _LOCK = threading.Lock()
 _LOADED: Optional[Library] = None
+
+
+def _fresh_lock() -> None:
+    """In a forked child: another thread of the parent can have held the lock at the fork (while it loaded the
+    library), and the child's copy would stay locked for good."""
+    global _LOCK
+    _LOCK = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_fresh_lock)
 
 
 def open_library(search_dirs: Optional[Iterable[Path]] = None, *, check_source: bool = True) -> Library:

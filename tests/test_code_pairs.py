@@ -13,11 +13,13 @@ import logging
 import os
 import pickle
 import random
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
@@ -1103,6 +1105,40 @@ class ThreadTest(unittest.TestCase):
                 session.__exit__(None, None, None)
         self.assertEqual((blas["threads"], filt in log.filters), (8, False))
         self.assertEqual(ca._REGIME_USERS, 0)
+
+    @unittest.skipUnless(hasattr(os, "register_at_fork"), "needs fork")
+    def test_a_forked_child_aligns_while_another_thread_holds_the_locks(self):
+        """A process forked during another thread's call inherited its locks, which nobody would release there:
+        align_query_codes waited for them for ever."""
+        qid = _f1()[4]["qid"]
+        tids = _f1_mixed([4], per_query=4)[qid][0]
+        want = _signature({"q": _api(qid, tids, max_evalue=None).hits})
+        for name in ("_API_LOCK", "_REGIME_LOCK"):
+            held, release = threading.Event(), threading.Event()
+
+            def hold():
+                with getattr(ca, name):
+                    held.set()
+                    release.wait()
+            holder = threading.Thread(target=hold)
+            holder.start()
+            try:
+                self.assertTrue(held.wait(60))
+                with self.subTest(lock=name), warnings.catch_warnings():
+                    warnings.filterwarnings("ignore", r"This process \(pid=\d+\) is multi-threaded", DeprecationWarning)
+                    pid = os.fork()
+                    if pid == 0:                           # never back to pytest; a call that waits is killed
+                        status = 1
+                        try:
+                            signal.signal(signal.SIGALRM, signal.SIG_DFL)
+                            signal.alarm(30)
+                            status = 0 if _signature({"q": _api(qid, tids, max_evalue=None).hits}) == want else 2
+                        finally:
+                            os._exit(status)
+                    self.assertEqual(os.waitpid(pid, 0)[1], 0)
+            finally:
+                release.set()
+                holder.join()
 
     def test_concurrent_calls_equal_serial_calls(self):
         work = [(p["qid"], _f1_mixed([k], per_query=8)[p["qid"]]) for k, p in enumerate(_f1()[:6])]

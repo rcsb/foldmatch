@@ -179,35 +179,42 @@ _MMSEQS_BLOSUM62_BACKGROUND = (
 # Window over which the local composition is measured: [i-20, i+20).
 _COMP_BIAS_WINDOW = 40
 
-# Per-process globals populated by the multiprocessing initializer so the
-# kernel and the substitution matrix are loaded once per worker.
-# The integer kernel (swint.IntKernel) and biotite's BLOSUM62 as an int32
-# 24x24 table in swint.ALPHABET order (the rows of every query profile).
-_INT_KERNEL: Optional["swint.IntKernel"] = None
-_INT_MATRIX: Optional[np.ndarray] = None
-# Positive gap costs (open, extend), as the kernel takes them.
-_GAP_COSTS: Tuple[int, int] = (11, 1)
-# Karlin-Altschul E-value estimator (biotite) and the subject-DB residue total,
-# also per-process. _ESTIMATOR is None unless significance_mode='sampled'.
-_ESTIMATOR = None
-_DB_RESIDUES: Optional[int] = None
-# Calibrated ALP parameter set; None unless significance_mode='default'.
-_ALP = None
-# The active lambda/K (calibrated or sampled), kept so the bit score can be
-# computed directly. None when significance is not being computed at all —
-# this is the single gate for "is significance on?".
-_LAMBDA: Optional[float] = None
-_K: Optional[float] = None
-# Which heavy per-hit strings the active output format requires; set per-process
-# by the pool initializer so workers only build (and pickle back) what's needed.
-_OUTPUT_NEEDS: "_FieldNeeds" = _FieldNeeds(False, False, False, False, False)
-# Compositional bias correction scale, or None when the correction is off; set
-# per-process by the pool initializer.
-_COMP_BIAS_SCALE: Optional[float] = None
-# A pool worker whose initializer failed keeps the error here and every task it
-# gets raises it, so Stage 2 fails with that error and not only with the news
-# that a worker could not start.
-_INIT_ERROR: Optional[BaseException] = None
+
+@dataclass(frozen=True)
+class _RunState:
+    """What every task of one run needs (:func:`_run_state`). It is passed to :func:`_align_query`, never kept in a
+    module global of the calling process: several threads can align in-process at once, each with its own options."""
+    # The integer kernel (swint.IntKernel) and biotite's BLOSUM62 as an int32
+    # 24x24 table in swint.ALPHABET order (the rows of every query profile).
+    kernel: "swint.IntKernel"
+    matrix: np.ndarray
+    # Positive gap costs (open, extend), as the kernel takes them.
+    gap_costs: Tuple[int, int]
+    # Which heavy per-hit strings the active output format requires, so a task
+    # only builds (and pickles back) what's needed.
+    needs: _FieldNeeds
+    # The active lambda/K (calibrated or sampled), kept so the bit score can be
+    # computed directly. None when significance is not being computed at all —
+    # this is the single gate for "is significance on?".
+    lam: Optional[float]
+    k: Optional[float]
+    # Calibrated ALP parameter set; None unless significance_mode='default'.
+    alp: Optional["karlin_altschul.AlpParams"]
+    # Karlin-Altschul E-value estimator (biotite); None unless
+    # significance_mode='sampled'.
+    estimator: Optional[object]
+    # The subject database's residue total (the E-value's search space).
+    db_residues: Optional[int]
+    # Compositional bias correction scale, or None when the correction is off.
+    comp_bias_scale: Optional[float]
+
+
+# A pool worker's run (a worker process serves one): its state, or the error of
+# an initializer that failed, which every task it gets raises, so Stage 2 fails
+# with that error and not only with the news that a worker could not start. Set
+# in worker processes only (_pool_worker_init).
+_WORKER_STATE: Union[_RunState, BaseException, None] = None
+
 # Cell-based dispatch (as the esm-codes Stage 2): tasks of contiguous candidates
 # of at most max(floor, total / (TASKS_PER_WORKER * workers)) DP cells, queued
 # longest first.
@@ -433,51 +440,54 @@ def _bit_score(score: int, lam: float, k: float) -> float:
     return (lam * score - math.log(k)) / math.log(2.0)
 
 
-def _worker_init(gap_open: int, gap_extend: int, lam: Optional[float], k: Optional[float],
-                 db_residues: Optional[int], alp_params=None, needs: Optional["_FieldNeeds"] = None,
-                 comp_bias_scale: Optional[float] = None, isa: Optional[str] = None):
-    """Set what every task needs, once per process: the kernel of ``isa`` (the
-    one the parent loaded; ``None`` dispatches), the matrix, the gap costs, the
-    significance parameters and the output needs. The serial path calls it
-    in-process, where an error is raised at once; see :func:`_pool_worker_init`."""
-    global _INT_KERNEL, _INT_MATRIX, _GAP_COSTS, _ESTIMATOR, _DB_RESIDUES, _LAMBDA, _K, _ALP, _OUTPUT_NEEDS
-    global _COMP_BIAS_SCALE, _INIT_ERROR
+def _run_state(gap_open: int, gap_extend: int, lam: Optional[float], k: Optional[float],
+               db_residues: Optional[int], alp_params=None, needs: Optional["_FieldNeeds"] = None,
+               comp_bias_scale: Optional[float] = None, isa: Optional[str] = None) -> _RunState:
+    """The :class:`_RunState` of a run, made once per process: the kernel of
+    ``isa`` (the one the parent loaded; ``None`` dispatches), the matrix, the gap
+    costs, the significance parameters and the output needs. The serial path
+    calls it in-process, a pool worker through :func:`_pool_worker_init`."""
     align = _biotite_align()
-    _INIT_ERROR = None
-    _OUTPUT_NEEDS = needs if needs is not None else _FieldNeeds(False, False, False, False, False)
-    _INT_KERNEL = swint.load(isa)
+    kernel = swint.load(isa)
     matrix = align.SubstitutionMatrix.std_protein_matrix()  # BLOSUM62
     if "".join(matrix.get_alphabet1().get_symbols()) != swint.ALPHABET:
         raise RuntimeError("biotite's protein alphabet differs from the kernel's code order (swint.ALPHABET)")
-    _INT_MATRIX = np.ascontiguousarray(matrix.score_matrix(), dtype=np.int32)
-    # The kernel charges a length-L gap as open + (L-1)*extend, biotite's and
-    # MMseqs2's convention, so 11/1 here is the scoring system the hardcoded
-    # lambda/K were shipped with. The sign of a cost is ignored, as it always was.
-    _GAP_COSTS = (abs(gap_open), abs(gap_extend))
-    _ALP = alp_params
+    estimator = None
     if alp_params is not None:
-        _ESTIMATOR = None
-        _LAMBDA, _K = alp_params.lam, alp_params.k
-    else:
-        _ESTIMATOR = align.EValueEstimator(lam, k) if lam is not None else None
-        _LAMBDA, _K = lam, k
-    _DB_RESIDUES = db_residues
-    _COMP_BIAS_SCALE = comp_bias_scale
+        lam, k = alp_params.lam, alp_params.k
+    elif lam is not None:
+        estimator = align.EValueEstimator(lam, k)
+    return _RunState(
+        kernel=kernel,
+        matrix=np.ascontiguousarray(matrix.score_matrix(), dtype=np.int32),
+        # The kernel charges a length-L gap as open + (L-1)*extend, biotite's and
+        # MMseqs2's convention, so 11/1 here is the scoring system the hardcoded
+        # lambda/K were shipped with. The sign of a cost is ignored, as it always was.
+        gap_costs=(abs(gap_open), abs(gap_extend)),
+        needs=needs if needs is not None else _FieldNeeds(False, False, False, False, False),
+        lam=lam,
+        k=k,
+        alp=alp_params,
+        estimator=estimator,
+        db_residues=db_residues,
+        comp_bias_scale=comp_bias_scale,
+    )
 
 
 def _pool_worker_init(*init_args):
-    """The pool's initializer: :func:`_worker_init` with its error kept for the
-    tasks, which raise it (as the esm-codes Stage 2 does), so a worker that
-    cannot load the kernel fails Stage 2 with the reason."""
-    global _INIT_ERROR
+    """The pool's initializer: the worker's :func:`_run_state`, or its error kept
+    for the tasks, which raise it (as the esm-codes Stage 2 does), so a worker
+    that cannot load the kernel fails Stage 2 with the reason."""
+    global _WORKER_STATE
     try:
-        _worker_init(*init_args)
+        _WORKER_STATE = _run_state(*init_args)
     except BaseException as e:  # noqa: BLE001  (re-raised by every task of this worker)
-        _INIT_ERROR = e
+        _WORKER_STATE = e
 
 
-def _align_query(task):
-    """Align one query against a chunk of its candidate subjects. Runs in a worker.
+def _align_query(task, state: _RunState):
+    """Align one query against a chunk of its candidate subjects, with the run's
+    ``state``. Runs in a worker, or in-process.
 
     The chunk may be all of a query's candidates or a slice of them (see
     :func:`_chunk_candidate_tasks`); either way the query profile is built once
@@ -485,8 +495,6 @@ def _align_query(task):
     partial hit list is returned, keyed by ``query_id`` so the caller can
     regroup a query that was split across several chunks.
     """
-    if _INIT_ERROR is not None:
-        raise _INIT_ERROR
     query_id, query_seq, candidates = task
     qbytes = _sanitized_bytes(query_seq)
     if not qbytes:
@@ -495,11 +503,11 @@ def _align_query(task):
     query_len = len(qbytes)
     qcodes = swint.codes_of(qbytes)
     bias = None
-    if _COMP_BIAS_SCALE is not None:
+    if state.comp_bias_scale is not None:
         # Built from the raw sequence so MMseqs2's letter folding (e.g. J->L)
         # applies; sanitize_sequence maps characters 1:1, so positions line up.
-        bias = local_composition_bias(query_seq, _COMP_BIAS_SCALE)
-    qprof = swint.query_profile(qcodes, _INT_MATRIX, bias)
+        bias = local_composition_bias(query_seq, state.comp_bias_scale)
+    qprof = swint.query_profile(qcodes, state.matrix, bias)
     ids: List[str] = []
     embs: List[float] = []
     cleans: List[bytes] = []
@@ -516,13 +524,13 @@ def _align_query(task):
     offs = np.zeros(len(cleans), dtype=np.int64)
     if len(cleans) > 1:
         np.cumsum(lens[:-1], out=offs[1:])
-    needs = _OUTPUT_NEEDS
+    needs = state.needs
     want_ops = needs.cigar or needs.qaln or needs.taln
     res = swint.align_batch(qcodes, qprof, swint.codes_of(b"".join(cleans)), offs, lens,
-                            _GAP_COSTS[0], _GAP_COSTS[1], ops=want_ops, kernel=_INT_KERNEL)
+                            state.gap_costs[0], state.gap_costs[1], ops=want_ops, kernel=state.kernel)
     rows = res.out.tolist()
     q_seq = query_clean if needs.qseq else None
-    lam, kk, alp, est, db_res = _LAMBDA, _K, _ALP, _ESTIMATOR, _DB_RESIDUES
+    lam, kk, alp, est, db_res = state.lam, state.k, state.alp, state.estimator, state.db_residues
     # Bit scores and database E-values depend only on the score within a task
     # (one query), so each is computed once per distinct score.
     bits_of: Dict[int, Optional[float]] = {}
@@ -614,9 +622,12 @@ def _align_query(task):
 
 
 def _align_indexed(item):
-    """Pool entry point: ``(index, task) -> (index, _align_query(task))``."""
+    """Pool entry point: ``(index, task) -> (index, hits of the task)``, with the
+    worker's state; the error of an initializer that failed is raised."""
     index, task = item
-    return index, _align_query(task)
+    if isinstance(_WORKER_STATE, BaseException):
+        raise _WORKER_STATE
+    return index, _align_query(task, _WORKER_STATE)
 
 
 def _chunk_candidate_tasks(tasks, worker_budget: int, tasks_per_worker: int = _TASKS_PER_WORKER,
@@ -985,7 +996,7 @@ def align_candidates(
         import multiprocessing as mp
         start_method = _pool_start_method()
         if start_method == "fork":
-            # What _worker_init imports: a worker forked while another thread
+            # What _run_state imports: a worker forked while another thread
             # imports it would wait for that import for ever.
             _biotite_align()
         # Each slice is its own dispatch unit (we've already sized them),
@@ -1001,8 +1012,8 @@ def align_candidates(
                 context=mp.get_context(start_method), initializer=_pool_worker_init, initargs=init_args):
             raw[index] = result
     else:
-        _worker_init(*init_args)
-        raw = [_align_query(task) for task in pair_tasks]
+        state = _run_state(*init_args)
+        raw = [_align_query(task, state) for task in pair_tasks]
 
     # A query may now span several chunks, so accumulate its hits before
     # filtering/sorting. Pre-seed every query (in prefilter order) so those with
