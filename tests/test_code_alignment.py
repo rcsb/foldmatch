@@ -1516,7 +1516,7 @@ class PoolAndWorkerTest(_WorldCase):
 
     def test_the_workers_end_with_a_killed_parent(self):
         """When the process that holds the pool is killed (SIGKILL: no clean-up runs), its workers end too: an idle
-        one at once, one in a task when the task ends."""
+        one at once, one in a task within about a second."""
         with tempfile.TemporaryDirectory() as d:
             script = Path(d) / "script.py"
             script.write_text(_FAULT_FUNCTIONS + textwrap.dedent("""
@@ -1530,7 +1530,7 @@ class PoolAndWorkerTest(_WorldCase):
                         while not session.idle:
                             session.next()
                     session = pool.session(INIT, 10 ** 12, 10)
-                    session.submit(dies_while_answering, 4.0, "busy")          # one busy, one idle
+                    session.submit(dies_while_answering, 60.0, "busy")          # one busy, one idle
                     time.sleep(1.0)
                     print(*[p.pid for p in multiprocessing.active_children()], flush=True)
                     os.kill(os.getpid(), signal.SIGKILL)

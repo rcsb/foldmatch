@@ -16,9 +16,12 @@ While the major version is `0`, breaking changes are released in a minor bump.
   example, its alignments were lost but still waited for, and the call never
   returned. It now raises `WorkerPoolError`, which says how the worker ended,
   and the next call starts new workers. The workers are also stopped when they
-  inherit a signal handler that ignores SIGTERM, and they still end by
-  themselves when the calling process is killed. Hits, their order, speed and
-  memory are the same.
+  inherit a signal handler that ignores SIGTERM, and when the calling process
+  is killed they end within about a second, also in the middle of a task and
+  when several threads align at once. An exception of the caller's own, such as
+  the `TimeoutError` of a SIGALRM handler, still reaches the caller as it is.
+  With too few open files for every worker, the run goes on with fewer and
+  leaves none open. Hits, their order, speed and memory are the same.
   - `WorkerPoolError`, the error of the esm-codes Stage 2 in the same case, is
     now defined in `foldmatch.search.workerpool`; importing it from
     `foldmatch.search.code_alignment` works as before.
@@ -29,8 +32,8 @@ While the major version is `0`, breaking changes are released in a minor bump.
   one killed once part of a large answer was written left the call waiting for
   the rest. It now raises `WorkerPoolError` too, and the next batch starts new
   workers. The workers of a process that is killed (a service that aligns, say)
-  no longer stay behind: an idle one ends at once, a busy one when its task
-  ends. The pool now runs on `foldmatch.search.workerpool.WorkerPool` instead
+  no longer stay behind: an idle one ends at once, a busy one within about a
+  second. The pool now runs on `foldmatch.search.workerpool.WorkerPool` instead
   of `concurrent.futures.ProcessPoolExecutor`; hits and their order are the
   same, and runs with many small tasks are faster. `CodeAlignmentPool.close`
   now stops the workers at once whether or not `terminate` is passed, and a
@@ -39,8 +42,13 @@ While the major version is `0`, breaking changes are released in a minor bump.
   the pool with `WorkerPoolError`, and the next batch starts new workers;
   before, every later batch of the pool raised `KeyboardInterrupt`. The
   `WorkerPoolError` of a worker killed in its task now says how it ended (the
-  signal, or exit code); its cause is the end of the worker's pipe
-  (`EOFError` or `OSError`), no longer `BrokenProcessPool`.
+  signal, or exit code); its cause is the end of the worker's pipe, if it
+  ended (`EOFError` or `ConnectionError`), no longer `BrokenProcessPool`.
+- **Forked alignment workers start while another thread loads what they need**
+  (`align_candidates` on Linux, in a threaded service). Workers forked while
+  another thread loaded the native kernel, or imported biotite for its first
+  alignment, inherited a lock that nobody would release and waited for it for
+  ever.
 - **An empty `.pt` embedding file, or one that is not a `torch.save` file, is
   refused with the right cause on every torch version** (`fm-search build
   embeddings` and `query embedding`). torch 2.16 refuses any such file with

@@ -49,7 +49,7 @@ justifies (one per :data:`MIN_WORKER_CELLS` similarity cells, up to one per phys
 as the aligner's ``pool`` runs the same task functions in-process. A worker that ends without returning its task
 (killed, e.g. by the out-of-memory killer, even while it writes its answer, or unable to start) stops the run with
 :class:`WorkerPoolError` instead of leaving it waiting, and the workers of a process that is killed end too (an idle
-one at once, a busy one when its task ends). Spawn workers re-import the main module, so a script that runs this
+one at once, a busy one within a second). Spawn workers re-import the main module, so a script that runs this
 Stage 2 with a pool must guard its entry point with ``if __name__ == "__main__":`` (the ``fm-search`` command does);
 without the guard the workers cannot start and the run fails with :class:`WorkerPoolError`.
 
@@ -586,7 +586,7 @@ class CodeAlignmentPool:
     A worker that ends without returning its task (killed, even while it writes its answer, or unable to start) raises
     :class:`WorkerPoolError` in the parent instead of a wait that never ends; the pool is stopped and the next batch
     starts a new one. Each worker has a pipe of its own to the parent, so the workers also end when the process that
-    holds the pool is killed: an idle one at once, a busy one when its task ends. Spawn workers re-import the main
+    holds the pool is killed: an idle one at once, a busy one within a second. Spawn workers re-import the main
     module: a script that uses a pool needs an ``if __name__ == "__main__":`` guard. Use it as a context manager, or
     call :meth:`close`.
     """

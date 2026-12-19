@@ -108,6 +108,15 @@ def _pool_start_method() -> str:
     return "spawn" if sys.platform in ("darwin", "win32") else "fork"
 
 
+def _biotite_align():
+    """``biotite.sequence.align``, imported when first needed and after the
+    package that contains it. ``biotite.sequence`` imports it too, so two
+    threads that import the two in different orders fail with a deadlock."""
+    import biotite.sequence  # noqa: F401
+    import biotite.sequence.align as align
+    return align
+
+
 def _resolve_num_workers(requested: Optional[int], n_tasks: int) -> int:
     """Resolve the worker count: ``None`` -> all CPUs; never more than tasks."""
     avail = _available_cpus() if requested is None else requested
@@ -299,7 +308,7 @@ def _mmseqs_blosum62() -> Tuple[np.ndarray, np.ndarray]:
     """
     global _MMSEQS_SCORING
     if _MMSEQS_SCORING is None:
-        import biotite.sequence.align as align
+        align = _biotite_align()
         std = align.SubstitutionMatrix.std_protein_matrix()
         idx = [std.get_alphabet1().encode(c) for c in _MMSEQS_ALPHABET[:20]]
         matrix = np.full((21, 21), -1, dtype=np.int64)
@@ -382,7 +391,7 @@ def _estimate_lambda_k(
     docstring). Seeded for reproducibility.
     """
     import biotite.sequence as seq
-    import biotite.sequence.align as align
+    align = _biotite_align()
     alphabet = seq.ProteinSequence.alphabet
     np.random.seed(seed)
     estimator = align.EValueEstimator.from_samples(
@@ -433,7 +442,7 @@ def _worker_init(gap_open: int, gap_extend: int, lam: Optional[float], k: Option
     in-process, where an error is raised at once; see :func:`_pool_worker_init`."""
     global _INT_KERNEL, _INT_MATRIX, _GAP_COSTS, _ESTIMATOR, _DB_RESIDUES, _LAMBDA, _K, _ALP, _OUTPUT_NEEDS
     global _COMP_BIAS_SCALE, _INIT_ERROR
-    import biotite.sequence.align as align
+    align = _biotite_align()
     _INIT_ERROR = None
     _OUTPUT_NEEDS = needs if needs is not None else _FieldNeeds(False, False, False, False, False)
     _INT_KERNEL = swint.load(isa)
@@ -974,6 +983,11 @@ def align_candidates(
             f"(kernel {kernel.isa})"
         )
         import multiprocessing as mp
+        start_method = _pool_start_method()
+        if start_method == "fork":
+            # What _worker_init imports: a worker forked while another thread
+            # imports it would wait for that import for ever.
+            _biotite_align()
         # Each slice is its own dispatch unit (we've already sized them),
         # started longest first so the largest ones do not end the run alone.
         # The results are put back by task index, so the per-query hit lists
@@ -984,7 +998,7 @@ def align_candidates(
         raw = [None] * len(pair_tasks)
         for index, result in run_tasks(
                 _align_indexed, [(i, pair_tasks[i]) for i in order], workers=n_workers,
-                context=mp.get_context(_pool_start_method()), initializer=_pool_worker_init, initargs=init_args):
+                context=mp.get_context(start_method), initializer=_pool_worker_init, initargs=init_args):
             raw[index] = result
     else:
         _worker_init(*init_args)

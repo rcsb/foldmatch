@@ -9,8 +9,10 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 import unittest
+import warnings
 from pathlib import Path
 from unittest import mock
 
@@ -1014,6 +1016,32 @@ if __name__ == "__main__":
 """
 
 
+# argv: the first call (1: one pair, in-process; 8: eight pairs, sampled significance) and how much later the second
+# starts (s). Prints the hits of each.
+_FIRST_CALLS_SCRIPT = """
+import sys, threading, time
+from foldmatch.search import alignment
+
+alignment._pool_start_method = lambda: "fork"
+seq = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ" * 10
+
+def call(n, workers, delay, **options):
+    time.sleep(delay)
+    ids = [f"s{i}" for i in range(n)]
+    hits = alignment.align_candidates({"q": seq}, {"q": (ids, [0.5] * n)}, lambda ids: {i: seq for i in ids},
+                                      max_evalue=None, num_workers=workers, **options)
+    print(f"{len(hits['q'])}\\n", end="", flush=True)
+
+options = dict(significance_mode="sampled") if sys.argv[1] == "8" else {}
+threads = [threading.Thread(target=call, args=(int(sys.argv[1]), None, 0), kwargs=options),
+           threading.Thread(target=call, args=(3000, 4, float(sys.argv[2])))]
+for thread in threads:
+    thread.start()
+for thread in threads:
+    thread.join()
+"""
+
+
 @pytest.mark.usefixtures("fmsw_libs")
 @unittest.skipIf(sys.platform == "win32", "no SIGKILL")
 class KilledWorkerTest(unittest.TestCase):
@@ -1041,6 +1069,67 @@ class KilledWorkerTest(unittest.TestCase):
                 for line in lines[:2]:
                     self.assertRegex(line, "^WorkerPoolError .*SIGKILL.*out-of-memory")
                 self.assertEqual(lines[2], "hits 63")
+
+    @unittest.skipUnless("fork" in multiprocessing.get_all_start_methods(), "needs fork")
+    def test_fork_workers_start_while_another_thread_loads_the_kernel(self):
+        """The workers are forked while another thread holds the kernel's locks: their copies stayed locked, every
+        worker waited for them, and align_candidates never returned."""
+        held, release = threading.Event(), threading.Event()
+
+        def hold():
+            with swkern._LOAD_LOCK, swkern._SKIP_LOCK:
+                held.set()
+                release.wait()
+
+        def run_tasks(*args, **kwargs):                       # the parent has loaded the kernel by now
+            holder = threading.Thread(target=hold)
+            holder.start()
+            held.wait()
+            try:
+                return workerpool.run_tasks(*args, **kwargs)
+            finally:
+                release.set()
+                holder.join()
+        seq, ids = _STORE["s1"], [f"s{i}" for i in range(8)]
+        with mock.patch.object(alignment, "_pool_start_method", lambda: "fork"), \
+                mock.patch.object(alignment, "_TASK_CELLS_FLOOR", 1), \
+                mock.patch.object(alignment, "run_tasks", run_tasks), _deadline(30), warnings.catch_warnings():
+            warnings.filterwarnings("ignore", r"This process \(pid=\d+\) is multi-threaded", DeprecationWarning)
+            hits = alignment.align_candidates({"q": seq}, {"q": (ids, [0.5] * 8)}, lambda ids: {i: seq for i in ids},
+                                              max_evalue=None, num_workers=2)
+        self.assertTrue(held.is_set())
+        self.assertEqual(len(hits["q"]), 8)
+
+    @unittest.skipUnless(hasattr(os, "register_at_fork"), "needs fork")
+    def test_a_forked_child_gets_the_kernels_locks_free(self):
+        for name in ("_LOAD_LOCK", "_SKIP_LOCK"):
+            with self.subTest(lock=name), getattr(swkern, name), warnings.catch_warnings():
+                warnings.filterwarnings("ignore", r"This process \(pid=\d+\) is multi-threaded", DeprecationWarning)
+                pid = os.fork()
+                if pid == 0:
+                    os._exit(0 if getattr(swkern, name).acquire(blocking=False) else 1)
+                self.assertEqual(os.waitpid(pid, 0)[1], 0)
+
+    @unittest.skipUnless("fork" in multiprocessing.get_all_start_methods(), "needs fork")
+    def test_fork_workers_start_while_another_thread_imports_biotite(self):
+        """The first two calls of a threaded service at once. A small one runs in-process and imports biotite, and
+        the workers of the other, forked meanwhile, waited for that import for ever. Or it estimates its own
+        significance, for which it imports biotite.sequence first (importlib raised a deadlock error)."""
+        for first, delay in (("1", "0.02"), ("1", "0.1"), ("8", "0"), ("8", "0.005"), ("8", "0.01"),
+                             ("8", "0.02")):
+            with self.subTest(first=first, delay=delay):
+                proc = subprocess.Popen([sys.executable, "-c", _FIRST_CALLS_SCRIPT, first, delay],
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                        start_new_session=True)
+                try:
+                    out, err = proc.communicate(timeout=30)
+                except subprocess.TimeoutExpired:
+                    self.fail("align_candidates still waits after 30 s")
+                finally:
+                    with contextlib.suppress(ProcessLookupError, PermissionError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    proc.communicate()
+                self.assertEqual(sorted(out.split()), sorted([first, "3000"]), err)
 
 
 class GapCostsTest(unittest.TestCase):

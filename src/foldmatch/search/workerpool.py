@@ -8,41 +8,48 @@ worker was killed while writing it (all workers share one result pipe, so it nev
 stay behind when the parent itself is killed.
 
 Here every worker has a pipe of its own, whose other end only the parent holds, so a lost worker reads as the end of
-its pipe, whatever it was doing, and a lost parent as the end of the worker's: an idle worker ends at once, a busy
-one when its task ends. A process that another thread forks during a run holds these ends too. A worker lost between
-two messages, or while a task is sent to it, is then noticed by its exit code, which is checked every
-``_CHECK_SECONDS`` however busy the other workers are; but one lost in the middle of its answer still leaves the parent
-waiting, and the workers of a lost parent wait for that process to end. In :func:`run_tasks` the calling thread does
-all the work: there are no helper threads and no shared locks, so a process that forks workers stays as it was.
-:class:`WorkerPool` has one thread of its own, which reads the answers as they come and hands out the next tasks, so
-that its workers do not wait while the caller is busy; it is meant for spawn workers.
+its pipe, whatever it was doing, and a lost parent as the end of the worker's. A process that another thread forks
+during a run (the workers of another call, say) holds these ends too, and then no pipe ends. So neither side relies on
+the pipes alone: while the parent waits for a worker, between two messages or in the middle of one, it checks every
+``_CHECK_SECONDS`` whether the worker has ended, however busy the other workers are; and a thread of each worker checks
+as often whether the parent is still there, and ends the worker, also in the middle of a task (unless the task holds
+the GIL, which the kernels do not), when it is not. In :func:`run_tasks` the calling thread does all the work: the
+parent has no helper threads and no shared locks, so a process that forks workers stays as it was. :class:`WorkerPool`
+has one thread of its own, which reads the answers as they come and hands out the next tasks, so that its workers do
+not wait while the caller is busy; it is meant for spawn workers.
 
 No call here waits in ``waitpid`` (as ``Process.join`` does): when SIGCHLD is ignored, macOS does not always wake it.
 A worker reaped elsewhere (SIGCHLD ignored, a handler that calls ``waitpid``, another thread's multiprocessing
-cleanup) has an exit code that is never known; it has ended when its process id is gone.
+cleanup) has an exit code that is never known; it has ended when its process id is gone. The id can then be another
+process's, so a worker once seen to have ended is never looked up or signalled again (:class:`_Worker`).
 """
 import contextlib
+import errno
 import logging
 import os
 import pickle
 import queue
-import selectors
+import select
 import signal
 import struct
 import threading
 import time
 import weakref
 from collections import deque
-from multiprocessing import connection
+from multiprocessing import connection, util
 from multiprocessing.pool import ExceptionWithTraceback, MaybeEncodingError
 from multiprocessing.reduction import ForkingPickler
 from typing import Callable, Hashable, Iterable, List, Optional
 
 logger = logging.getLogger(__name__)
 
-#: Seconds between two checks of whether the waiting workers have ended (and of a worker whose pipe stays full while a
-#: task is sent to it).
+#: Seconds between two checks of whether a worker that the parent waits for has ended, and of whether a worker's parent
+#: has.
 _CHECK_SECONDS = 1.0
+
+#: The errors of a system that has no room for another worker (open files, processes, memory): a run goes on with the
+#: workers it has. Any other error is the caller's, such as the TimeoutError (an OSError) of a signal handler.
+_NO_ROOM = {errno.EMFILE, errno.ENFILE, errno.EAGAIN, errno.ENOMEM}
 
 
 class WorkerPoolError(RuntimeError):
@@ -52,9 +59,39 @@ class WorkerPoolError(RuntimeError):
     batch."""
 
 
-def _work(conn, parent_ends, fn, initializer, initargs):
+def _end_with(parent: int, child: bool) -> None:
+    """In a worker: start the thread that ends it within ``_CHECK_SECONDS`` of its parent's end, also in the middle of
+    a task (unless that holds the GIL). The end of its pipe does not always tell: every process forked from the parent
+    since holds the other end. ``parent``: the process id of the parent, whose ``child`` the worker is unless a
+    forkserver started it."""
+    if os.name != "posix":
+        return                                            # nothing is forked, so the pipe ends with the parent
+
+    def there() -> bool:
+        if child:
+            return os.getppid() == parent                 # the id of another process once the parent has ended
+        try:
+            os.kill(parent, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            pass
+        return True
+
+    def watch():
+        while there():
+            time.sleep(_CHECK_SECONDS)
+        os._exit(1)
+
+    # No room for a thread (Linux counts them as processes): the end of the pipe must do, rather than fail the run.
+    with contextlib.suppress(RuntimeError):
+        threading.Thread(target=watch, name="foldmatch-worker-parent", daemon=True).start()
+
+
+def _work(conn, parent, parent_ends, fn, initializer, initargs):
     """A worker: announce that it is ready, then answer every task with ``(True, result)`` or ``(False, error)``
-    until the parent closes the pipe or ends."""
+    until the parent closes the pipe or ends (:func:`_end_with`)."""
+    _end_with(*parent)
     # A forked worker has the parent's ends of its own pipe and of the earlier workers'. Held open here, they would
     # keep the workers from seeing the parent end.
     for end in parent_ends:
@@ -78,12 +115,12 @@ def _work(conn, parent_ends, fn, initializer, initargs):
         pass
 
 
-def _pool_work(conn, parent_ends, initializer, initargs):
+def _pool_work(conn, parent, parent_ends, initializer, initargs):
     """A worker of a :class:`WorkerPool`: as :func:`_work`, for tasks ``(function, argument)``, which a thread of its
     own reads as they come (the parent never waits to send one, and a worker holds the next task while it runs one).
-    It ends when the parent closes the pipe or ends: at once when idle, else when its task ends. Unlike :func:`_work`
-    (and ``multiprocessing.Pool``), it answers any exception a task raises, ``SystemExit`` and ``KeyboardInterrupt``
-    too, as ``ProcessPoolExecutor`` does."""
+    Unlike :func:`_work` (and ``multiprocessing.Pool``), it answers any exception a task raises, ``SystemExit`` and
+    ``KeyboardInterrupt`` too, as ``ProcessPoolExecutor`` does."""
+    _end_with(*parent)
     for end in parent_ends:
         end.close()
     initializer(*initargs)
@@ -131,87 +168,208 @@ def _pool_work(conn, parent_ends, initializer, initargs):
         pass
 
 
-def _start(context, earlier, fn, initializer, initargs):
-    """``(the parent's end of its pipe, the process)`` of a new worker; ``earlier``: the parent's ends so far. ``fn``
-    None: a worker of a :class:`WorkerPool` (:func:`_pool_work`)."""
-    ours, theirs = context.Pipe()
+class _Worker:
+    """A worker process and the parent's end of its pipe, which is non-blocking (:func:`_send`, :func:`_recv`)."""
+
+    def __init__(self, conn, process):
+        self.conn, self.process, self.pid = conn, process, process.pid
+        self._ended = False                               # for good: its id can be another process's since
+
+    @property
+    def exitcode(self) -> Optional[int]:
+        """None while it runs, and when it was reaped elsewhere."""
+        return self.process.exitcode
+
+    def ended(self) -> bool:
+        """Whether it has ended, without waiting."""
+        if not self._ended:
+            if self.process.exitcode is not None:
+                self._ended = True
+            elif os.name == "posix":                      # elsewhere nothing else reaps it, and os.kill would end it
+                try:
+                    os.kill(self.pid, 0)
+                except (ProcessLookupError, PermissionError):
+                    self._ended = True                    # reaped elsewhere (and the id is now another user's)
+        return self._ended
+
+    def wait(self, timeout: Optional[float] = None) -> bool:
+        """Wait for its end, for at most ``timeout`` seconds (``None``: for ever); whether it has ended."""
+        deadline = None if timeout is None else time.monotonic() + timeout
+        delay = 0.0005
+        while not self.ended():
+            if deadline is not None and time.monotonic() >= deadline:
+                return False
+            time.sleep(delay)
+            delay = min(2 * delay, 0.05)
+        return True
+
+    def kill(self) -> None:
+        """SIGKILL, not SIGTERM: forked workers have the parent's signal handlers, and one that ignores SIGTERM
+        (uvicorn's, say) would make :meth:`release` wait for ever. They hold nothing that needs cleaning up."""
+        if not self.ended():
+            self.process.kill()
+
+    def release(self) -> None:
+        """Close its pipe, wait for its end, and release its ``Process``. It can be called again."""
+        self.conn.close()
+        self.wait()
+        with contextlib.suppress(ValueError, AttributeError):       # released already, or its start was interrupted
+            if self.process.exitcode is None:
+                # Reaped elsewhere. multiprocessing would take it for running for good: close() would refuse it, and
+                # at exit it would send SIGTERM to its id, whosever that is by then. 255: an unknown exit code, as in
+                # asyncio.
+                self.process._popen.returncode = 255
+            self.process.close()
+
+
+def _end(workers: Iterable[_Worker]) -> None:
+    """Kill and release the workers. An exception meanwhile (a signal handler's, while this waits) is raised once all
+    are."""
+    workers, raised = list(workers), None
+    for step in (_Worker.kill, _Worker.release):
+        for worker in workers:
+            for _ in range(5):                            # again after an exception; not for ever if it is the step's
+                try:
+                    step(worker)
+                    break
+                except BaseException as exc:  # noqa: BLE001  (raised below)
+                    raised = raised or exc
     try:
-        inherited = [*earlier, ours] if context.get_start_method() == "fork" else []
+        if raised is not None:
+            raise raised
+    finally:
+        raised = None                                     # else this frame and the exception would keep each other
+
+
+def _start(context, workers: dict, others: tuple, fn, initializer, initargs) -> None:
+    """Start a worker and add it to ``workers`` (the parent's end of its pipe -> the worker); ``others``: the ends of
+    other pipes that it must not hold. ``fn`` None: a worker of a :class:`WorkerPool` (:func:`_pool_work`)."""
+    ours, theirs = context.Pipe()
+    process = None
+    try:
+        if os.name == "posix":
+            os.set_blocking(ours.fileno(), False)
+        method = context.get_start_method()
+        inherited = [*workers, *others, ours] if method == "fork" else []
+        parent = (os.getpid(), method != "forkserver")
         if fn is None:
-            target, args = _pool_work, (theirs, inherited, initializer, initargs)
+            target, args = _pool_work, (theirs, parent, inherited, initializer, initargs)
         else:
-            target, args = _work, (theirs, inherited, fn, initializer, initargs)
+            target, args = _work, (theirs, parent, inherited, fn, initializer, initargs)
         process = context.Process(target=target, args=args, daemon=True)
         process.start()
-    except BaseException:
+        workers[ours] = _Worker(ours, process)
+    except BaseException as exc:
+        workers.pop(ours, None)
+        popen = _interrupted_launch(exc, process)
+        if popen is not None and process._popen is None:
+            process._popen = popen
+        if process is not None and process.pid is not None:                 # started: a signal handler raised since
+            _end([_Worker(ours, process)])
         ours.close()
         raise
     finally:
         theirs.close()                                    # the worker's alone: its death ends the pipe
-    return ours, process
 
 
-def _ended(process) -> bool:
-    """Whether a worker has ended, without waiting."""
-    if process.exitcode is not None:
-        return True
+def _interrupted_launch(exc: BaseException, process):
+    """The ``Popen`` of ``process``, whose start ``exc`` ended, if its process id is known, or None: only the local
+    variables of multiprocessing's ``_launch`` know it. Otherwise close its pipes. ``popen_fork`` leaves them open when
+    it fails to open the second one (too many open files) or to fork: every run at the limit would leak some, until no
+    worker can start. And a process that was started all the same (a signal handler raised before its id was stored)
+    ends with them; waiting for whoever holds ``exc`` to drop it, it would keep this process from ending."""
+    tb = exc.__traceback__
+    while tb is not None:
+        frame, tb = tb.tb_frame, tb.tb_next
+        module = frame.f_globals.get("__name__", "")
+        if frame.f_code.co_name != "_launch" or not module.startswith("multiprocessing.popen_"):
+            continue                                      # its f_locals are not read: with exc, they would be a cycle
+        names = frame.f_locals
+        if names.get("process_obj") is not process:
+            continue                                      # an earlier start's: a handler can raise one object twice
+        popen = names["self"]
+        if getattr(popen, "pid", None) is not None:
+            return popen
+        if module == "multiprocessing.popen_fork":        # it closes none of them before it has forked
+            for name in ("parent_r", "child_w", "child_r", "parent_w"):
+                if isinstance(names.get(name), int):
+                    os.close(names[name])
+        else:
+            popen.close()
+        return None
+    return None
+
+
+def _ready(worker: _Worker, event: int) -> None:
+    """Wait until the worker's pipe can be read or written (``event``: ``select.POLLIN`` or ``POLLOUT``). EOFError when
+    the worker ends first: a pipe that another process holds as well does not end with it."""
+    poll = select.poll()
+    poll.register(worker.conn.fileno(), event)
+    while not poll.poll(1000 * _CHECK_SECONDS):
+        if worker.ended() and not poll.poll(0):
+            raise EOFError(f"the worker {worker.pid} ended in the middle of a message")
+
+
+def _send(worker: _Worker, payload) -> None:
+    """``send_bytes(payload)`` on the worker's pipe (the same bytes on the wire), which raises EOFError or a
+    ConnectionError when the worker has ended, also when its pipe has not (:func:`_ready`)."""
     if os.name != "posix":
-        return False                                      # no SIGCHLD to reap it elsewhere; os.kill would signal it
-    try:
-        os.kill(process.pid, 0)
-    except ProcessLookupError:
-        return True                                       # reaped elsewhere
-    return False
-
-
-def _send(conn, payload, process) -> None:
-    """``conn.send_bytes(payload)`` to a worker, which notices when the worker ends while its pipe is full.
-
-    When another process holds the worker's end of its pipe as well, the pipe does not end with the worker, and a
-    payload larger than what the pipe holds would wait for ever: here the pipe is written without waiting, and
-    whether the worker has ended is checked every ``_CHECK_SECONDS`` while it stays full (``BrokenPipeError``, as for
-    a pipe that ended). The bytes on the wire are those of ``send_bytes``."""
-    if os.name != "posix":
-        conn.send_bytes(payload)
+        worker.conn.send_bytes(payload)
         return
     n = len(payload)
     header = struct.pack("!i", n) if n <= 0x7fffffff else struct.pack("!i", -1) + struct.pack("!Q", n)
-    fd = conn.fileno()
-    selector = None
-    os.set_blocking(fd, False)
-    try:
-        for part in (header, payload):
-            view = memoryview(part).cast("B")
-            while view:
-                try:
-                    view = view[os.write(fd, view):]
-                except BlockingIOError:
-                    if selector is None:
-                        selector = selectors.PollSelector()  # needs no file of its own (DefaultSelector does)
-                        selector.register(fd, selectors.EVENT_WRITE)
-                    if not selector.select(_CHECK_SECONDS) and _ended(process):
-                        raise BrokenPipeError(f"the worker {process.pid} ended while its pipe was full") from None
-    finally:
-        if selector is not None:
-            selector.close()
-        os.set_blocking(fd, True)
+    fd = worker.conn.fileno()
+    for part in (header, payload):
+        view = memoryview(part).cast("B")
+        while view:
+            try:
+                view = view[os.write(fd, view):]
+            except BlockingIOError:
+                _ready(worker, select.POLLOUT)
 
 
-def _lost_ends(ends, answered, processes) -> list:
+def _recv(worker: _Worker):
+    """``recv_bytes()`` on the worker's pipe (the bytes, or a bytearray when they are many), which raises EOFError or a
+    ConnectionError when the worker has ended, as :func:`_send`."""
+    if os.name != "posix":
+        return worker.conn.recv_bytes()
+    n, = struct.unpack("!i", _read(worker, 4))
+    if n == -1:
+        n, = struct.unpack("!Q", _read(worker, 8))
+    return _read(worker, n)
+
+
+#: The most bytes read at once: macOS refuses a readv of 2 GiB.
+_MOST = 1 << 30
+
+
+def _read(worker: _Worker, n: int):
+    """``n`` bytes of the worker's pipe."""
+    fd, data, got = worker.conn.fileno(), None, 0
+    while got < n:
+        try:
+            if data is None:
+                part = os.read(fd, min(n, 1 << 16))
+                if len(part) == n:
+                    return part
+                count = len(part)
+                if count:
+                    data = bytearray(n)
+                    data[:count] = part
+            else:
+                count = os.readv(fd, [memoryview(data)[got:got + _MOST]])
+        except BlockingIOError:
+            _ready(worker, select.POLLIN)
+            continue
+        if not count:
+            raise EOFError
+        got += count
+    return b"" if data is None else data
+
+
+def _lost_ends(ends, answered, workers) -> list:
     """Those of ``ends`` (not ``answered``) whose worker has ended with nothing left to read in its pipe."""
-    return [conn for conn in ends if conn not in answered and _ended(processes[conn]) and not conn.poll()]
-
-
-def _wait_ended(process, timeout=None) -> bool:
-    """Wait for a worker to end, for at most ``timeout`` seconds (``None``: for ever); whether it has."""
-    deadline = None if timeout is None else time.monotonic() + timeout
-    delay = 0.0005
-    while not _ended(process):
-        if deadline is not None and time.monotonic() >= deadline:
-            return False
-        time.sleep(delay)
-        delay = min(2 * delay, 0.05)
-    return True
+    return [conn for conn in ends if conn not in answered and workers[conn].ended() and not conn.poll()]
 
 
 #: What :func:`_lost` says after a worker that was ready was lost, about its memory.
@@ -219,11 +377,11 @@ FEWER_WORKERS = ("If it was killed by the out-of-memory killer, fewer workers (-
                  "less memory")
 
 
-def _lost(process, ready: bool, stage: str = "Stage 2", memory: str = FEWER_WORKERS) -> WorkerPoolError:
+def _lost(worker: _Worker, ready: bool, stage: str = "Stage 2", memory: str = FEWER_WORKERS) -> WorkerPoolError:
     """The error for a worker that ended without answering: its pipe ended, or it has an exit code (``stage``
     starts the message; ``memory``: the advice after a worker that was ready)."""
-    ended = _wait_ended(process, 1)
-    code = process.exitcode
+    ended = worker.wait(1)
+    code = worker.exitcode
     if code is None:
         how = "ended" if ended else "closed its pipe"
     elif code < 0:
@@ -249,26 +407,29 @@ def run_tasks(fn: Callable, tasks: Iterable, *, workers: int, context, initializ
 
     The tasks are started in the given order, each one when a worker is free for it, and pickled only then. The first
     task that raises ends the run with its exception, and a worker that ends without returning its task ends it with
-    :class:`WorkerPoolError`. No worker is left when this returns or raises. ``initializer(*initargs)`` runs first in
-    every worker; one that raises is a worker that could not start."""
+    :class:`WorkerPoolError`. Any other exception, such as a signal handler's, reaches the caller as it is. No worker
+    is left when this returns or raises. (Except for a signal handler that raises in the very moment in which a process
+    is created, as in any use of multiprocessing: Python can drop its exception, or that worker, whose id is not known,
+    ends by itself but is not reaped, or leaves two files open. With forkserver it can also stay, and keep this process
+    from ending.)
+    ``initializer(*initargs)`` runs first in every worker; one that raises is a worker that could not start."""
     tasks = deque(tasks)
     missing = len(tasks)
     results: List = []
-    processes = {}                                        # the parent's end of its pipe -> the worker
+    started = {}                                          # the parent's end of its pipe -> the worker
     ready = set()                                         # the ends whose worker has started
     try:
         for _ in range(min(workers, missing)):
             try:
-                ours, process = _start(context, list(processes), fn, initializer, initargs)
+                _start(context, started, (), fn, initializer, initargs)
             except OSError as exc:
-                if not processes:
+                if not started or exc.errno not in _NO_ROOM:
                     raise
                 # A worker takes three open files here and two in a multiprocessing.Pool: with very many CPUs and a
                 # low limit (ulimit -n), that must not fail a run that would have worked.
-                logger.warning(f"Stage 2: going on with {len(processes)} workers; the next could not be started: {exc}")
+                logger.warning(f"Stage 2: going on with {len(started)} workers; the next could not be started: {exc}")
                 break
-            processes[ours] = process
-        waiting = set(processes)                          # the ends that will send something
+        waiting = set(started)                            # the ends that will send something
         check = time.monotonic() + _CHECK_SECONDS
         while missing:
             answered = connection.wait(waiting, timeout=_CHECK_SECONDS)
@@ -276,19 +437,19 @@ def run_tasks(fn: Callable, tasks: Iterable, *, workers: int, context, initializ
                 # A process that another thread forked while a worker was starting holds the worker's end of its pipe
                 # as well, so that the pipe does not end with the worker. Whether it has ended tells instead, checked
                 # every _CHECK_SECONDS however busy the other workers are.
-                for conn in _lost_ends(waiting, answered, processes):
-                    raise _lost(processes[conn], conn in ready)
+                for conn in _lost_ends(waiting, answered, started):
+                    raise _lost(started[conn], conn in ready)
                 check = time.monotonic() + _CHECK_SECONDS
             for conn in answered:
                 try:
-                    message = conn.recv_bytes()
+                    message = _recv(started[conn])
                     # The next task first: the worker need not wait while its result is unpickled.
                     if tasks:
-                        _send(conn, ForkingPickler.dumps(tasks.popleft()), processes[conn])
+                        _send(started[conn], ForkingPickler.dumps(tasks.popleft()))
                     else:
                         waiting.discard(conn)             # idle from here on: its end would lose nothing
-                except (EOFError, OSError) as exc:
-                    raise _lost(processes[conn], conn in ready) from exc
+                except (EOFError, ConnectionError) as exc:    # not any OSError: a signal handler's TimeoutError is one
+                    raise _lost(started[conn], conn in ready) from exc
                 if conn not in ready:
                     ready.add(conn)
                     continue
@@ -299,18 +460,7 @@ def run_tasks(fn: Callable, tasks: Iterable, *, workers: int, context, initializ
                 missing -= 1
         return results
     finally:
-        # SIGKILL, not SIGTERM: forked workers have the parent's signal handlers, and one that ignores SIGTERM
-        # (uvicorn's, say) would make the wait below last for ever. The workers hold nothing that needs cleaning up.
-        for process in processes.values():
-            process.kill()
-        for conn, process in processes.items():
-            conn.close()
-            _wait_ended(process)
-            # Reaped elsewhere, it has ended but its exit code is unknown, and close() refuses it. That must not fail
-            # a run. Its Process stays among multiprocessing's children, with two open files, as in a
-            # multiprocessing.Pool.
-            with contextlib.suppress(ValueError):
-                process.close()
+        _end(started.values())
 
 
 class _Pool:
@@ -324,23 +474,33 @@ class _Pool:
         self.size, self.depth = int(size), depth
         self._context, self._initializer, self._initargs, self._start_env = context, initializer, initargs, start_env
         self._stage, self._memory = stage, memory
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()                    # re-entered by close()
+        self._joining = threading.RLock()                 # one closer at a time joins the thread
         self._processes = {}                              # the parent's end of its pipe -> the worker, every one
-        self._starting = set()                            # the ends whose worker is not ready yet
         self._busy = {}                                   # end of a ready worker -> deque of (done, tag) it holds
         self._queue: deque = deque()                      # (done, tag, fn, task) not sent yet
+        self._cancelled: deque = deque()                  # the done whose tasks are to be dropped from the queue
         self._error: Optional[WorkerPoolError] = None
         self._closed = False
-        self._abandoned = False                           # its WorkerPool was dropped: the thread closes it
+        self._abandoned = False                           # its WorkerPool was dropped
+        self._released = False                            # the thread has killed the workers and releases them
         self._pid = os.getpid()
         self._wake_r, self._wake_w = connection.Pipe(duplex=False)
         self._woken = False
         self._thread = threading.Thread(target=self._dispatch, name="foldmatch-workerpool", daemon=True)
         self._thread.start()
+        # A pool still open when the process ends: closed before multiprocessing's own clean-up, which would end the
+        # workers under the pool's thread, and before the interpreter stops that thread wherever it is.
+        self._at_exit = util.Finalize(None, _close_at_exit, args=(weakref.ref(self),), exitpriority=10)
 
     @property
     def processes(self) -> int:
         return len(self._processes)
+
+    @property
+    def _starting(self) -> int:
+        """The workers that are not ready yet (under the lock)."""
+        return len(self._processes) - len(self._busy)
 
     def submit(self, fn: Callable, task, tag: Hashable, done: "queue.SimpleQueue") -> None:
         with self._lock:
@@ -348,50 +508,55 @@ class _Pool:
                 raise self._error
             if self._closed:
                 raise RuntimeError("the worker pool is closed")
+            self._drop_cancelled()
             self._queue.append((done, tag, fn, task))
             idle = sum(not held for held in self._busy.values())
-            if len(self._queue) > idle + len(self._starting) and len(self._processes) < self.size:
+            if len(self._queue) > idle + self._starting and len(self._processes) < self.size:
                 self._add_worker()
             self._wake()
 
     def _add_worker(self) -> None:
         try:
             with self._start_env():
-                ours, process = _start(self._context, [*self._processes, self._wake_r, self._wake_w], None,
-                                       self._initializer, self._initargs)
+                _start(self._context, self._processes, (self._wake_r, self._wake_w), None, self._initializer,
+                       self._initargs)
         except OSError as exc:
-            if not self._processes:
+            if not self._processes or exc.errno not in _NO_ROOM:
                 raise
             # as in run_tasks: with a low limit of open files (ulimit -n), go on with the workers there are
             logger.warning(f"{self._stage}: going on with {len(self._processes)} workers; the next could not be "
                            f"started: {exc}")
             self.size = len(self._processes)
-            return
-        self._processes[ours] = process
-        self._starting.add(ours)
 
     def _wake(self) -> None:
         """Wake the pool's thread (under the lock)."""
         if not self._woken:
-            self._woken = True
             self._wake_w.send_bytes(b"")
+            self._woken = True                            # only now: a signal handler can raise before the byte is sent
 
     def cancel(self, done: "queue.SimpleQueue") -> None:
-        with self._lock:
+        # No lock: the cyclic GC, which can run in a thread that holds it, cancels when it closes a suspended generator
+        # (CodeAlignmentPool.run). The next to look at the queue drops the tasks.
+        self._cancelled.append(done)
+
+    def _drop_cancelled(self) -> None:
+        """Drop the queued tasks of the cancelled (under the lock)."""
+        while self._cancelled:
+            done = self._cancelled.popleft()
             self._queue = deque(item for item in self._queue if item[0] is not done)
 
     def _dispatch(self) -> None:
+        """The pool's thread: serve the tasks until the pool is closed, dropped or loses a worker, then release it."""
         try:
             self._serve()
         except BaseException as exc:  # noqa: BLE001  (a bug here must not leave a caller waiting)
             error = WorkerPoolError(f"{self._stage}: the worker pool failed: {exc!r}. The worker pool was stopped.")
             error.__cause__ = exc
             self._stop(error)
-        if self._abandoned:
-            self.close()
+        self._release()
 
     def abandon(self) -> None:
-        """The finalizer of a dropped :class:`WorkerPool`: the pool's thread closes the pool. It takes no lock (the
+        """The finalizer of a dropped :class:`WorkerPool`: the pool's thread releases the pool. It takes no lock (the
         cyclic GC may run it in that thread, while the thread holds the lock) and starts nothing, and it does nothing
         in a forked child, whose copy of the pool is not its own."""
         if os.getpid() != self._pid:
@@ -406,6 +571,7 @@ class _Pool:
             with self._lock:
                 if self._closed or self._error is not None or self._abandoned:
                     return
+                self._drop_cancelled()
                 # No worker holds a next task while others are still starting: the first ready would take the two
                 # longest tasks (the callers queue them longest first) while the others got the shorter ones.
                 depth = 1 if self._starting else self.depth
@@ -430,8 +596,8 @@ class _Pool:
                     again = True
                     continue
                 try:
-                    _send(conn, payload, self._processes[conn])
-                except OSError as exc:
+                    _send(self._processes[conn], payload)
+                except (EOFError, ConnectionError) as exc:
                     self._lose(conn, exc)
                     return
             if again:
@@ -451,13 +617,12 @@ class _Pool:
                         self._woken = False
                     continue
                 try:
-                    message = conn.recv_bytes()
-                except (EOFError, OSError) as exc:
+                    message = _recv(self._processes[conn])
+                except (EOFError, ConnectionError) as exc:
                     self._lose(conn, exc)
                     return
                 with self._lock:
-                    if conn in self._starting:
-                        self._starting.discard(conn)
+                    if conn not in self._busy:            # its first message: it is ready
                         self._busy[conn] = deque()
                         continue
                     done, tag = self._busy[conn].popleft()
@@ -468,13 +633,14 @@ class _Pool:
         with self._lock:
             if self._closed:
                 return
-            ready = conn not in self._starting
+            ready = conn in self._busy
         error = _lost(self._processes[conn], ready, self._stage, self._memory)
         error.__cause__ = cause
         self._stop(error)
 
     def _waiting(self) -> list:
         """The ``done`` of every task queued or held by a worker, each once (under the lock); forgets the tasks."""
+        self._drop_cancelled()
         waiting = {id(done): done for held in self._busy.values() for done, _ in held}
         waiting.update((id(item[0]), item[0]) for item in self._queue)
         self._busy.clear()
@@ -487,38 +653,51 @@ class _Pool:
                 return
             self._error = error
             waiting = self._waiting()
-            processes = list(self._processes.values())
-        for process in processes:
-            process.kill()
+        for worker in self._processes.values():
+            worker.kill()
         for done in waiting:
             done.put((None, None, error))
 
-    def close(self) -> None:
+    def _release(self) -> None:
+        """In the pool's thread, once it serves no more: tell every caller still waiting (those of a lost worker were
+        told), then kill and release the workers. The wake pipe stays open for :meth:`close` and :meth:`abandon`,
+        which can come at any time."""
         with self._lock:
-            if self._closed:
-                return
-            self._closed = True
-            processes = list(self._processes.items())
-            self._wake()
-        # SIGKILL, as in run_tasks
-        for _, process in processes:
-            process.kill()
-        if threading.current_thread() is not self._thread:
-            self._thread.join()
-        with self._lock:
-            # The thread has stopped: every task it has not answered never will be.
             waiting = self._waiting() if self._error is None else []
+            self._released = True                         # from here on only this thread signals the workers
         if waiting:
             error = WorkerPoolError(f"{self._stage}: the worker pool was closed before this task was answered.")
             for done in waiting:
                 done.put((None, None, error))
-        for conn, process in processes:
-            conn.close()
-            _wait_ended(process)
-            with contextlib.suppress(ValueError):         # reaped elsewhere (see run_tasks)
-                process.close()
-        self._wake_r.close()
-        self._wake_w.close()
+        _end(self._processes.values())
+        self._at_exit.cancel()
+
+    def close(self) -> None:
+        if os.getpid() != self._pid:
+            return                                        # a forked child's copy: the workers are its parent's
+        # In the middle of submit() or close(), when a signal handler or the cyclic GC closes the pool. The pool's
+        # thread needs the lock to end, so it cannot be waited for here; it releases the pool by itself. And a join
+        # inside a join of the same thread can wait for itself.
+        nested = self._lock._is_owned() or self._joining._is_owned()
+        with self._lock:
+            if not self._closed:
+                self._closed = True
+                self._wake()
+                if not self._released:                    # here too: the thread may be sending to a busy worker
+                    for worker in self._processes.values():
+                        worker.kill()
+        if nested or threading.current_thread() is self._thread:
+            return
+        with self._joining:
+            self._thread.join()
+            self._wake_r.close()
+            self._wake_w.close()
+
+
+def _close_at_exit(pool: "weakref.ref[_Pool]") -> None:
+    pool = pool()
+    if pool is not None:
+        pool.close()
 
 
 class WorkerPool:
@@ -541,11 +720,10 @@ class WorkerPool:
     the tasks of a ``done`` that are not sent yet; the answers of its tasks already running go to it all the same.
     :meth:`close` kills the workers at once (they hold nothing that needs cleaning up), waits for them, and puts a
     :class:`WorkerPoolError` as ``(None, None, error)`` on the ``done`` of every task left unanswered; a pool that is
-    dropped without it is closed by its thread once it is collected (unless a worker was lost first: then its
-    pipes stay open until the process ends). Unlike :func:`run_tasks`, a task's ``SystemExit`` or
-    ``KeyboardInterrupt`` is its answer, as in ``ProcessPoolExecutor``. A worker whose pipe another process holds as
-    well (forked by another thread while it started) is found lost by its exit code within about
-    ``2 * _CHECK_SECONDS``, as in :func:`run_tasks`, also while a task is being sent to it.
+    dropped without it is closed by its thread once it is collected. Unlike :func:`run_tasks`, a task's
+    ``SystemExit`` or ``KeyboardInterrupt`` is its answer, as in ``ProcessPoolExecutor``. A worker whose pipe another
+    process holds as well (forked by another thread while it started) is found lost by its exit code within about
+    ``2 * _CHECK_SECONDS``, as in :func:`run_tasks`, also in the middle of a message.
     """
 
     def __init__(self, size: int, *, context, initializer: Callable, initargs: tuple = (),
