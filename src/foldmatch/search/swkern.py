@@ -506,6 +506,17 @@ _SKIPPED = {"pairs": 0, "warned": False}
 _SKIP_LOCK = threading.Lock()
 
 
+def _fresh_locks() -> None:
+    """In a forked child: another thread of the parent can have held a lock at the fork, and the child's copy would
+    stay locked for good (a forked Stage-2 worker then never starts)."""
+    global _LOAD_LOCK, _SKIP_LOCK
+    _LOAD_LOCK, _SKIP_LOCK = threading.Lock(), threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_fresh_locks)
+
+
 def skipped_pair_count() -> int:
     """Pairs skipped by ``max_pair_cells`` in this process so far."""
     return _SKIPPED["pairs"]

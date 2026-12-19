@@ -293,13 +293,34 @@ _SUPPORTED_EXTS = _POINT_EXTS + _BATCH_EXTS
 def _cause(exc: BaseException, limit: int = 200) -> str:
     """The first line of an exception's message, without ANSI codes (torch's bold, which would end the red of an
     'Error:' line) and cut to ``limit`` characters (a CSV parse error quotes the whole row). The exception's type comes
-    first when the line holds no letter (a KeyError's key), and alone when there is no message (torch.load of an empty
-    file)."""
+    first when the line holds no letter (a KeyError's key), and alone when there is no message (an
+    EOFError of a cut-short read)."""
     lines = re.sub(r"\x1b\[[0-9;]*m", "", str(exc)).strip().splitlines()
     text = lines[0].strip() if lines else type(exc).__name__
     if not any(c.isalpha() for c in text):
         text = f"{type(exc).__name__}: {text}"
     return text if len(text) <= limit else f"{text[:limit]}..."
+
+
+def _pt_load_cause(f: Path, exc: BaseException) -> str:
+    """Why ``torch.load(f, weights_only=True)`` raised ``exc``, told from the file's first bytes where torch's error
+    does not say it. torch's error for a file that is not a zip archive (torch.save's format) depends on its version:
+    before 2.16 it unpickles the file and fails on the first byte it cannot use (EOFError for an empty file, KeyError:
+    101 for text), from 2.16 it refuses any such file with an UnpicklingError that advises weights_only=False. An empty
+    file and a file that is not a zip archive are named as such on every version; a zip archive keeps torch's error, or
+    for an UnpicklingError (a pickle weights_only refuses) a cause without that advice, which the CLI cannot follow."""
+    try:
+        with open(f, 'rb') as fh:
+            head = fh.read(4)
+    except OSError:  # a missing file, a folder named *.pt: torch's own error says it
+        head = None
+    if head == b"":
+        return "the file is empty"
+    if head is not None and head != b"PK\x03\x04":
+        return "it is not in the zip format that torch.save writes"
+    if isinstance(exc, pickle.UnpicklingError):
+        return "it holds pickled objects other than tensors, such as a numpy array, or is not a torch file"
+    return _cause(exc)
 
 
 def _file_vector(f: Path) -> np.ndarray:
@@ -319,12 +340,9 @@ def _file_vector(f: Path) -> np.ndarray:
         try:
             emb = torch.load(f, map_location='cpu', weights_only=True)
         except Exception as exc:  # an empty or truncated file, not a torch file, a pickled object
-            # torch's message on a pickle that weights_only refuses advises weights_only=False, which the CLI cannot do
-            cause = ("it holds pickled objects other than tensors, such as a numpy array, or is not a torch file"
-                     if isinstance(exc, pickle.UnpicklingError) else _cause(exc))
             raise RefusalError(
-                f"{f} could not be read as a tensor ({cause}). A .pt embedding holds one vector: a tensor of D values "
-                f"saved with torch.save."
+                f"{f} could not be read as a tensor ({_pt_load_cause(f, exc)}). A .pt embedding holds one vector: a "
+                f"tensor of D values saved with torch.save."
             ) from exc
         if not isinstance(emb, torch.Tensor):
             raise RefusalError(

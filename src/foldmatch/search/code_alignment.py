@@ -43,13 +43,15 @@ under a threadpoolctl limit of 1 thread, so without threadpoolctl a pool that wa
 in-process (each worker is meant to use one core).
 
 **Pool.** :class:`CodeAlignmentPool` is the persistent ``spawn`` pool of one run (a
-:class:`concurrent.futures.ProcessPoolExecutor`), started lazily at the first batch that needs it and reused for both
-rounds and every batch; without a worker count it starts only as many workers as the batch's work justifies (one per
-:data:`MIN_WORKER_CELLS` similarity cells, up to one per physical core); ``None``, ``0`` or ``1`` as the aligner's ``pool`` runs
-the same task functions in-process. A worker that ends without returning its task (killed, e.g. by the out-of-memory killer, or unable to start) stops the run
-with :class:`WorkerPoolError` instead of leaving it waiting. Spawn workers re-import the main module, so a script
-that runs this Stage 2 with a pool must guard its entry point with ``if __name__ == "__main__":`` (the ``fm-search``
-command does); without the guard the workers cannot start and the run fails with :class:`WorkerPoolError`.
+:class:`~foldmatch.search.workerpool.WorkerPool`: a pipe per worker), started lazily at the first batch that needs it
+and reused for both rounds and every batch; without a worker count it starts only as many workers as the batch's work
+justifies (one per :data:`MIN_WORKER_CELLS` similarity cells, up to one per physical core); ``None``, ``0`` or ``1``
+as the aligner's ``pool`` runs the same task functions in-process. A worker that ends without returning its task
+(killed, e.g. by the out-of-memory killer, even while it writes its answer, or unable to start) stops the run with
+:class:`WorkerPoolError` instead of leaving it waiting, and the workers of a process that is killed end too (an idle
+one at once, a busy one within a second). Spawn workers re-import the main module, so a script that runs this
+Stage 2 with a pool must guard its entry point with ``if __name__ == "__main__":`` (the ``fm-search`` command does);
+without the guard the workers cannot start and the run fails with :class:`WorkerPoolError`.
 
 **In memory** (provisional in 0.14). :func:`align_query_codes` runs the same Stage 2 for one query against any number
 of targets given as arrays (:class:`CodeQuery`: the S5 encoding; :class:`CodeTarget`: the S4 codes), in this process,
@@ -72,8 +74,6 @@ import queue
 import threading
 import time
 from collections import OrderedDict, deque
-from concurrent.futures import ProcessPoolExecutor, as_completed
-from concurrent.futures.process import BrokenProcessPool
 from contextlib import ExitStack, contextmanager
 from dataclasses import KW_ONLY, dataclass, field
 from typing import Any, Dict, Hashable, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Sequence, Tuple
@@ -90,6 +90,8 @@ from foldmatch.search import swkern
 from foldmatch.search.alignment import (
     _BIOTITE_ALPHABET, AlignmentMetrics, Hit, _expand_cpu_affinity,
 )
+from foldmatch.search import workerpool
+from foldmatch.search.workerpool import WorkerPoolError
 from foldmatch.utils.sequence import STANDARD_AMINO_ACIDS, normalize_sequence, seq_sha1
 from foldmatch.utils import threadpools
 
@@ -125,12 +127,6 @@ _BLAS_THREAD_VARS = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS
                      "BLIS_NUM_THREADS")
 _PANEL, _CODES = 0, 1
 _EXAMPLES = 10
-
-
-class WorkerPoolError(RuntimeError):
-    """A Stage-2 worker process ended without returning its task's result: it was killed (for example by the
-    out-of-memory killer) or could not start (a script without an ``if __name__ == "__main__":`` guard). The pool
-    is stopped; a persistent :class:`CodeAlignmentPool` starts a new one at its next batch."""
 
 
 #: swkern's once-per-process warning about pairs above ``max_pair_cells``. Stage 2 drops it (in a pool worker it
@@ -287,9 +283,11 @@ def _init_worker(init: _WorkerInit, raise_errors: bool = False) -> None:
         if init.profile:
             st.init_record = stage2_profile.init_record(t_unix, time.perf_counter() - t0)
         _STATE = st
-    except BaseException as e:  # noqa: BLE001  (re-raised by every task of this worker)
+    except Exception as e:  # noqa: BLE001  (re-raised by every task of this worker)
         if raise_errors:
             raise
+        # Not KeyboardInterrupt or SystemExit (Ctrl-C while the worker starts, say), which would be the answer of
+        # every task for good: the worker ends instead, and the pool with it (the next batch starts a new one).
         _STATE = _WorkerState(init, error=e)
 
 
@@ -566,32 +564,14 @@ def _in_process_regime():
                 stack.close()
 
 
-def _stop_workers(executor: ProcessPoolExecutor) -> None:
-    """Terminate an executor's worker processes now, without waiting for their tasks (``terminate_workers`` from
-    Python 3.14; before it, through the executor's process table), then release the executor."""
-    terminate = getattr(executor, "terminate_workers", None)
-    if callable(terminate):
-        try:
-            terminate()
-        except Exception:  # noqa: BLE001  (an executor that is already broken or shut down)
-            pass
-    else:
-        for proc in list((getattr(executor, "_processes", None) or {}).values()):
-            if proc.is_alive():
-                proc.terminate()
-    executor.shutdown(wait=True, cancel_futures=True)
-
-
-_LOST_WORKER = ("esm-codes Stage 2: a worker process ended without returning its task. It was killed (for example "
-                "by the out-of-memory killer: a worker holds the similarity matrix of its largest pair, up to "
-                "max_pair_cells float32 cells, so fewer --align-workers need less memory) or it could not start (a "
-                "script that runs this Stage 2 with a worker pool must guard its entry point with 'if __name__ == "
-                "\"__main__\":', because spawn workers re-import the main module). The worker pool was stopped.")
+#: What a lost worker's :class:`WorkerPoolError` says about its memory (:func:`foldmatch.search.workerpool._lost`).
+_WORKER_MEMORY = ("If it was killed by the out-of-memory killer: a worker holds the similarity matrix of its largest "
+                  "pair, up to max_pair_cells float32 cells, so fewer --align-workers need less memory")
 
 
 class CodeAlignmentPool:
     """The persistent Stage-2 worker pool of one run (plan P7 design): ``spawn`` workers of a
-    :class:`concurrent.futures.ProcessPoolExecutor`, created lazily at the first batch with more than one task (after
+    :class:`~foldmatch.search.workerpool.WorkerPool`, created lazily at the first batch with more than one task (after
     ESM3 and the aggregator are freed) and started as its tasks are submitted, reused for both rounds and every
     batch, restarted only when the worker setup (database, query memmap, limits) changes.
 
@@ -603,10 +583,12 @@ class CodeAlignmentPool:
     work than one worker's share, runs in-process, but only when BLAS can be limited to one thread here
     (threadpoolctl); otherwise a pool of one worker is started, whose BLAS runs at one thread.
 
-    A worker that ends without returning its task (killed, or unable to start) raises :class:`WorkerPoolError` in
-    the parent instead of a wait that never ends; the pool is stopped and the next batch starts a new one. Spawn
-    workers re-import the main module: a script that uses a pool needs an ``if __name__ == "__main__":`` guard.
-    Use it as a context manager, or call :meth:`close`.
+    A worker that ends without returning its task (killed, even while it writes its answer, or unable to start) raises
+    :class:`WorkerPoolError` in the parent instead of a wait that never ends; the pool is stopped and the next batch
+    starts a new one. Each worker has a pipe of its own to the parent, so the workers also end when the process that
+    holds the pool is killed: an idle one at once, a busy one within a second. Spawn workers re-import the main
+    module: a script that uses a pool needs an ``if __name__ == "__main__":`` guard. Use it as a context manager, or
+    call :meth:`close`.
     """
 
     def __init__(self, num_workers: Optional[int] = None, *, start_method: str = "spawn",
@@ -619,7 +601,7 @@ class CodeAlignmentPool:
         self.num_workers = num_workers
         self.start_method = start_method
         self.min_worker_cells = _positive_int("min_worker_cells", min_worker_cells)
-        self._pool: Optional[ProcessPoolExecutor] = None
+        self._pool: Optional[workerpool.WorkerPool] = None
         self._init: Optional[_WorkerInit] = None
         self._requested: Optional[int] = None
         self._in_process: Optional[_WorkerInit] = None
@@ -662,14 +644,13 @@ class CodeAlignmentPool:
 
     @property
     def processes(self) -> int:
-        """Worker processes the running pool has started so far (the executor starts them as tasks are
-        submitted)."""
-        return len(getattr(self._pool, "_processes", None) or {}) if self._pool is not None else 0
+        """Worker processes the running pool has started so far (it starts them as tasks are submitted)."""
+        return self._pool.processes if self._pool is not None else 0
 
     def run(self, fn, tasks: list, init: _WorkerInit, profile: Optional[stage2_profile.Stage2Profile] = None,
             workers: Optional[int] = None) -> Iterator:
         """The results of ``fn`` over ``tasks``, in completion order, on ``workers`` workers (default: the budget;
-        the aligner passes :meth:`plan_workers`). ``profile`` (profiling mode) receives the executor start-up and
+        the aligner passes :meth:`plan_workers`). ``profile`` (profiling mode) receives the pool's start-up and
         each task's submit time."""
         if not tasks:
             return
@@ -698,25 +679,14 @@ class CodeAlignmentPool:
 
     def _run_in_pool(self, fn, tasks, profile=None):
         """Submit every task (longest first: the caller's order), then yield the results as they complete. Tasks not
-        started yet are cancelled when the caller stops early (an error); a lost worker raises
+        started yet are dropped when the caller stops early (an error); a lost worker raises
         :class:`WorkerPoolError`."""
-        futures = []
-        try:
-            try:
-                # The executor spawns its workers as tasks are submitted: they inherit *_NUM_THREADS=1 from here.
-                with _single_threaded_blas_env():
-                    for task in tasks:
-                        if profile is not None:
-                            profile.submitted(task)
-                        futures.append(self._pool.submit(fn, task))
-                for future in as_completed(futures):
-                    yield future.result()
-            except BrokenProcessPool as exc:
-                self.close(terminate=True)
-                raise WorkerPoolError(_LOST_WORKER) from exc
-        finally:
-            for future in futures:
-                future.cancel()
+        with _Session(self, self._init, False, profile) as session:
+            session.window = len(tasks)
+            for k, task in enumerate(tasks):
+                session.submit(fn, task, k)
+            while not session.idle:
+                yield session.next()[1]
 
     def session(self, init: _WorkerInit, cells: int, tasks: int,
                 profile: Optional[stage2_profile.Stage2Profile] = None) -> "_Session":
@@ -740,10 +710,11 @@ class CodeAlignmentPool:
     def _start(self, init: _WorkerInit, workers: int, profile=None):
         t0 = time.perf_counter()
         ctx = mp.get_context(self.start_method)
-        # max_workers is the pool's size for the rest of the run: the executor starts the workers as tasks are
-        # submitted, so a small first batch starts fewer and a larger batch later starts the rest
-        self._pool = ProcessPoolExecutor(max_workers=workers, mp_context=ctx, initializer=_init_pool_worker,
-                                         initargs=(init,))
+        # workers is the pool's size for the rest of the run: the pool starts the workers as tasks are submitted, so
+        # a small first batch starts fewer and a larger batch later starts the rest; they inherit *_NUM_THREADS=1
+        self._pool = workerpool.WorkerPool(workers, context=ctx, initializer=_init_pool_worker, initargs=(init,),
+                                           start_env=_single_threaded_blas_env, stage="esm-codes Stage 2",
+                                           memory=_WORKER_MEMORY)
         self._init, self.workers = init, workers
         self.starts += 1
         if profile is not None:
@@ -751,15 +722,13 @@ class CodeAlignmentPool:
         logger.info(f"esm-codes Stage 2: a pool of up to {workers} {self.start_method} workers")
 
     def close(self, terminate: bool = False) -> None:
-        """Stop the workers (``terminate``: at once, without waiting for queued or running tasks) and release the
-        in-process state."""
+        """Stop the workers and release the in-process state. The workers are stopped at once either way
+        (``terminate`` is kept for callers that pass it): a session still waiting for an answer gets
+        :class:`WorkerPoolError`."""
         pool, self._pool = self._pool, None
         if pool is not None:
             self._init, self.workers = None, 0
-            if terminate:
-                _stop_workers(pool)
-            else:
-                pool.shutdown(wait=True)
+            pool.close()
         if self._in_process is not None and _STATE is not None and _STATE.init == self._in_process:
             _reset_worker_state()
         self._in_process = None
@@ -767,25 +736,26 @@ class CodeAlignmentPool:
 
 class _Session:
     """The tasks of one aligner call: submitted one at a time and their results taken in completion order, on the
-    pool's executor (at most :attr:`window` in flight: twice the pool's workers, so every worker has its next task
+    pool's workers (at most :attr:`window` in flight: twice the pool's workers, so every worker has its next task
     queued while the parent bounds what it holds) or in-process (each task runs when it is submitted, one in flight).
-    ``with`` it: leaving cancels the tasks not started yet. A worker that ends without returning its task raises
-    :class:`WorkerPoolError` (the pool is stopped)."""
+    ``with`` it: leaving drops the tasks not sent to a worker yet (the answers of those running are thrown away). A
+    worker that ends without returning its task raises :class:`WorkerPoolError` (the pool is stopped)."""
 
     def __init__(self, pool: CodeAlignmentPool, init: _WorkerInit, in_process: bool,
                  profile: Optional[stage2_profile.Stage2Profile]):
         self.pool, self.init, self.in_process, self.profile = pool, init, in_process, profile
         self.done: "queue.SimpleQueue" = queue.SimpleQueue()
-        self.pending: set = set()
         self.local: deque = deque()
         self.inflight = 0
         self._exit = None
+        self._workers: Optional[workerpool.WorkerPool] = None
         if in_process:
             if _STATE is None or _STATE.init != init or _STATE.error is not None:
                 _init_worker(init, raise_errors=True)
             pool._in_process = init
             self.workers, self.window = 1, 1
         else:
+            self._workers = pool._pool
             self.workers = pool.workers
             self.window = max(2 * pool.workers, 2)
 
@@ -797,9 +767,8 @@ class _Session:
         return self
 
     def __exit__(self, exc_type, exc, tb):
-        for future in self.pending:
-            future.cancel()
-        self.pending.clear()
+        if self._workers is not None:
+            self._workers.cancel(self.done)
         if self._exit is not None:
             for cm in self._exit:
                 cm.__exit__(None, None, None)
@@ -814,35 +783,32 @@ class _Session:
         if self.in_process:
             self.local.append((tag, fn(task)))
             return
-        prof, executor = self.profile, self.pool._pool
-        if prof is not None:
-            prof.submitted(task, rnd)
+        if self.profile is not None:
+            self.profile.submitted(task, rnd)
         try:
-            if self.pool.processes < self.pool.workers:
-                # the executor may spawn a worker for this task: it inherits *_NUM_THREADS=1 from here
-                with _single_threaded_blas_env():
-                    future = executor.submit(fn, task)
-            else:
-                future = executor.submit(fn, task)
-        except BrokenProcessPool as exc:
-            self.pool.close(terminate=True)
-            raise WorkerPoolError(_LOST_WORKER) from exc
-        self.pending.add(future)
+            self._workers.submit(fn, task, tag, self.done)
+        except WorkerPoolError:
+            self._stop_pool()
+            raise
         self.inflight += 1
-        future.add_done_callback(lambda f, tag=tag: self.done.put((tag, f)))
 
     def next(self):
         """``(tag, result)`` of a finished task (the oldest in-process one, else the next to complete)."""
         if self.local:
             return self.local.popleft()
-        tag, future = self.done.get()
-        self.pending.discard(future)
+        tag, ok, value = self.done.get()
+        if ok is None:                                     # a worker was lost, or the pool closed: it is stopped
+            self._stop_pool()
+            raise value
         self.inflight -= 1
-        try:
-            return tag, future.result()
-        except BrokenProcessPool as exc:
+        if not ok:
+            raise value
+        return tag, workerpool.answer(value)
+
+    def _stop_pool(self) -> None:
+        """Close the pool's workers if they are still this session's: the pool may have started new ones since."""
+        if self.pool._pool is self._workers:
             self.pool.close(terminate=True)
-            raise WorkerPoolError(_LOST_WORKER) from exc
 
     @property
     def idle(self) -> bool:
@@ -1104,7 +1070,8 @@ def align_candidates_esm_codes(
         pool: a :class:`CodeAlignmentPool` (reused, not closed), a worker count (a pool for this call only) or
             ``None`` (in-process). Its spawn workers re-import the main module: a script that calls this function
             with a pool must guard its entry point with ``if __name__ == "__main__":``. A worker that ends without
-            returning its task (killed, or unable to start) raises :class:`WorkerPoolError`.
+            returning its task (killed, even while it writes its answer, or unable to start) raises
+            :class:`WorkerPoolError`.
         query_sequences: ``{query_id: sequence}`` (normalised here, S15), for identity, the strings and S13.
         min_seq_identity / min_coverage: keep a hit only if ``fident >= min_seq_identity`` and
             ``min(qcov, tcov) >= min_coverage`` (D8: both 0 under esm-codes).

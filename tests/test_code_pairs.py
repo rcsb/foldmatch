@@ -1087,7 +1087,7 @@ class ThreadTest(unittest.TestCase):
         qid = _f1()[4]["qid"]
         tids = _f1_mixed([4], per_query=4)[qid][0]
         session = ca._Session.__new__(ca._Session)                 # fm-search's in-process session, its enter/exit
-        session.in_process, session._exit, session.pending = True, None, set()
+        session.in_process, session._exit, session._workers = True, None, None
         with mock.patch.object(ca, "_limit_blas_threads", lambda: _FakeBlasLimiter(get, put)), \
                 mock.patch.object(ca, "_openmp_thread_counts", return_value=[]), \
                 mock.patch.object(ca, "_api_score", paused), ThreadPoolExecutor(1) as ex:
