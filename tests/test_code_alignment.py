@@ -10,7 +10,6 @@ Tolerances are S16: S_f / S_r within 5e-5 max(|ref|, 1); paths identical unless 
 the output is bit-identical for any task size, block size, query batch and worker count, and round 2 reproduces
 round 1's S_f bit for bit.
 """
-import contextlib
 import dataclasses
 import functools
 import logging
@@ -23,7 +22,6 @@ import sys
 import tempfile
 import textwrap
 import threading
-import time
 import unittest
 import warnings
 from concurrent.futures import ThreadPoolExecutor
@@ -83,20 +81,6 @@ def _random_seq(rng, n):
     return _AA[rng.integers(0, len(_AA), n)].tobytes().decode("ascii")
 
 
-@contextlib.contextmanager
-def _deadline(seconds: float):
-    """TimeoutError in this (the main) thread after ``seconds``: a test of a wait that must end fails instead."""
-    def expired(*_):
-        raise TimeoutError(f"still waiting after {seconds} s")
-    previous = signal.signal(signal.SIGALRM, expired)
-    signal.setitimer(signal.ITIMER_REAL, seconds)
-    try:
-        yield
-    finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
-
-
 def _run_script(source: str, folder: Path, timeout: float = 120.0):
     """Run ``source`` as a script file (spawn workers re-import a main *file*) in its own session, with this tree on
     PYTHONPATH; on timeout the session (the script and its workers) is killed. Returns ``(returncode, output)``,
@@ -115,42 +99,6 @@ def _run_script(source: str, folder: Path, timeout: float = 120.0):
         os.killpg(proc.pid, signal.SIGKILL)
         out, _ = proc.communicate()
         return None, out
-
-
-def _alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    return True
-
-
-#: The top of a script for _run_script: a worker setup that loads nothing (its error is kept, and the tasks below do
-#: not use it), and a task that sleeps ``task`` seconds, or for "die" is SIGKILLed once the length and 1000 bytes of
-#: its answer, far larger than a pipe holds, are written (spawn workers import these from the script).
-_FAULT_FUNCTIONS = textwrap.dedent("""
-    import os, signal, threading, time
-    import multiprocessing.connection
-    from foldmatch.search import code_alignment as ca
-    INIT = ca._WorkerInit(isa="x", spec=None, codes=("", 0, 8), queries=("", 0, 64), block_floats=1, max_pair_cells=1)
-
-    def dies_while_answering(task):
-        if task != "die":
-            time.sleep(task)
-            return task
-        threading.Timer(0.5, os.kill, (os.getpid(), signal.SIGKILL)).start()
-        write = os.write
-
-        def stall(fd, data):
-            if len(data) <= 8:                            # the answer's length, which goes first
-                return write(fd, data)
-            n = write(fd, bytes(data[:1000]))
-            time.sleep(60)
-            return n
-        multiprocessing.connection.Connection._write = staticmethod(stall)
-        multiprocessing.connection.Connection._send.__defaults__ = (stall,)
-        return b"x" * (4 << 20)
-""")
 
 
 class _ListHandler(logging.Handler):
@@ -451,26 +399,13 @@ class InvarianceTest(_WorldCase):
             self.assertEqual(len(tables), 1)
             self.assertTrue(used and all(t is tables[0] and q is tables[0].qp for t, q in used))
 
-    def test_serial_equals_spawn_pool_bit_for_bit(self):
-        parent_env = tuple(os.environ.get(k) for k in ca._BLAS_THREAD_VARS)
+    def test_serial_equals_threads_bit_for_bit(self):
         with ca.CodeAlignmentPool(3) as pool:
             got_a = self._run(self.workload_a, pool, task_cells=1 << 14)
             got_b = self._run(self.workload_b, pool, task_cells=1 << 14)
-            self.assertEqual(pool.start_method, "spawn")
-            self.assertEqual((pool.starts, pool.workers), (1, 3))          # one persistent pool, both rounds, 2 calls
-            heavy = list(pool.run(eval, ["sorted(m for m in __import__('sys').modules "
-                                         "if m.split('.')[0] in ('torch', 'biotite'))"] * 12, pool._init))
-            # the workers were spawned with BLAS on one thread (S6), the parent's environment is left as it was
-            blas_env = list(pool.run(eval, [f"tuple(__import__('os').environ.get(k) "
-                                            f"for k in {ca._BLAS_THREAD_VARS!r})"] * 12, pool._init))
-            self.assertEqual((pool.starts, pool.processes), (1, 3))
-        self.assertEqual(set(blas_env), {("1",) * len(ca._BLAS_THREAD_VARS)})
-        self.assertEqual(tuple(os.environ.get(k) for k in ca._BLAS_THREAD_VARS), parent_env)
         self.assertEqual(got_a[1]["workers"], 3)
         self._same(self.ref_a, got_a)
         self._same(self.ref_b, got_b)
-        self.assertEqual([m for ms in heavy for m in ms], [], "a Stage-2 worker imported torch or biotite")
-
     def test_worker_count_does_not_change_the_output(self):
         got = self._run(self.workload_b, 2, query_batch=13, task_cells=1 << 14)   # a pool for this call only
         self.assertEqual(got[1]["workers"], 2)
@@ -509,7 +444,7 @@ class InvarianceTest(_WorldCase):
         self.assertGreater(mem["round2_parts_peak_survivors"], 0)
         self.assertLessEqual(mem["round2_parts_peak_survivors"], 8)
 
-    def test_pool_restarts_when_the_worker_setup_changes(self):
+    def test_a_pool_serves_another_setup(self):
         world = self.f1_world()
         f1 = _f1()
         other = world.make_query_index([(p["qid"], p["qseq"], p["q16"]) for p in f1[:10]], "other.queries.f16")
@@ -518,7 +453,6 @@ class InvarianceTest(_WorldCase):
             a, _ = world.align(pre, pool, max_evalue=None, panel_policy="never", task_cells=1 << 12)
             b, _ = world.align(pre, pool, max_evalue=None, panel_policy="never", task_cells=1 << 12,
                                query_index=other)
-            self.assertEqual(pool.starts, 2)
         self.assertEqual(_signature(a), _signature(b))
 
 
@@ -528,7 +462,7 @@ class InvarianceTest(_WorldCase):
 @pytest.mark.usefixtures("fmsw_libs")
 class ProfileTest(_WorldCase):
     """FOLDMATCH_STAGE2_PROFILE: the time breakdown is recorded, every task is accounted for, and the hits are the same
-    bit for bit as without it (in-process and with a spawn pool)."""
+    bit for bit as without it (in the calling thread and on several)."""
 
     @classmethod
     def setUpClass(cls):
@@ -565,7 +499,7 @@ class ProfileTest(_WorldCase):
         # the parent holds round-2 payload only for the queries in flight (their hits are built as they complete)
         self.assertGreater(p["memory"]["round2_parts_peak_survivors"], 0)
         self.assertLessEqual(p["memory"]["round2_parts_peak_survivors"], stats["survivors"])
-        self.assertEqual([r["name"] for r in p["ipc"]["rounds"]], ["round1", "round2"])
+        self.assertEqual([r["name"] for r in p["schedule"]["rounds"]], ["round1", "round2"])
         return p
 
     def test_the_mode_is_off_unless_asked_for(self):
@@ -581,43 +515,29 @@ class ProfileTest(_WorldCase):
         res, stats = self._profiled(task_cells=1 << 14)
         self.assertEqual(_signature(res), _signature(self.ref[0]))
         p = self._check_accounting(stats)
-        self.assertEqual(p["pool"]["executors"], 0)
-        self.assertGreater(p["memory"]["in_process_rss_max_bytes"], 0)
-        self.assertEqual(p["ipc"]["task_bytes"], 0)                     # nothing is pickled in-process
+        self.assertEqual({r["worker"] for r in p["tasks"]}, {threading.get_ident()})
+        self.assertGreater(p["memory"]["rss_max_bytes"], 0)
 
-    def test_pool_profile_keeps_the_hits_and_records_the_worker_start_up(self):
+    def test_profile_of_several_threads_keeps_the_hits(self):
         with ca.CodeAlignmentPool(2) as pool:
             res, stats = self._profiled(pool, task_cells=1 << 14)
-            again, stats2 = self._profiled(pool, task_cells=1 << 14)
-            self.assertEqual(pool.starts, 1)
+            again, _ = self._profiled(pool, task_cells=1 << 14)
         self.assertEqual(_signature(res), _signature(self.ref[0]))
         self.assertEqual(_signature(again), _signature(self.ref[0]))
         p = self._check_accounting(stats)
-        self.assertEqual((p["pool"]["executors"], p["pool"]["workers"]), (1, 2))
-        starts = p["pool"]["worker_starts"]
-        self.assertTrue(1 <= len(starts) <= 2)
-        for s in starts:
-            self.assertGreater(s["init_seconds"], 0.0)
-            self.assertGreaterEqual(s["ready_after_submit"], 0.0)
-        self.assertGreater(p["ipc"]["task_bytes"], 0)
-        self.assertGreater(p["ipc"]["result_bytes"], 0)
-        self.assertEqual(p["ipc"]["submit_to_start"]["n"], stats["round1_tasks"] + stats["round2_tasks"])
-        self.assertGreater(p["memory"]["worker_rss_max_bytes"], 0)
-        for r in p["ipc"]["rounds"]:
+        self.assertEqual(p["schedule"]["workers"], 2)
+        self.assertEqual(p["schedule"]["submit_to_start"]["n"], stats["round1_tasks"] + stats["round2_tasks"])
+        for r in p["schedule"]["rounds"]:
             self.assertGreater(r["utilisation"], 0.0)
             self.assertLessEqual(r["utilisation"], 1.0 + 1e-6)
-        # each worker process reports its start-up once (with its first task), and the warm pool starts nothing
-        pids = [s["pid"] for s in starts + stats2["profile"]["pool"]["worker_starts"]]
-        self.assertEqual(len(pids), len(set(pids)))
-        self.assertLessEqual(len(pids), 2)
-        self.assertEqual(stats2["profile"]["pool"]["executors"], 0)
-
-    def test_switching_the_mode_restarts_the_pool_and_the_hits_stay_the_same(self):
+        threads = {r["worker"] for r in p["tasks"]}
+        self.assertLessEqual(len(threads), 2)
+        self.assertNotIn(threading.get_ident(), threads)
+    def test_switching_the_mode_keeps_the_hits(self):
         with ca.CodeAlignmentPool(2) as pool:
             on, _ = self._profiled(pool, task_cells=1 << 14)
             with mock.patch.dict(os.environ, {stage2_profile.PROFILE_ENV: ""}):
                 off, stats = self.f1_world().align(self.prefilter, pool, max_evalue=10.0, task_cells=1 << 14)
-            self.assertEqual(pool.starts, 2)
         self.assertNotIn("profile", stats)
         self.assertEqual(_signature(on), _signature(off))
 
@@ -1301,15 +1221,14 @@ class PoolAndWorkerTest(_WorldCase):
         return ((0, ca._CODES, qe.offset, qe.length, pairs), (1, ca._PANEL, qe.offset, qe.length, panel),
                 (2, qe.offset, qe.length, pairs, p["qseq"], t_seqs, (True, True, True, True)))
 
-    def test_workers_import_neither_torch_nor_biotite(self):
-        """A subprocess with torch and biotite made unimportable initialises a worker and runs a round-1 task
+    def test_tasks_import_neither_torch_nor_biotite(self):
+        """A subprocess with torch and biotite made unimportable loads a worker's state and runs a round-1 task
         (candidates and panel) and a round-2 task; the results equal the in-process ones bit for bit."""
         world = self.f1_world()
         init = self._init(world)
         t1, tp, t2 = self._tasks(world)
-        st = ca._load_state(init)
-        with ca._blas_one_thread_here():                         # as in a worker: BLAS on one thread
-            want = (ca._round1_task(t1, st), ca._round1_task(tp, st), ca._round2_task(t2, st))
+        st = ca._WorkerState(init)
+        want = (ca._round1_task(t1, st), ca._round1_task(tp, st), ca._round2_task(t2, st))
         src = str(Path(foldmatch.__file__).resolve().parents[1])
         with tempfile.TemporaryDirectory() as d:
             inp, out = Path(d) / "in.pkl", Path(d) / "out.pkl"
@@ -1320,8 +1239,8 @@ class PoolAndWorkerTest(_WorldCase):
                 "sys.modules['biotite'] = None\n"
                 "from foldmatch.search import code_alignment as ca\n"
                 f"init, t1, tp, t2 = pickle.loads(open({str(inp)!r}, 'rb').read())\n"
-                "ca._init_worker(init)\n"
-                "res = (ca._round1_task(t1), ca._round1_task(tp), ca._round2_task(t2))\n"
+                "st = ca._WorkerState(init)\n"
+                "res = (ca._round1_task(t1, st), ca._round1_task(tp, st), ca._round2_task(t2, st))\n"
                 "heavy = sorted(m for m in sys.modules if m.split('.')[0] in ('torch', 'biotite')\n"
                 "               and sys.modules[m] is not None)\n"
                 f"open({str(out)!r}, 'wb').write(pickle.dumps((res, heavy)))\n")
@@ -1352,226 +1271,110 @@ class PoolAndWorkerTest(_WorldCase):
                     os._exit(0 if getattr(ca, name).acquire(blocking=False) else 1)
                 self.assertEqual(os.waitpid(pid, 0)[1], 0)
 
-    def test_worker_initialisation_errors_are_raised_by_tasks(self):
-        world = self.f1_world()
-        init = self._init(world)
-        bad = dataclasses.replace(init, spec=dataclasses.replace(init.spec, scoring_sha256="0" * 64))
-        with mock.patch.object(ca, "_STATE", None):                         # this process is no worker
-            ca._init_worker(bad)
-            self.assertNotIn(ca._DROP_SKIP_WARNING, logging.getLogger("foldmatch.search.swkern").filters)  # pool only
-            with self.assertRaisesRegex(ss.BundleMismatchError, "sha256"):
-                ca._round1_task(self._tasks(world)[0])
-        with self.assertRaises(InternalError):
-            ca._round1_task(self._tasks(world)[0])
-        with ca.CodeAlignmentPool(0) as pool, self.assertRaises(ss.BundleMismatchError):  # in-process: raised at once
-            pool.session(bad, 1, 1)
-
+    def test_an_error_in_the_setup_is_raised_at_once(self):
+        bad = self._init(self.f1_world())
+        bad = dataclasses.replace(bad, spec=dataclasses.replace(bad.spec, scoring_sha256="0" * 64))
+        for workers in (0, 2):
+            with self.subTest(workers=workers), ca.CodeAlignmentPool(workers) as pool, \
+                    self.assertRaisesRegex(ss.BundleMismatchError, "sha256"):
+                ca._Session(pool, bad)
     _mixed = _f1_mixed(range(0, 50, 5), per_query=6)
 
     def test_pool_arguments(self):
         self.assertTrue(ca.CodeAlignmentPool(0).serial)
         self.assertTrue(ca.CodeAlignmentPool(1).serial)
         self.assertFalse(ca.CodeAlignmentPool().serial)
-        self.assertEqual(ca.CodeAlignmentPool(1).requested_workers(), 1)
-        self.assertEqual(ca.CodeAlignmentPool(5).requested_workers(), 5)
+        self.assertEqual(ca.CodeAlignmentPool(1).workers(), 1)
+        self.assertEqual(ca.CodeAlignmentPool(5).workers(), 5)
         for bad in (-1, 2.0, True):
             with self.assertRaises(ValueError):
                 ca.CodeAlignmentPool(bad)
-        with self.assertRaises(ValueError):
-            ca.CodeAlignmentPool(2, start_method="nope")
         self.assertIn("num_workers=3", repr(ca.CodeAlignmentPool(3)))
 
-    def test_a_worker_that_dies_stops_the_run(self):
-        """A worker killed in its task (SIGKILL, as the out-of-memory killer sends) raises WorkerPoolError at once,
-        instead of a wait that never ends; the pool is stopped, and the next batch starts a new one."""
-        world = self.f1_world()
-        init = self._init(world)
+    def test_an_error_in_a_task_ends_the_run(self):
+        """The caller gets the task's error; the tasks not started yet are dropped, no thread is left, and the pool
+        serves the next call."""
+        world, before, started = self.f1_world(), threading.active_count(), []
+        ref, _ = world.align(self.__class__._mixed, None, max_evalue=None)
+
+        def fails(task, st):
+            started.append(task)
+            raise MemoryError("no room")
         with ca.CodeAlignmentPool(2) as pool:
-            t0 = time.perf_counter()
-            with _deadline(60), self.assertRaises(ca.WorkerPoolError) as ctx:
-                list(pool.run(signal.raise_signal, [int(signal.SIGKILL)] * 3, init))
-            self.assertLess(time.perf_counter() - t0, 30)
-            self.assertIsInstance(ctx.exception.__cause__, (EOFError, OSError))       # the end of the worker's pipe
-            for text in ("esm-codes Stage 2: a worker process was killed by SIGKILL without returning its task",
-                         "out-of-memory killer", "max_pair_cells", "--align-workers", "The worker pool was stopped"):
-                self.assertIn(text, str(ctx.exception))
-            self.assertEqual((pool.workers, pool._pool, pool.starts), (0, None, 1))
-            t1, tp, _ = self._tasks(world)
-            with _deadline(60):
-                got = list(pool.run(ca._round1_task, [t1, tp], init))
-            self.assertEqual(sorted(r[0] for r in got), [0, 1])
-            self.assertEqual((pool.starts, pool.workers), (2, 2))
+            with mock.patch.object(ca, "_round2_task", fails), self.assertRaisesRegex(MemoryError, "no room"):
+                world.align(self.__class__._mixed, pool, max_evalue=None, task_cells=1 << 12)
+            self.assertLessEqual(len(started), 4)                       # the window: two tasks per worker
+            self.assertEqual(threading.active_count(), before)
+            self.assertNotIn(ca._DROP_SKIP_WARNING, logging.getLogger(swkern.__name__).filters)
+            got, _ = world.align(self.__class__._mixed, pool, max_evalue=None, task_cells=1 << 12)
+        self.assertEqual(_signature(ref), _signature(got))
 
-    def test_a_worker_that_dies_stops_a_session(self):
-        """The aligner's session (one task at a time, completion order) raises WorkerPoolError for a killed worker
-        too, and leaves no task behind."""
-        world = self.f1_world()
-        init = self._init(world)
+    def test_every_thread_has_buffers_of_its_own(self):
+        """Tasks that run at the same time never share a kernel workspace, and share everything else."""
+        init, barrier, states = self._init(self.f1_world()), threading.Barrier(3), []
+
+        def together(task, st):
+            states.append(st)
+            barrier.wait(60)
+        with ca.CodeAlignmentPool(3) as pool:
+            with ca._Session(pool, init) as session:
+                for k in range(3):
+                    session.submit(together, None, k)
+                while not session.idle:
+                    session.next()
+            self.assertEqual(len({id(st.workspace) for st in states}), 3)
+            for name in ("kernel", "panel_codes", "codes", "queries"):
+                self.assertEqual(len({id(getattr(st, name)) for st in states}), 1, name)
+            for st in states:
+                self.assertIn(st, pool._idle)                           # kept for the next call
+        self.assertEqual(pool._idle, [])
+
+    def test_closing_the_pool_during_a_call_does_not_affect_the_call(self):
+        """The call goes on with its own buffers, and does not make new ones for every later task."""
+        world, round1, made = self.f1_world(), ca._round1_task, []
+        ref, _ = world.align(self.__class__._mixed, None, max_evalue=None)
+        another = ca._WorkerState.for_another_worker
+
+        def counted(st):
+            made.append(another(st))
+            return made[-1]
         with ca.CodeAlignmentPool(2) as pool:
-            with _deadline(60), self.assertRaises(ca.WorkerPoolError):
-                with pool.session(init, 10 ** 9, 10) as session:
-                    self.assertFalse(session.in_process)
-                    self.assertEqual(session.window, 4)
-                    for k in range(3):
-                        session.submit(signal.raise_signal, int(signal.SIGKILL), ("kill", k))
-                    while not session.idle:
-                        session.next()
-            self.assertEqual((pool.workers, pool._pool), (0, None))
+            def closes(task, st):
+                pool.close()
+                return round1(task, st)
+            with mock.patch.object(ca, "_round1_task", closes), \
+                    mock.patch.object(ca._WorkerState, "for_another_worker", counted):
+                got, stats = world.align(self.__class__._mixed, pool, max_evalue=None, task_cells=1 << 12)
+            self.assertEqual(pool._idle, [])
+        self.assertEqual(_signature(ref), _signature(got))
+        self.assertGreater(stats["round1_tasks"] + stats["round2_tasks"], 6)
+        self.assertLessEqual(len(made), 2)
 
-    def test_a_script_without_a_main_guard_fails_instead_of_hanging(self):
-        """Spawn workers re-import the main script: without an ``if __name__ == "__main__":`` guard they cannot
-        start. The run fails with WorkerPoolError (a multiprocessing.Pool respawned them forever); with the guard the
-        same script runs."""
-        body = """
-            from foldmatch.search import code_alignment as ca
-            init = ca._WorkerInit(isa="x", spec=None, codes=("", 0, 8), queries=("", 0, 64), block_floats=1,
-                                  max_pair_cells=1)
-            {guard}
-                with ca.CodeAlignmentPool(2) as pool:
-                    print("RESULTS", sorted(pool.run(abs, [-1, -2, -3], init)))
-            """
-        with tempfile.TemporaryDirectory() as d:
-            rc, out = _run_script(body.format(guard="if True:"), Path(d))
-            self.assertIsNotNone(rc, f"the script without a main guard hung:\n{out[-2000:]}")
-            self.assertNotEqual(rc, 0, out[-2000:])
-            self.assertIn("WorkerPoolError", out)
-            self.assertIn("if __name__ == \"__main__\":", out)
-            rc, out = _run_script(body.format(guard="if __name__ == '__main__':"), Path(d))
-            self.assertEqual(rc, 0, out[-2000:])
-            self.assertIn("RESULTS [1, 2, 3]", out)
-
-    def test_a_worker_killed_while_answering_stops_the_run(self):
-        """A worker killed (SIGKILL) once its answer, larger than a pipe holds, is partly written raises
-        WorkerPoolError, in a session and in run(), instead of a wait for the rest of the answer that never ends; no
-        worker is left behind. The script is killed if it hangs."""
-        with tempfile.TemporaryDirectory() as d:
-            rc, out = _run_script(_FAULT_FUNCTIONS + textwrap.dedent("""
-                if __name__ == "__main__":
-                    import multiprocessing, time
-                    from foldmatch.search import code_alignment as ca
-                    with ca.CodeAlignmentPool(2) as pool:
-                        for how in ("session", "run"):
-                            t0 = time.monotonic()
-                            try:
-                                if how == "session":
-                                    with pool.session(INIT, 10 ** 12, 10) as session:
-                                        for task in (0.01, "die", 0.01, 0.01):
-                                            session.submit(dies_while_answering, task, task)
-                                        while not session.idle:
-                                            session.next()
-                                else:
-                                    list(pool.run(dies_while_answering, [0.01, "die", 0.01, 0.01], INIT))
-                            except ca.WorkerPoolError as e:
-                                print("LOST", how, round(time.monotonic() - t0), "LEFT",
-                                      len(multiprocessing.active_children()), "STOPPED", pool.workers, e)
-                        print("STARTS", pool.starts)
-                """), Path(d), timeout=90)
-        self.assertIsNotNone(rc, f"the run waited for ever for a half-written answer:\n{out[-3000:]}")
-        self.assertEqual(rc, 0, out[-3000:])
-        for how in ("session", "run"):
-            line = next((x for x in out.splitlines() if x.startswith(f"LOST {how} ")), None)
-            self.assertIsNotNone(line, out[-3000:])
-            seconds, left, stopped = int(line.split()[2]), int(line.split()[4]), int(line.split()[6])
-            self.assertLess(seconds, 20, line)
-            self.assertEqual((left, stopped), (0, 0), line)
-            self.assertIn("killed by SIGKILL", line)
-        self.assertIn("STARTS 2", out)                 # the run started a new pool after the session lost its own
-
-    def test_a_session_left_waiting_by_close_does_not_close_the_next_pool(self):
-        """A session waiting when its pool is closed gets WorkerPoolError, and that does not close the pool that a
-        later session started (it was closed too, and that session failed)."""
+    def test_tasks_run_in_the_calling_thread_when_an_executor_refuses_them(self):
+        """As after the end of the main thread, when other threads go on."""
         world = self.f1_world()
-        init = self._init(world)
-        with ca.CodeAlignmentPool(2) as pool, _deadline(60):
-            old = pool.session(init, 10 ** 9, 10)
-            self.assertFalse(old.in_process)
-            old.submit(time.sleep, 3, "slow")
-            pool.close()
-            new = pool.session(init, 10 ** 9, 10)
-            with self.assertRaisesRegex(ca.WorkerPoolError, "closed before this task was answered"):
-                old.next()
-            new.submit(abs, -1, "next")
-            self.assertEqual(new.next(), ("next", 1))
-            self.assertEqual(pool.starts, 2)
+        ref, _ = world.align(self.__class__._mixed, None, max_evalue=None)
+        with mock.patch.object(ThreadPoolExecutor, "submit", side_effect=RuntimeError("cannot schedule new futures")), \
+                ca.CodeAlignmentPool(2) as pool:
+            got, _ = world.align(self.__class__._mixed, pool, max_evalue=None, task_cells=1 << 12)
+        self.assertEqual(_signature(ref), _signature(got))
 
-    def test_ctrl_c_while_a_worker_starts_stops_the_pool(self):
-        """A KeyboardInterrupt in a worker's setup ends the worker (WorkerPoolError, and the next batch starts a new
-        pool): kept as the setup's error, it was the answer of every later task of the pool."""
-        with tempfile.TemporaryDirectory() as d:
-            rc, out = _run_script(_FAULT_FUNCTIONS + textwrap.dedent("""
-                def interrupted(isa):
-                    raise KeyboardInterrupt
-                ca.swkern.load = interrupted                   # in the workers too: they import this script
-
-                def needs_the_setup(task):
-                    ca._state()
-                    return task
-
-                if __name__ == "__main__":
-                    with ca.CodeAlignmentPool(2) as pool:
-                        for _ in range(2):
-                            try:
-                                list(pool.run(needs_the_setup, [1, 2, 3], INIT))
-                            except BaseException as e:
-                                print("RAISED", type(e).__name__, flush=True)
-                        print("STARTS", pool.starts)
-                """), Path(d), timeout=90)
-        self.assertIsNotNone(rc, out[-3000:])
-        self.assertEqual(rc, 0, out[-3000:])
-        self.assertEqual([x for x in out.splitlines() if x.startswith(("RAISED", "STARTS"))],
-                         ["RAISED WorkerPoolError", "RAISED WorkerPoolError", "STARTS 2"], out[-3000:])
-
-    def test_the_workers_end_with_a_killed_parent(self):
-        """When the process that holds the pool is killed (SIGKILL: no clean-up runs), its workers end too: an idle
-        one at once, one in a task within about a second."""
-        with tempfile.TemporaryDirectory() as d:
-            script = Path(d) / "script.py"
-            script.write_text(_FAULT_FUNCTIONS + textwrap.dedent("""
-                if __name__ == "__main__":
-                    import multiprocessing, os, signal, time
-                    from foldmatch.search import code_alignment as ca
-                    pool = ca.CodeAlignmentPool(2)
-                    with pool.session(INIT, 10 ** 12, 10) as session:          # both workers started, now idle
-                        for k in range(4):
-                            session.submit(dies_while_answering, 0.2, k)
-                        while not session.idle:
-                            session.next()
-                    session = pool.session(INIT, 10 ** 12, 10)
-                    session.submit(dies_while_answering, 60.0, "busy")          # one busy, one idle
-                    time.sleep(1.0)
-                    print(*[p.pid for p in multiprocessing.active_children()], flush=True)
-                    os.kill(os.getpid(), signal.SIGKILL)
-                """))
-            src = str(Path(foldmatch.__file__).resolve().parents[1])
-            env = dict(os.environ, PYTHONPATH=os.pathsep.join(p for p in (src, os.environ.get("PYTHONPATH")) if p))
-            # a session of its own, which is killed if the script hangs before it prints the pids
-            proc = subprocess.Popen([sys.executable, str(script)], cwd=d, env=env, stdout=subprocess.PIPE, text=True,
-                                    start_new_session=True)
-            hang = threading.Timer(90, os.killpg, (proc.pid, signal.SIGKILL))
-            hang.start()
-            try:
-                pids = [int(pid) for pid in proc.stdout.readline().split()]
-            finally:
-                proc.stdout.close()
-                try:
-                    proc.wait(60)
-                except subprocess.TimeoutExpired:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                    proc.wait()
-                    raise
-                finally:
-                    hang.cancel()
-            self.addCleanup(lambda: [os.kill(pid, signal.SIGKILL) for pid in pids if _alive(pid)])
-            self.assertEqual(proc.returncode, -signal.SIGKILL)
-            self.assertEqual(len(pids), 2)
-            start = time.monotonic()
-            while any(map(_alive, pids)) and time.monotonic() < start + 20:
-                time.sleep(0.05)
-            self.assertEqual([pid for pid in pids if _alive(pid)], [], "workers outlived their parent")
+    def test_several_threads_on_one_pool(self):
+        """Calls at the same time, of two databases, on one pool of two workers each."""
+        f1 = _f1()
+        worlds = (self.f1_world(), World(self.tmp, [(p["tid"], p["tseq"], p["codes"]) for p in reversed(f1)],
+                                         [(p["qid"], p["qseq"], p["q16"]) for p in f1], name="f1_turned"))
+        pres = [_f1_mixed(range(k, k + 4), per_query=6) for k in range(0, 24, 4)]
+        want = [_signature(worlds[0].align(pre, None, max_evalue=None)[0]) for pre in pres]
+        with ca.CodeAlignmentPool(2) as pool, ThreadPoolExecutor(len(pres)) as ex:
+            for _ in range(3):
+                calls = [ex.submit(worlds[k % 2].align, pre, pool, max_evalue=None, task_cells=1 << 12)
+                         for k, pre in enumerate(pres)]
+                self.assertEqual([_signature(call.result(timeout=120)[0]) for call in calls], want)
 
     def test_oversize_pairs_are_reported_once_with_a_pool(self):
-        """swkern warns once per process about pairs above max_pair_cells; in pool workers that bypassed the
-        parent's logging (logging.lastResort), once per worker. Workers drop it and the parent warns once."""
+        """swkern warns once per process about pairs above max_pair_cells; Stage 2 drops that warning and logs one of
+        its own, with the run's count."""
         source = """
             import logging, sys, tempfile
             from pathlib import Path
@@ -1603,36 +1406,6 @@ class PoolAndWorkerTest(_WorldCase):
         self.assertTrue(lines[0].startswith(f"PARENT foldmatch.search.code_alignment WARNING: esm-codes Stage 2: "
                                             f"{skipped} candidate pair(s) skipped"), lines[0])
 
-    def test_single_task_batches_stay_out_of_process_without_threadpoolctl(self):
-        """A pool asked for workers runs a one-task batch in-process only when BLAS can be limited to one thread
-        there; without threadpoolctl it starts one worker instead (same bits as any other batch)."""
-        world = self.f1_world()
-        pre = {_f1()[0]["qid"]: ([_f1()[1]["tid"]], [0.5])}
-        with ca.CodeAlignmentPool(4) as pool:
-            ref, st = world.align(pre, pool, max_evalue=None, panel_policy="never")
-            self.assertEqual(st["round1_tasks"], 1)
-            self.assertEqual(pool.starts, 0 if ca._blas_limit_available() else 1)
-        with mock.patch.object(ca, "_blas_limit_available", return_value=False), ca.CodeAlignmentPool(4) as pool:
-            got, st = world.align(pre, pool, max_evalue=None, panel_policy="never")
-            self.assertEqual((pool.starts, pool.processes, st["workers"]), (1, 1, 1))
-            self.assertEqual(pool.workers, 4)                  # the pool's size; one task started one worker
-        self.assertEqual(_signature(ref), _signature(got))
-
-    def test_a_small_first_batch_does_not_cap_the_pool(self):
-        """N workers: a first batch of 2 tasks starts 2 processes, a later batch of many tasks the rest of the N,
-        in the same pool (P7.1 found a warm-up call capping a persistent pool at its first batch's tasks)."""
-        world = self.f1_world()
-        f1 = _f1()
-        small = {f1[0]["qid"]: ([f1[1]["tid"], f1[2]["tid"]], [0.5, 0.4])}
-        with ca.CodeAlignmentPool(3) as pool:
-            _, st = world.align(small, pool, max_evalue=None, panel_policy="never", task_cells=1)
-            self.assertEqual((st["round1_tasks"], pool.starts, pool.workers, pool.processes), (2, 1, 3, 2))
-            got, st = world.align(self.__class__._mixed, pool, max_evalue=None, panel_policy="never",
-                                  task_cells=1 << 14)
-            self.assertEqual((pool.starts, pool.workers, pool.processes, st["workers"]), (1, 3, 3, 3))
-        ref, _ = world.align(self.__class__._mixed, None, max_evalue=None, panel_policy="never")
-        self.assertEqual(_signature(ref), _signature(got))
-
     def test_the_default_budget_is_one_worker_per_physical_core(self):
         """SMT siblings count once (a 2-socket EPYC 7763 node: 256 CPUs, 128 cores); without a readable topology every
         CPU counts."""
@@ -1649,97 +1422,8 @@ class PoolAndWorkerTest(_WorldCase):
         self.assertEqual(ca._physical_cpus(range(6), unreadable), 6)
         self.assertGreaterEqual(ca._physical_cpus(), 1)
         with mock.patch.object(ca, "_physical_cpus", return_value=7), mock.patch.object(ca, "_expand_cpu_affinity"):
-            self.assertEqual(ca.CodeAlignmentPool().requested_workers(), 7)
-            self.assertEqual(ca.CodeAlignmentPool(12).requested_workers(), 12)
-
-    def test_the_default_pool_starts_workers_by_the_work(self):
-        """num_workers=None: one worker per min_worker_cells cells of the batch (at most the budget); a batch with
-        less work runs in-process; a later, larger batch restarts the pool with more workers; the bits stay the
-        same."""
-        self.assertEqual(ca.CodeAlignmentPool(0).plan_workers(10 ** 12), 1)
-        self.assertEqual(ca.CodeAlignmentPool(5).plan_workers(1), 5)
-        p = ca.CodeAlignmentPool(None, min_worker_cells=100)
-        budget = p.requested_workers()
-        self.assertEqual(p.plan_workers(0), 1)
-        self.assertEqual(p.plan_workers(100), 1)
-        self.assertEqual(p.plan_workers(101), min(budget, 2))
-        self.assertEqual(p.plan_workers(10 ** 9), budget)
-        with self.assertRaises(ValueError):
-            ca.CodeAlignmentPool(None, min_worker_cells=0)
-        world = self.f1_world()
-        f1 = _f1()
-        one = {f1[0]["qid"]: ([f1[1]["tid"]], [0.5])}
-        cells = len(f1[0]["q16"]) * len(f1[1]["codes"])
-        mixed = self.__class__._mixed
-        mixed_cells = sum(len(next(x for x in f1 if x["qid"] == q)["q16"])
-                          * sum(len(next(x for x in f1 if x["tid"] == t)["codes"]) for t in tids)
-                          for q, (tids, _) in mixed.items())
-        ref, _ = world.align(mixed, None, max_evalue=None, panel_policy="never")
-        if not ca._blas_limit_available():
-            self.skipTest("in-process batches need threadpoolctl")
-        with ca.CodeAlignmentPool(None, min_worker_cells=cells) as pool:
-            _, st = world.align(one, pool, max_evalue=None, panel_policy="never")
-            self.assertEqual((pool.starts, st["workers"]), (0, 0))              # one worker's share: in-process
-            pool.min_worker_cells = -(-mixed_cells // 2)
-            want = min(budget, 2)
-            got, st = world.align(mixed, pool, max_evalue=None, panel_policy="never", task_cells=1 << 14)
-            self.assertEqual((pool.starts, pool.workers), (1 if want > 1 else 0, want if want > 1 else 0))
-            if budget >= 3:
-                pool.min_worker_cells = -(-mixed_cells // 3)
-                again, st = world.align(mixed, pool, max_evalue=None, panel_policy="never", task_cells=1 << 14)
-                self.assertEqual((pool.starts, pool.workers), (2, 3))           # grown: restarted with more
-                self.assertEqual(_signature(ref), _signature(again))
-        self.assertEqual(_signature(ref), _signature(got))
-
-    def test_a_later_batch_grows_the_pool_within_one_call(self):
-        """num_workers=None, one call (as fm-search makes): a first batch below one worker's share runs in-process,
-        and a later batch with more work moves the call to a pool; a pool planned for 2 workers grows (by restart,
-        at least doubling) for a later batch that plans more. The bits stay those of an in-process run (review of
-        P7.2e: the first batch used to decide for the whole call)."""
-        if not ca._blas_limit_available():
-            self.skipTest("in-process batches need threadpoolctl")
-        world = self.f1_world()
-        f1 = _f1()
-
-        def cells(pre):
-            return sum(len(next(x for x in f1 if x["qid"] == q)["q16"])
-                       * sum(len(next(x for x in f1 if x["tid"] == t)["codes"]) for t in tids)
-                       for q, (tids, _) in pre.items())
-
-        tiny = {f1[0]["qid"]: ([min(f1, key=lambda x: len(x["codes"]))["tid"]], [0.9])}
-        later = _f1_mixed(range(1, 13), per_query=6)               # memmap order: f1[0] first, then these
-        per_batch = max(cells({q: v}) for q, v in later.items())
-        mwc = max(cells(tiny), -(-per_batch // 2))                  # the tiny batch: one share; later ones: 2
-        ref, _ = world.align({**tiny, **later}, None, max_evalue=None, panel_policy="never")
-        with ca.CodeAlignmentPool(None, min_worker_cells=mwc) as pool:
-            budget = pool.requested_workers()
-            got, st = world.align({**tiny, **later}, pool, max_evalue=None, panel_policy="never", query_batch=1,
-                                  task_cells=1 << 14)
-            self.assertEqual(st["batches"], 13)
-            want = min(budget, 2)
-            if want > 1:
-                self.assertEqual((pool.starts, pool.workers), (1, want))
-                self.assertGreaterEqual(st["workers"], 1)
-            else:
-                self.assertEqual((pool.starts, st["workers"]), (0, 0))
-        self.assertEqual(_signature(ref), _signature(got))
-        if budget < 4:
-            return
-        # a pool planned for 2 workers, then batches that plan more: restarts, each at least doubling the pool
-        small = _f1_mixed([1], per_query=2)
-        big = _f1_mixed(range(2, 14), per_query=12)
-        mwc = -(-cells(small) // 2)                                 # the small first batch plans 2 workers
-        plans = [ca.CodeAlignmentPool(None, min_worker_cells=mwc).plan_workers(cells({q: v})) for q, v in big.items()]
-        with ca.CodeAlignmentPool(None, min_worker_cells=mwc) as pool:
-            got, st = world.align({**small, **big}, pool, max_evalue=None, panel_policy="never", query_batch=1,
-                                  task_cells=1 << 14)
-            self.assertLessEqual(pool.workers, budget)
-            if max(plans) > 2:
-                self.assertGreaterEqual(pool.starts, 2)
-                self.assertGreaterEqual(pool.workers, min(budget, max(max(plans), 4)))
-                self.assertLessEqual(pool.starts, 1 + math.ceil(math.log2(budget)))
-        ref, _ = world.align({**small, **big}, None, max_evalue=None, panel_policy="never")
-        self.assertEqual(_signature(ref), _signature(got))
+            self.assertEqual(ca.CodeAlignmentPool().workers(), 7)
+            self.assertEqual(ca.CodeAlignmentPool(12).workers(), 12)
 
     def test_a_worker_releases_its_buffers_after_a_long_pair(self):
         """After a task whose kernel buffers grew past WORKSPACE_KEEP_BYTES the worker drops them: here, with the bound
@@ -1775,12 +1459,11 @@ class PoolAndWorkerTest(_WorldCase):
         world.align(_f1_own_target(), pool, max_evalue=None, panel_policy="never")
         kept = list(pool._idle)
         self.assertEqual(len(kept), 1)                  # kept between calls of a persistent pool, and used again
-        with mock.patch.object(ca, "_load_state", side_effect=AssertionError("the state was loaded again")):
+        with mock.patch.object(ca, "_WorkerState", side_effect=AssertionError("the state was loaded again")):
             world.align(_f1_own_target(), pool, max_evalue=None, panel_policy="never")
         self.assertIs(pool._idle[0], kept[0])
         pool.close()
         self.assertEqual(pool._idle, [])
-        self.assertIsNone(ca._STATE)                    # this process is no worker
 
     def test_in_process_calls_of_several_threads_at_once(self):
         """A second thread's whole in-process call (and the close of its pool) runs in the middle of the first one's,

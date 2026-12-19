@@ -223,38 +223,13 @@ class EquivalenceTest(_WorldCase):
             with self.subTest(system=type(system).__name__):
                 self._check(pre, {}, dict(max_evalue=None, output_needs=ALL_FIELDS, scoring_system=system), ref=ref)
 
-    def test_a_worker_pool_run_gives_the_same_bits(self):
-        """fm-search with a spawn pool of 2 workers (BLAS at one thread by the environment) against the API
-        in-process. Where threadpoolctl cannot limit this BLAS (Apple Accelerate), the comparison runs in a
-        subprocess started with *_NUM_THREADS=1, so the in-process API has the workers' BLAS regime."""
-        if ca._blas_controllable():
-            pre, kw = self.workload_a["prefilter"], dict(max_evalue=10.0)
-            with ca.CodeAlignmentPool(2) as pool:
-                ref, stats = self.f1_world().align(pre, pool, task_cells=1 << 14, **kw)
-            self.assertEqual(stats["workers"], 2)
-            self._check(pre, {}, dict(kw, output_needs=ALL_FIELDS), ref=ref)
-            return
-        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, dict.fromkeys(ca._BLAS_THREAD_VARS, "1")):
-            code, out = _run_script("""
-                import sys
-                from pathlib import Path
-                from foldmatch.search import code_alignment as ca
-                import test_code_alignment as T
-                import test_code_pairs as P
-
-                if __name__ == "__main__":
-                    world = T.World(Path("."), [(p["tid"], p["tseq"], p["codes"]) for p in T._f1()],
-                                    [(p["qid"], p["qseq"], p["q16"]) for p in T._f1()], name="f1")
-                    pre = T._f1_mixed([4, 7, 9, 48, 10], per_query=12)
-                    with ca.CodeAlignmentPool(2) as pool:
-                        ref, stats = world.align(pre, pool, task_cells=1 << 14, max_evalue=10.0)
-                    assert stats["workers"] == 2, stats["workers"]
-                    got, _ = P._api_results(pre, max_evalue=10.0, output_needs=T.ALL_FIELDS)
-                    assert T._signature(ref) == T._signature(got), "pool and API differ"
-                    print("SAME", sum(len(h) for h in ref.values()))
-            """, Path(d), timeout=300)
-        self.assertEqual(code, 0, out)
-        self.assertIn("SAME", out)
+    def test_a_run_on_several_threads_gives_the_same_bits(self):
+        """fm-search with 2 workers against the API."""
+        pre, kw = self.workload_a["prefilter"], dict(max_evalue=10.0)
+        with ca.CodeAlignmentPool(2) as pool:
+            ref, stats = self.f1_world().align(pre, pool, task_cells=1 << 14, **kw)
+        self.assertEqual(stats["workers"], 2)
+        self._check(pre, {}, dict(kw, output_needs=ALL_FIELDS), ref=ref)
 
 
 # =====================================================================================================================
@@ -1089,7 +1064,7 @@ class ThreadTest(unittest.TestCase):
         qid = _f1()[4]["qid"]
         tids = _f1_mixed([4], per_query=4)[qid][0]
         session = ca._Session.__new__(ca._Session)                 # fm-search's in-process session, its enter/exit
-        session.in_process, session._exit, session._workers = True, None, None
+        session.in_process, session._idle, session._state = True, [], None
         with mock.patch.object(ca, "_limit_blas_threads", lambda: _FakeBlasLimiter(get, put)), \
                 mock.patch.object(ca, "_openmp_thread_counts", return_value=[]), \
                 mock.patch.object(ca, "_api_score", paused), ThreadPoolExecutor(1) as ex:
@@ -1167,7 +1142,7 @@ class PublicNamesTest(unittest.TestCase):
             self.assertTrue(hasattr(ca, name), name)
         for name in ("CodeQuery", "CodeTarget", "Provenance", "PanelQ90", "AlignedResidues", "QueryCodeAlignment",
                      "align_query_codes", "panel_q90", "align_candidates_esm_codes", "CodeAlignmentPool",
-                     "OutputNeeds", "plan_chunks", "WorkerPoolError"):
+                     "OutputNeeds", "plan_chunks"):
             self.assertIn(name, ca.__all__)
 
     @pytest.mark.usefixtures("fmsw_libs")

@@ -408,7 +408,7 @@ def test_wheel_selftest_in_clean_venv(wheels, tmp_path):
         assert report["fmswi"]["golden_sha256"] == FMSWI_GOLDEN
         assert report["production_identical"] == 1000
         kernel = report["kernel"]
-        assert kernel["abi"] == 2 and kernel["source_sha256"] == TREE_SHA == out["source_sha256"]
+        assert kernel["abi"] == 3 and kernel["source_sha256"] == TREE_SHA == out["source_sha256"]
         assert Path(kernel["path"]).resolve().is_relative_to(py.parent.parent.resolve())
         assert "fmstruct_error" not in out, out.get("fmstruct_error")
         assert out["fmstruct"]["source_sha256"] == TREE_FMSTRUCT_SHA

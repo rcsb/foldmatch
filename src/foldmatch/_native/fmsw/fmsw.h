@@ -1,7 +1,7 @@
 /*
  * fmsw.h -- FoldMatch native Smith-Waterman kernel for the ESM3 residue-code Stage-2 scoring (system esm-codes-v1).
  *
- * ABI 2, DP id "fmsw/1". Normative method: docs/esm-codes-method.md (S5 query prep, S6 similarity, S7 rowcol z,
+ * ABI 3, DP id "fmsw/1". Normative method: docs/esm-codes-method.md (S5 query prep, S6 similarity, S7 rowcol z,
  * S8 Smith-Waterman setting D, S9 forward / reversed-view scores, S16 tolerance contract).
  *
  * ------------------------------------------------------------------------------------------------------------------
@@ -100,7 +100,7 @@ extern "C" {
 
 #define FMSW_API __attribute__((visibility("default")))
 
-#define FMSW_ABI_VERSION 2
+#define FMSW_ABI_VERSION 3
 #define FMSW_DP_ID "fmsw/1"
 
 #define FMSW_OK 0
@@ -156,6 +156,23 @@ FMSW_API int fmsw_align(const float *sim, int n, const int64_t *pair_off, const 
                         size_t path_cap, int64_t *path_off, float *ws, size_t ws_len, uint8_t *flags,
                         size_t flags_len);
 
+
+/* The pairs of a whole task in one call: for each of the B blocks in order, pairs blocks[2 b] .. blocks[2 b + 1] - 1,
+   fmsw_sim_fill into sim (each pair at its pair_off, which counts from its block's start), then fmsw_score_fwd_rev /
+   fmsw_align on them, so the results are theirs bit for bit. starts, m, pair_off, s_fwd, s_rev, scores, ends and counts
+   are indexed by pair; the pairs of no block are not touched. A caller that holds a lock between calls (Python's GIL)
+   takes it once per task and not twice per block. The paths follow one another in path_buf, counts[k] entries for pair
+   k; path_off: int64 workspace of the largest block's pairs + 1. Without traceback_on, flags, path_buf, path_off and
+   counts may be NULL. Stops at the first status that is not 0 and returns it. */
+FMSW_API int fmsw_score_blocks(const float *tab, int n, const uint8_t *codes, int64_t rows, const int64_t *starts,
+                               const int32_t *m, const int64_t *pair_off, const int64_t *blocks, int B, float offset,
+                               float go, float ge, float *sim, int32_t *ows, size_t ows_len, float *ws, size_t ws_len,
+                               float *s_fwd, float *s_rev);
+FMSW_API int fmsw_align_blocks(const float *tab, int n, const uint8_t *codes, int64_t rows, const int64_t *starts,
+                               const int32_t *m, const int64_t *pair_off, const int64_t *blocks, int B, float offset,
+                               float go, float ge, int traceback_on, float *sim, int32_t *ows, size_t ows_len,
+                               float *ws, size_t ws_len, uint8_t *flags, size_t flags_len, float *scores, int32_t *ends,
+                               int32_t *path_buf, size_t path_cap, int64_t *path_off, int64_t *counts);
 FMSW_API size_t fmsw_ws_floats(int n, int64_t mmax);
 FMSW_API size_t fmsw_flag_bytes(int n, int64_t mmax);
 

@@ -1,5 +1,5 @@
 /*
- * fmsw.c -- FoldMatch native Smith-Waterman kernel (ABI 2, DP id fmsw/1). API, semantics and build: fmsw.h.
+ * fmsw.c -- FoldMatch native Smith-Waterman kernel (ABI 3, DP id fmsw/1). API, semantics and build: fmsw.h.
  *
  * Provenance. Derived from the research kernel embcomp/throughput/build/swkern.c (md5 438d5a9811153f61e66cee845f1ed037)
  * and its R = 2 driver embcomp/evalue/score/swmulti.c (md5 b12fbc2c03638659440b12282a4d8670), through the P0.4 spike
@@ -899,6 +899,58 @@ FMSW_API int fmsw_align(const float *sim, int n, const int64_t *pair_off, const 
         ends[2 * k] = bi; ends[2 * k + 1] = bj;
         po += plen;
         if (path_off) path_off[k + 1] = po;
+    }
+    return FMSW_OK;
+}
+
+/* Block b's pairs: *k0 the first, *K how many; status 2 for a range that is none. */
+static int block_pairs(const int64_t *blocks, int b, int64_t *k0, int *K)
+{
+    const int64_t count = blocks[2 * b + 1] - blocks[2 * b];
+    if (blocks[2 * b] < 0 || count < 0 || count > INT32_MAX) return FMSW_ERR_ARGS;
+    *k0 = blocks[2 * b];
+    *K = (int)count;
+    return FMSW_OK;
+}
+
+FMSW_API int fmsw_score_blocks(const float *tab, int n, const uint8_t *codes, int64_t rows, const int64_t *starts,
+                               const int32_t *m, const int64_t *pair_off, const int64_t *blocks, int B, float offset,
+                               float go, float ge, float *sim, int32_t *ows, size_t ows_len, float *ws, size_t ws_len,
+                               float *s_fwd, float *s_rev)
+{
+    if (B < 0 || (B > 0 && (!starts || !m || !pair_off || !blocks || !s_fwd || !s_rev))) return FMSW_ERR_ARGS;
+    for (int b = 0; b < B; b++) {
+        int64_t k0;
+        int K, st = block_pairs(blocks, b, &k0, &K);
+        if (!st) st = fmsw_sim_fill(tab, n, codes, rows, starts + k0, m + k0, K, sim, pair_off + k0, ows, ows_len);
+        if (!st) st = fmsw_score_fwd_rev(sim, n, pair_off + k0, m + k0, K, offset, go, ge, s_fwd + k0, s_rev + k0, ws,
+                                         ws_len);
+        if (st) return st;
+    }
+    return FMSW_OK;
+}
+
+FMSW_API int fmsw_align_blocks(const float *tab, int n, const uint8_t *codes, int64_t rows, const int64_t *starts,
+                               const int32_t *m, const int64_t *pair_off, const int64_t *blocks, int B, float offset,
+                               float go, float ge, int traceback_on, float *sim, int32_t *ows, size_t ows_len,
+                               float *ws, size_t ws_len, uint8_t *flags, size_t flags_len, float *scores, int32_t *ends,
+                               int32_t *path_buf, size_t path_cap, int64_t *path_off, int64_t *counts)
+{
+    if (B < 0 || (B > 0 && (!starts || !m || !pair_off || !blocks || !scores || !ends))) return FMSW_ERR_ARGS;
+    if (B > 0 && traceback_on && (!path_buf || !path_off || !counts)) return FMSW_ERR_ARGS;
+    size_t used = 0;                                            /* path entries written so far */
+    for (int b = 0; b < B; b++) {
+        int64_t k0;
+        int K, st = block_pairs(blocks, b, &k0, &K);
+        if (!st) st = fmsw_sim_fill(tab, n, codes, rows, starts + k0, m + k0, K, sim, pair_off + k0, ows, ows_len);
+        if (!st) st = fmsw_align(sim, n, pair_off + k0, m + k0, K, offset, go, ge, traceback_on, scores + k0,
+                                 ends + 2 * k0, traceback_on ? path_buf + 2 * used : NULL, path_cap - used,
+                                 traceback_on ? path_off : NULL, ws, ws_len, flags, flags_len);
+        if (st) return st;
+        if (traceback_on) {
+            for (int k = 0; k < K; k++) counts[k0 + k] = path_off[k + 1] - path_off[k];
+            used += (size_t)path_off[K];
+        }
     }
     return FMSW_OK;
 }

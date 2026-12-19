@@ -248,8 +248,7 @@ class OptionTest(unittest.TestCase):
         """The esm-codes pool default (P7.2d, P7.2j) is not the BLOSUM62 one; query db is BLOSUM62 only."""
         text = " ".join(self._param(("query", "sequences"), "align_workers").help.split())
         self.assertIn("Default under --scoring blosum62: all CPUs on the node", text)
-        self.assertIn("under esm-codes: up to one worker per physical core", text)
-        self.assertIn("only as many as the work needs", text)
+        self.assertIn("under esm-codes: one per physical core", text)
         self.assertIn("Defaults to all CPUs", self._param(("query", "db"), "align_workers").help)
 
     def test_scoring_dependent_defaults_are_resolved_per_scoring(self):

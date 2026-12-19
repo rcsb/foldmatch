@@ -8,61 +8,41 @@ While the major version is `0`, breaking changes are released in a minor bump.
 
 ## [Unreleased]
 
+### Changed
+
+- **Stage 2 aligns on threads instead of worker processes** (BLOSUM62 and
+  esm-codes; `align_candidates`, `align_candidates_esm_codes`, and so
+  `fm-search query`). The native kernels run without Python's global lock, so
+  the threads align in parallel. Hits, values and their order are the same.
+  Small searches no longer wait for processes to start, and a script that
+  aligns no longer needs an `if __name__ == "__main__":` guard.
+  `--align-workers` and `num_workers` are now numbers of threads.
+  - `CodeAlignmentPool` no longer takes `start_method` and `min_worker_cells`,
+    and `WorkerPoolError` is gone: there is no worker process to lose. If the
+    process runs out of memory, the system now ends the whole process instead
+    of one worker.
+  - The BLOSUM62 Stage 2 applies the identity, coverage and E-value limits
+    before it builds the hits, so a search in which most candidates fail them
+    does less work.
+  - The esm-codes kernel aligns all pairs of a task in one call (kernel ABI 3).
+    In a source checkout, rebuild it: `python -m foldmatch._native.build`.
+  - After an error or Ctrl-C the alignments that are running finish first
+    (normally well under a second); the others are dropped.
+  - `stats["profile"]` (`FOLDMATCH_STAGE2_PROFILE=1`) has `schedule` in place
+    of `ipc` and `pool`, and no sizes of pickled tasks and results.
+
 ### Fixed
 
-- **A killed worker no longer leaves the BLOSUM62 Stage 2 waiting for ever**
-  (`foldmatch.search.alignment.align_candidates`, and so `fm-search query` with
-  BLOSUM62 scoring). When a worker process was killed, for lack of memory for
-  example, its alignments were lost but still waited for, and the call never
-  returned. It now raises `WorkerPoolError`, which says how the worker ended,
-  and the next call starts new workers. The workers are also stopped when they
-  inherit a signal handler that ignores SIGTERM, and when the calling process
-  is killed they end within about a second, also in the middle of a task and
-  when several threads align at once. An exception of the caller's own, such as
-  the `TimeoutError` of a SIGALRM handler, still reaches the caller as it is.
-  With too few open files for every worker, the run goes on with fewer and
-  leaves none open. Hits, their order, speed and memory are the same.
-  - `WorkerPoolError`, the error of the esm-codes Stage 2 in the same case, is
-    now defined in `foldmatch.search.workerpool`; importing it from
-    `foldmatch.search.code_alignment` works as before.
-- **A worker killed while it sends its answer no longer leaves the esm-codes
-  Stage 2 waiting for ever** (`CodeAlignmentPool`,
-  `align_candidates_esm_codes`, and so `fm-search query` with esm-codes
-  scoring). A worker killed in its task already raised `WorkerPoolError`, but
-  one killed once part of a large answer was written left the call waiting for
-  the rest. It now raises `WorkerPoolError` too, and the next batch starts new
-  workers. The workers of a process that is killed (a service that aligns, say)
-  no longer stay behind: an idle one ends at once, a busy one within about a
-  second. The pool now runs on `foldmatch.search.workerpool.WorkerPool` instead
-  of `concurrent.futures.ProcessPoolExecutor`; hits and their order are the
-  same, and runs with many small tasks are faster. `CodeAlignmentPool.close`
-  now stops the workers at once whether or not `terminate` is passed, and a
-  session still waiting for an answer then gets `WorkerPoolError`. A Ctrl-C
-  (`KeyboardInterrupt`) that reaches the workers while they start now stops
-  the pool with `WorkerPoolError`, and the next batch starts new workers;
-  before, every later batch of the pool raised `KeyboardInterrupt`. The
-  `WorkerPoolError` of a worker killed in its task now says how it ended (the
-  signal, or exit code); its cause is the end of the worker's pipe, if it
-  ended (`EOFError` or `ConnectionError`), no longer `BrokenProcessPool`.
-- **Forked alignment workers start while another thread loads what they need**
-  (`align_candidates` on Linux, in a threaded service). Workers forked while
-  another thread loaded the native kernel, or imported biotite for its first
-  alignment, inherited a lock that nobody would release and waited for it for
-  ever.
-- **Several threads can align in-process at once, each with its own options**
-  (`align_candidates` with `num_workers` 0 or 1, or with so few pairs that they
-  make one task). The options of a call were kept in module globals, so a call
-  with other gap costs, significance, output columns or composition bias in
-  another thread replaced them in the middle of it: wrong scores without an
-  error, or a `TypeError`. Calls from one thread were not affected; their hits,
-  order and speed are the same.
-- **Several threads can run the esm-codes Stage 2 in-process at once**
-  (`align_candidates_esm_codes` without a pool, or with a `CodeAlignmentPool`
-  of 0 or 1 workers or a small batch). The database, the queries and the
-  kernel's buffers of a call were kept in a module global, so two threads
-  replaced each other's, and the calls failed with `ValueError` or
-  `InternalError`, even with one pool each. Every call now has its own, which
-  its pool keeps for the next one. Hits, their order and speed are the same.
+- **Stage 2 no longer waits for ever for a killed worker.** When a worker
+  process was killed, for lack of memory for example, the BLOSUM62 Stage 2
+  never returned, and the esm-codes Stage 2 did not if the worker was sending
+  its answer. The workers of a killed process could also stay behind. There
+  are no worker processes any more.
+- **Several threads can align at once, each with its own options and
+  database** (`align_candidates`, `align_candidates_esm_codes`). What a call
+  needs was kept in module globals, so a call in another thread could replace
+  it in the middle: wrong scores without an error, or a `TypeError`,
+  `ValueError` or `InternalError`. Calls from one thread were not affected.
   `align_query_codes` was not affected.
 - **A process forked while another thread aligns can align too**
   (`align_query_codes`, `panel_q90` and the in-process esm-codes Stage 2 of
