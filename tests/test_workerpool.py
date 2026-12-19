@@ -10,6 +10,7 @@ import multiprocessing.popen_fork
 import os
 import queue
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -875,6 +876,65 @@ class WorkerPoolTest(unittest.TestCase):
                 pool.submit(_echo, 1, 1, queue.SimpleQueue())
             pool.submit(_echo, 2, 2, done)
             self.assertEqual(workerpool.answer(done.get(timeout=20)[2]), 2)
+
+    @unittest.skipUnless(os.name == "posix", "pairs of sockets")
+    def test_a_pipe_holds_more_than_the_system_gives_it(self):
+        """8 KiB on macOS, where large tasks and answers took three times as long."""
+        pool = self._pool(1)
+        done = queue.SimpleQueue()
+        pool.submit(_echo, 0, 0, done)
+        self._take(done, 1)
+        (conn,) = pool._pool._processes
+        with socket.socket(fileno=os.dup(conn.fileno())) as end:
+            for option in (socket.SO_SNDBUF, socket.SO_RCVBUF):
+                self.assertGreaterEqual(end.getsockopt(socket.SOL_SOCKET, option), workerpool._PIPE_BYTES)
+
+    @unittest.skipUnless(os.name == "posix", "pairs of sockets")
+    def test_a_pipe_that_cannot_hold_more(self):
+        """The system's refusal is no error of the run; a signal handler's exception is the caller's. No file stays
+        open either way."""
+        ours, theirs = multiprocessing.Pipe()
+        self.addCleanup(ours.close)
+        self.addCleanup(theirs.close)
+        files = _open_files()
+        for method in ("setsockopt", "__init__"):
+            for error in (OSError(errno.ENOBUFS, "no buffers"), TimeoutError("the caller's")):
+                with self.subTest(during=method, error=error):
+                    refuses = type("Refuses", (socket.socket,), {method: mock.Mock(side_effect=error)})
+                    expected = (self.assertRaisesRegex(TimeoutError, "the caller's")
+                                if isinstance(error, TimeoutError) else contextlib.nullcontext())
+                    with mock.patch.object(workerpool.socket, "socket", refuses), expected:
+                        workerpool._widen(ours)
+                    self.assertEqual(_open_files(), files)
+        ours.send(1)
+        self.assertEqual(theirs.recv(), 1)
+
+    def test_a_default_timeout_of_the_callers_sockets(self):
+        """socket.setdefaulttimeout() made the workers' ends non-blocking: no worker could wait for a task."""
+        self.addCleanup(socket.setdefaulttimeout, socket.getdefaulttimeout())
+        socket.setdefaulttimeout(30)
+        for method in METHODS:
+            with self.subTest(start_method=method):
+                self.assertEqual(sorted(run_tasks(_echo, range(4), workers=2, initializer=_nothing,
+                                                  context=multiprocessing.get_context(method))), [0, 1, 2, 3])
+        done = queue.SimpleQueue()
+        self._pool(1).submit(_echo, 1, 1, done)
+        self.assertEqual(self._take(done, 1), {1: 1})
+
+    def test_no_task_waits_behind_a_long_one(self):
+        """A warm pool handed each worker its next task in advance, also behind the longest one of a new batch, where
+        it waited while the other worker had nothing to do."""
+        pool = self._pool(2)
+        done = queue.SimpleQueue()
+        for k in range(20):                                # quick tasks: both workers get the next one in advance
+            pool.submit(_pid_after, 0.001, k, done)
+        self._take(done, 20)
+        time.sleep(0.3)                                    # the pool's thread has seen that there is nothing more
+        for k, seconds in enumerate((3, 0.2, 0.2, 0.2)):
+            pool.submit(_pid_after, seconds, k, done)
+        got = [next(iter(self._take(done, 1).items())) for _ in range(4)]
+        self.assertEqual([k for k, _ in got], [1, 2, 3, 0])
+        self.assertEqual(len({pid for _, pid in got[:3]}), 1)
 
     def test_cancel_needs_no_lock(self):
         """The cyclic GC can cancel (a suspended CodeAlignmentPool.run generator it closes) in the thread that holds

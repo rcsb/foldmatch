@@ -31,6 +31,7 @@ import pickle
 import queue
 import select
 import signal
+import socket
 import struct
 import threading
 import time
@@ -46,6 +47,15 @@ logger = logging.getLogger(__name__)
 #: Seconds between two checks of whether a worker that the parent waits for has ended, and of whether a worker's parent
 #: has.
 _CHECK_SECONDS = 1.0
+
+#: A :class:`WorkerPool` worker that answered its last task within these seconds, times the number of workers (which all
+#: wait for the same thread), gets its next one in advance. The time between two tasks matters only for tasks this
+#: short. That the current task is as short is a guess, wrong at most once when long tasks follow without a pause.
+_QUICK_SECONDS = 0.001
+
+#: The bytes that a worker's pipe holds before its writer has to wait. It is a pair of sockets, which hold 8 KiB on
+#: macOS (a one-way pipe 64 KiB): tasks and answers of megabytes took three times as long.
+_PIPE_BYTES = 1 << 18
 
 #: The errors of a system that has no room for another worker (open files, processes, memory): a run goes on with the
 #: workers it has. Any other error is the caller's, such as the TimeoutError (an OSError) of a signal handler.
@@ -241,6 +251,24 @@ def _end(workers: Iterable[_Worker]) -> None:
         raised = None                                     # else this frame and the exception would keep each other
 
 
+def _widen(conn) -> None:
+    """Let the pipe hold ``_PIPE_BYTES`` in each direction, if the system allows it."""
+    try:
+        fd = os.dup(conn.fileno())
+        try:
+            end = socket.socket(fileno=fd)
+        except BaseException:
+            os.close(fd)
+            raise
+        with end:
+            end.setblocking(True)                         # socket.setdefaulttimeout() makes it non-blocking, and conn
+            end.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, _PIPE_BYTES)
+            end.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, _PIPE_BYTES)
+    except OSError as exc:
+        if exc.errno not in _NO_ROOM | {errno.ENOBUFS}:   # a signal handler's TimeoutError, say
+            raise
+
+
 def _start(context, workers: dict, others: tuple, fn, initializer, initargs) -> None:
     """Start a worker and add it to ``workers`` (the parent's end of its pipe -> the worker); ``others``: the ends of
     other pipes that it must not hold. ``fn`` None: a worker of a :class:`WorkerPool` (:func:`_pool_work`)."""
@@ -248,6 +276,8 @@ def _start(context, workers: dict, others: tuple, fn, initializer, initargs) -> 
     process = None
     try:
         if os.name == "posix":
+            _widen(ours)
+            _widen(theirs)
             os.set_blocking(ours.fileno(), False)
         method = context.get_start_method()
         inherited = [*workers, *others, ours] if method == "fork" else []
@@ -478,6 +508,8 @@ class _Pool:
         self._joining = threading.RLock()                 # one closer at a time joins the thread
         self._processes = {}                              # the parent's end of its pipe -> the worker, every one
         self._busy = {}                                   # end of a ready worker -> deque of (done, tag) it holds
+        self._since = {}                                  # end of a ready worker -> when it began its current task
+        self._quick = set()                               # ends of the workers whose last answer came quickly
         self._queue: deque = deque()                      # (done, tag, fn, task) not sent yet
         self._cancelled: deque = deque()                  # the done whose tasks are to be dropped from the queue
         self._error: Optional[WorkerPoolError] = None
@@ -572,18 +604,23 @@ class _Pool:
                 if self._closed or self._error is not None or self._abandoned:
                     return
                 self._drop_cancelled()
-                # No worker holds a next task while others are still starting: the first ready would take the two
-                # longest tasks (the callers queue them longest first) while the others got the shorter ones.
+                # A next task waits for its worker also while another has nothing to do. The callers queue their longest
+                # tasks first, so it would wait longest behind the first ones: only a worker whose last answer came
+                # quickly gets it, and none while others are still starting.
                 depth = 1 if self._starting else self.depth
                 jobs = []
                 for level in range(depth):
                     for conn, held in self._busy.items():
                         if not self._queue:
                             break
-                        if len(held) == level:
+                        if len(held) == level and (level == 0 or conn in self._quick):
+                            if level == 0:
+                                self._since[conn] = time.monotonic()
                             done, tag, fn, task = self._queue.popleft()
                             held.append((done, tag))
                             jobs.append((conn, done, tag, fn, task))
+                # What comes after a pause can be the long tasks of another batch.
+                self._quick.difference_update([conn for conn, held in self._busy.items() if not held])
                 conns = [self._wake_r, *self._processes]
             again = False
             for conn, done, tag, fn, task in jobs:
@@ -626,6 +663,9 @@ class _Pool:
                         self._busy[conn] = deque()
                         continue
                     done, tag = self._busy[conn].popleft()
+                    now, quick = time.monotonic(), _QUICK_SECONDS * len(self._processes)
+                    (self._quick.add if now - self._since[conn] < quick else self._quick.discard)(conn)
+                    self._since[conn] = now               # when it began its next task, if it holds one
                 done.put((tag, True, message))
 
     def _lose(self, conn, cause: Optional[BaseException]) -> None:
@@ -708,11 +748,11 @@ class WorkerPool:
     caller) and starts a worker when no worker is free for it, up to ``size``: the workers start as they are needed,
     in this thread, under ``start_env()`` (a context manager, for an environment they inherit), and
     ``initializer(*initargs)`` runs first in each. The pool's thread sends each task, pickled only then, to a worker
-    that is ready and holds fewer than ``depth`` tasks (the one it runs and the next, which it starts as soon as it
-    has sent its answer; those that hold fewest first, and only one task each while other workers are still
-    starting), reads the answers as they come, as bytes, and puts ``(tag, True, bytes)`` on the task's ``done``:
-    :func:`answer` gives its result or raises its exception. A task that cannot be pickled is answered
-    ``(tag, False, error)``.
+    that is ready and holds fewer than ``depth`` tasks (the one it runs and, if it answered the one before quickly, the
+    next, which it starts as soon as it has sent its answer; those that hold fewest first, and only one task each
+    while other workers are still starting), reads the answers as they come, as bytes, and puts
+    ``(tag, True, bytes)`` on the task's ``done``: :func:`answer` gives its result or raises its exception. A task
+    that cannot be pickled is answered ``(tag, False, error)``.
 
     A worker that ends (killed, or unable to start) stops the pool: every worker is killed, and the error, a
     :class:`WorkerPoolError` from :func:`_lost` (``stage``, ``memory``), is put as ``(None, None, error)`` on the
