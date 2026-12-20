@@ -83,7 +83,7 @@ def test_library_identity(lib):
 def test_vendored_sources_are_the_research_bytes():
     table = (_native.FMSTRUCT_DIR / "VENDORED.md").read_text()
     rows = dict(re.findall(r"^\| `([^`]+)` \| [^|]+ \| `([0-9a-f]{64})` \|", table, re.M))
-    vendored = [f for f in _native.FMSTRUCT_SOURCE_FILES if f != "fmstruct.c"]
+    vendored = [f for f in _native.FMSTRUCT_SOURCE_FILES if f not in _native.FMSTRUCT_OWN_FILES]
     assert sorted(rows) == sorted(vendored)
     for name, sha in rows.items():
         assert hashlib.sha256((_native.FMSTRUCT_DIR / name).read_bytes()).hexdigest() == sha, name

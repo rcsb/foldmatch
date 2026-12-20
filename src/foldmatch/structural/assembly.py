@@ -27,18 +27,23 @@ Scoring runs with BLAS at one thread (``code_alignment._in_process_regime``, ent
 BLAS at one thread while a scoring call or a record build is active. Builders of many records should enter that
 regime once around their loop (and leave it before forking).
 
+The pairs run in C (:mod:`foldmatch.structural.assembly_kernel`): one call per pair does all of the above, bit for bit.
+The Python stages named above are the reference it is compared with, and they score the pairs it leaves to them: a pair
+that fails, so that its error is theirs.
+
 numpy only at import (SciPy is imported by Stage A, the kernels when first used).
 """
 from __future__ import annotations
 
 import math
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from foldmatch.structural import cells, mapper, native, polish, stepone
+from foldmatch.structural import assembly_kernel, cells, mapper, native, polish, stepone
 from foldmatch.structural.failures import chain_label, check_on_error, logger, pair_failed, pair_label
 from foldmatch.structural.outcome import Deadline, PairTimeout, Where, check_time_limit, pair_time_limit
 from foldmatch.structural.records import NO_INS_CODE, ChainGeometry, ChainRecord
@@ -356,7 +361,7 @@ def _pairs_label(q: AssemblyRecord, t: AssemblyRecord, pairs) -> Optional[str]:
 
 @dataclass
 class _Run:
-    """What one scoring call shares across its pairs."""
+    """What one scoring call shares across its pairs. With a ``clock`` or a ``trace`` they run in Python."""
     pq: stepone.PreparedQuery
     kappa: Optional[float]
     time_limit: Optional[float]
@@ -365,12 +370,19 @@ class _Run:
     library: native.Library
     params_s14: object
     params_d: object
+    code_bytes: int
     clock: Optional[Callable[[], float]]
     trace: Trace
 
 
+def _warn_timeout(query: str, target: str, stage: str, chains: Optional[str], reason: str) -> None:
+    logger.warning(f"structural Stage 2: pair {query} / {target} timed out in {stage}"
+                   + (f" (chains {chains})" if chains else "") + f": {reason}; scored 0 (status timeout)")
+
+
 def _run_pair(run: _Run, target: AssemblyRecord):
-    """One pair, research ``c_engine.align_pair``'s flow and timer boundaries: ``(row, polish result or None)``."""
+    """One pair by the Python stages, research ``c_engine.align_pair``'s flow and timer boundaries: ``(row, polish
+    result or None)``."""
     q = run.pq.record
     counts: Dict[str, int] = {k: 0 for k in _COUNT_FIELDS}
     where = Where("pair start")
@@ -425,8 +437,7 @@ def _run_pair(run: _Run, target: AssemblyRecord):
     if failure is not None:
         reason = pair_failed(failure, run.on_error, query=q.id, target=target.id, stage=stage, chains=chains)
     elif status == "timeout":
-        logger.warning(f"structural Stage 2: pair {q.id} / {target.id} timed out in {stage}"
-                       + (f" (chains {chains})" if chains else "") + f": {reason}; scored 0 (status timeout)")
+        _warn_timeout(q.id, target.id, stage, chains, reason)
     row = AssemblyPairScore(
         query=q.id, target=target.id, status=status, qtm=qtm, ttm=ttm, n_aligned=n_aligned,
         n_chain_pairs=n_chain_pairs, qL=int(q.L), tL=int(target.L), qn=int(q.n_chains), tn=int(target.n_chains),
@@ -437,6 +448,107 @@ def _run_pair(run: _Run, target: AssemblyRecord):
     if run.trace is not None:
         run.trace("pair", row)
     return row, res
+
+
+@dataclass(frozen=True)
+class _Target:
+    """A target of a scoring call: its chains, as a record has them or as the store does (``record`` None)."""
+    id: str
+    chains: Sequence
+    record: Optional[AssemblyRecord] = None
+
+
+@dataclass(frozen=True)
+class _Aligned:
+    """What :func:`align_assemblies` takes from an ok pair: the final pairs as CA indices of the assemblies, which lie
+    within d8, the final chain pairs ``(i, j, residue pairs)`` and the superposition."""
+    q_global: np.ndarray
+    t_global: np.ndarray
+    within_d8: np.ndarray
+    mapping: Sequence[Tuple[int, int, int]]
+    transform: Optional[Transform]
+
+
+def _python_pair(run: _Run, target: _Target) -> Tuple[AssemblyPairScore, Optional[_Aligned]]:
+    """One pair by the Python stages, its record built first if the store's chains came. A record refused is the pair's
+    failure (stage ``"target record"``), a record the query cannot be scored against the call's (``ValueError``)."""
+    q, record = run.pq.record, target.record
+    if record is None:
+        try:
+            record = AssemblyRecord.from_records(target.id, target.chains, library=run.library)
+        except Exception as e:  # noqa: BLE001 -- the pair's failure; not BaseException
+            stage = "target record"
+            reason = pair_failed(e, run.on_error, query=q.id, target=target.id, stage=stage)
+            return AssemblyPairScore(
+                query=q.id, target=target.id, status="error", qtm=0.0, ttm=0.0, n_aligned=0, n_chain_pairs=0,
+                qL=int(q.L), tL=0, qn=int(q.n_chains), tn=0, counts=StageCounts(), times=StageTimes(), reason=reason,
+                stage=stage, chains=None), None
+        _check_targets(q, [record], run.code_bytes, run.kappa)
+    row, res = _run_pair(run, record)
+    if res is None:
+        return row, None
+    sc, n_of = res.score, {(i, j): len(qi) for i, j, qi, _ in res.final_pairs}
+    return row, _Aligned(q_global=res.q_global, t_global=res.t_global, within_d8=np.array(sc.mask_d8, dtype=bool),
+                         mapping=tuple((i, j, n_of[(i, j)]) for i, j in res.mapping),
+                         transform=sc.transform_q if row.qtm >= row.ttm else sc.transform_t)
+
+
+def _kernel_row(run: _Run, target: _Target, pair: assembly_kernel.KernelPair, limit: float) -> AssemblyPairScore:
+    """The row of a pair scored in C."""
+    q, out = run.pq.record, pair.out
+    counts = StageCounts(*out.counts)
+    status, reason, stage, chains = "ok", "", None, None
+    if pair.code == assembly_kernel.EMPTY:
+        status = "empty"
+        reason = cells.EMPTY_NO_CORR.format(n=out.n_input) if out.n_input else cells.EMPTY_NO_INPUT
+    elif pair.code == assembly_kernel.TIMEOUT:
+        status, reason, stage = "timeout", f"time limit {limit:g} s", assembly_kernel.STAGES[out.stage]
+        keys = [chain_label(str(c.name), int(c.copy)) for c in target.chains if len(c.ca)]
+        groups: Dict[int, List[str]] = {}
+        for i, j in pair.where:
+            groups.setdefault(i, []).append(keys[j])
+        if groups:
+            chains = pair_label([(chain_label(*q.chain_keys[i]), ts) for i, ts in groups.items()])
+        _warn_timeout(q.id, target.id, stage, chains, reason)
+    if counts.n_sw_skipped:
+        from foldmatch.search import swkern
+        swkern._note_skipped(counts.n_sw_skipped, out.skipped_rows, swkern.DEFAULT_MAX_PAIR_CELLS)
+    return AssemblyPairScore(
+        query=q.id, target=target.id, status=status, qtm=out.qtm, ttm=out.ttm, n_aligned=out.n_aligned,
+        n_chain_pairs=out.n_chain_pairs, qL=int(q.L), tL=out.L, qn=int(q.n_chains), tn=out.n, counts=counts,
+        times=StageTimes(*out.times), reason=reason, stage=stage, chains=chains)
+
+
+def _score_pairs(run: _Run, targets: Sequence[_Target], alignment: bool = False
+                 ) -> List[Tuple[AssemblyPairScore, Optional[_Aligned]]]:
+    """Every target's row, in order, with the alignment of an ok pair if asked. The C calls run on a thread, so that
+    this one takes Ctrl-C meanwhile: the running pair then ends at its next kernel call and the others are dropped. The
+    pairs left to the Python stages run here, in turn."""
+    if run.trace is not None or run.clock is not None or not assembly_kernel.supported(run.kernel, run.library):
+        return [_python_pair(run, t) for t in targets]
+    q = run.pq.record
+    limits = [pair_time_limit(q.n_chains, sum(len(c.ca) > 0 for c in t.chains), run.time_limit) for t in targets]
+    engine = assembly_kernel.AssemblyKernel(run.pq, run.kappa, run.params_s14, run.params_d, run.library)
+    executor = ThreadPoolExecutor(1, thread_name_prefix="foldmatch-assembly")
+    rows = []
+    try:
+        pairs = executor.map(lambda t, limit: engine.score(t.id, t.chains, limit, alignment=alignment), targets, limits)
+        for target, limit, pair in zip(targets, limits, pairs):
+            if pair is None:
+                rows.append(_python_pair(run, target))
+                continue
+            aligned = None
+            if alignment and pair.code == assembly_kernel.OK:
+                aligned = _Aligned(q_global=pair.residues[:, 0], t_global=pair.residues[:, 1],
+                                   within_d8=pair.within_d8, mapping=pair.mapping, transform=pair.transform)
+            rows.append((_kernel_row(run, target, pair, limit), aligned))
+    except BaseException:
+        engine.cancel()
+        raise
+    finally:
+        executor.shutdown(cancel_futures=True)
+        engine.close()
+    return rows
 
 
 # =====================================================================================================================
@@ -462,7 +574,13 @@ def _check_args(query: AssemblyRecord, targets: Sequence[AssemblyRecord], system
         if x is None:
             raise ValueError(f"query {query.id}: chain {chain_label(*query.chain_keys[i])} has no query encodings "
                              f"(q16)")
-    width = int(system.code_bytes)
+    _check_targets(query, targets, int(system.code_bytes), kappa)
+    return mode, kappa, time_limit
+
+
+def _check_targets(query: AssemblyRecord, targets: Sequence[AssemblyRecord], width: int, kappa: Optional[float]
+                   ) -> None:
+    """The refusals of targets (and vectors) the query cannot be scored with."""
     for t in targets:
         for j, x in enumerate(t.codes):
             if x is None:
@@ -482,7 +600,6 @@ def _check_args(query: AssemblyRecord, targets: Sequence[AssemblyRecord], system
                     dim = len(v)
                 elif len(v) != dim:
                     raise ValueError(f"{label} has a {len(v)}-dimensional chain vector, the query's are {dim}")
-    return mode, kappa, time_limit
 
 
 def _make_run(query, system, kappa, time_limit, on_error, kernel, library, trace, clock) -> _Run:
@@ -491,7 +608,7 @@ def _make_run(query, system, kappa, time_limit, on_error, kernel, library, trace
     lib = library or native.load()
     return _Run(pq=stepone.PreparedQuery(query, kern), kappa=kappa, time_limit=time_limit, on_error=on_error,
                 kernel=kern, library=lib, params_s14=system.setting_chain.params(),
-                params_d=system.setting_corr.params(), clock=clock, trace=trace)
+                params_d=system.setting_corr.params(), code_bytes=int(system.code_bytes), clock=clock, trace=trace)
 
 
 def score_assemblies(query: AssemblyRecord, targets: Sequence[AssemblyRecord], system, *,
@@ -508,15 +625,28 @@ def score_assemblies(query: AssemblyRecord, targets: Sequence[AssemblyRecord], s
     NaN ``time_limit``, a query chain without query encodings, a target chain without codes or with codes of another
     width, and with ``kappa`` set a chain without a vector or a target vector of another dimension.
 
-    The query's kernel prep of each chain is made the first time a pair sends that chain to the kernel and kept for
-    the call. Logs one WARNING per failed (``warn``) or timed-out pair and no summary. Runs with BLAS at one thread,
-    process-wide, for the call."""
+    The query's kernel prep of each chain is made once per call. Logs one WARNING per failed (``warn``) or timed-out
+    pair and no summary. Runs with BLAS at one thread, process-wide, for the call."""
     from foldmatch.search import code_alignment
     targets = list(targets)
     mode, kappa, time_limit = _check_args(query, targets, system, kappa, time_limit, on_error)
     with code_alignment._in_process_regime():
         run = _make_run(query, system, kappa, time_limit, mode, kernel, library, _trace, _clock)
-        return [_run_pair(run, t)[0] for t in targets]
+        return [row for row, _ in _score_pairs(run, [_Target(t.id, t.chains, t) for t in targets])]
+
+
+def score_stored(query: AssemblyRecord, targets: Sequence[Tuple[str, Sequence[ChainRecord]]], system, *,
+                 kappa: Optional[float] = KAPPA, time_limit: Optional[float] = None, on_error: str = "raise",
+                 kernel=None, library: Optional[native.Library] = None) -> List[AssemblyPairScore]:
+    """The rows of :func:`score_assemblies` for entries of an assembly structure store, each ``(id, its records)``
+    (``store.get(ids)[id]``), without an :class:`AssemblyRecord` of each: the C call makes what it needs of the target.
+    An entry that :class:`AssemblyRecord` refuses is a failed pair (stage ``"target record"``, ``tL`` and ``tn`` 0).
+    Arguments and refusals as :func:`score_assemblies`, the targets' when their pair comes."""
+    from foldmatch.search import code_alignment
+    mode, kappa, time_limit = _check_args(query, [], system, kappa, time_limit, on_error)
+    with code_alignment._in_process_regime():
+        run = _make_run(query, system, kappa, time_limit, mode, kernel, library, None, None)
+        return [row for row, _ in _score_pairs(run, [_Target(str(i), tuple(records)) for i, records in targets])]
 
 
 def _residue_keys(rec: AssemblyRecord, g: np.ndarray) -> Tuple[AssemblyResidueKey, ...]:
@@ -542,16 +672,11 @@ def align_assemblies(query: AssemblyRecord, target: AssemblyRecord, system, *, k
     mode, kappa, time_limit = _check_args(query, [target], system, kappa, time_limit, on_error)
     with code_alignment._in_process_regime():
         run = _make_run(query, system, kappa, time_limit, mode, kernel, library, None, _clock)
-        row, res = _run_pair(run, target)
-    if row.status != "ok" or res is None:
+        row, al = _score_pairs(run, [_Target(target.id, target.chains, target)], alignment=True)[0]
+    if al is None:
         return AssemblyAlignment(score=row, chain_pairs=(), query_keys=(), target_keys=(),
                                  within_d8=np.zeros(0, dtype=bool), transform=None)
-    n_of = {(int(i), int(j)): len(qi) for i, j, qi, _ in res.final_pairs}
-    chain_pairs = tuple((query.chain_keys[i], target.chain_keys[j], int(n_of.get((i, j), 0))) for i, j in res.mapping)
-    mask = res.score.mask_d8
-    within = np.zeros(len(res.q_global), dtype=bool) if mask is None else np.array(mask, dtype=bool)
-    sc = res.score
-    transform = sc.transform_q if row.qtm >= row.ttm else sc.transform_t
-    return AssemblyAlignment(score=row, chain_pairs=chain_pairs, query_keys=_residue_keys(query, res.q_global),
-                             target_keys=_residue_keys(target, res.t_global), within_d8=within,
-                             transform=transform)
+    chain_pairs = tuple((query.chain_keys[i], target.chain_keys[j], n) for i, j, n in al.mapping)
+    return AssemblyAlignment(score=row, chain_pairs=chain_pairs, query_keys=_residue_keys(query, al.q_global),
+                             target_keys=_residue_keys(target, al.t_global), within_d8=al.within_d8,
+                             transform=al.transform)

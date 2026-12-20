@@ -1,6 +1,7 @@
 /* fmstruct.c -- FoldMatch's own unit of the structural kernel library (_fmstruct).
  *
- * The other units are the research kernels, copied byte for byte (VENDORED.md). This one identifies the build:
+ * assembly.c is FoldMatch's own too (the assembly path's whole pair); the other units are the research kernels, copied
+ * byte for byte (VENDORED.md). This one identifies the build:
  *   fmstruct_abi()            the ABI of the library as foldmatch.structural.native declares it (bumped on any change
  *                             of an exported signature, of a kernel version or of the unit list)
  *   fmstruct_source_sha256()  the sha256 of every source file (foldmatch._native.fmstruct_source_sha256), injected by
@@ -18,7 +19,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#define FMSTRUCT_ABI 2
+#define FMSTRUCT_ABI 3
 
 int fmstruct_abi(void) { return FMSTRUCT_ABI; }
 

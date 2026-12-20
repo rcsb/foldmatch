@@ -39,6 +39,7 @@ from foldmatch.structural.assembly import AssemblyRecord, align_assemblies, scor
 from foldmatch.structural.search import AssemblyStructureHit, StructureQueryComputer, rerank_assemblies
 from foldmatch.structural.store import GRANULARITY_ASSEMBLY, StructureStore, iter_structure_records
 from foldmatch.types.api_types import Accelerator, Granularity, SrcLocation, StructureFormat
+from structure_assembly_cases import python_stages
 from structure_fakes import MaskedMeanAggregator, assembly_build_patches, fake_residue_embedding, query_patches
 from test_assembly_structures import _OPERATORS, _RESOURCES, _no_assemblies, _two_copies
 
@@ -361,7 +362,8 @@ class RerankAssembliesTest(_Fixture):
             with self.subTest(stage=stage):
                 # E1 raise: an InternalError naming the pair, the stage and the chains, the cause chained
                 for exc in (RuntimeError("boom"), ValueError("bad value")):
-                    with self._failing(stage, exc), self.assertRaises(PairScoringError) as cm:
+                    with python_stages(), self._failing(stage, exc), \
+                            self.assertRaises(PairScoringError) as cm:
                         rerank_assemblies(self.queries, self.results(qid), self.store, SYSTEM)
                     e = cm.exception
                     self.assertIsInstance(e, InternalError)
@@ -371,7 +373,7 @@ class RerankAssembliesTest(_Fixture):
                     self.assertIn(f"pair {qid} / 1acb-1 failed in {stage}", str(e))
                 self.assertEqual(e.chains, chains)
                 # E2 warn: the pair scored 0 with status error, the others unchanged, one WARNING + the summary
-                with self._failing(stage, RuntimeError("boom")), \
+                with python_stages(), self._failing(stage, RuntimeError("boom")), \
                         self.assertLogs("foldmatch.structural", logging.WARNING) as logs:
                     hits = rerank_assemblies(self.queries, self.results(qid), self.store, SYSTEM, on_error="warn")[qid]
                 bad = next(h for h in hits if h.target == "1acb-1")
@@ -391,13 +393,14 @@ class RerankAssembliesTest(_Fixture):
     def test_interrupts_propagate(self):
         for exc in (KeyboardInterrupt, SystemExit):
             for mode in ("raise", "warn"):
-                with self.subTest(exc=exc.__name__, mode=mode), self._failing("mapper", exc()), \
+                with self.subTest(exc=exc.__name__, mode=mode), python_stages(), self._failing("mapper", exc()), \
                         self.assertRaises(exc):
                     rerank_assemblies(self.queries, self.results("1acb-1"), self.store, SYSTEM, on_error=mode)
         self.assertEqual(code_alignment._REGIME_USERS, 0)
 
     def test_memory_error_is_a_pair_failure(self):
-        with self._failing("mapper", MemoryError()), self.assertLogs("foldmatch.structural", logging.WARNING):
+        with python_stages(), self._failing("mapper", MemoryError()), \
+                self.assertLogs("foldmatch.structural", logging.WARNING):
             hits = rerank_assemblies(self.queries, self.results("1acb-1"), self.store, SYSTEM, on_error="warn")
         self.assertEqual(next(h for h in hits["1acb-1"] if h.target == "1acb-1").status, "error")
 
@@ -467,12 +470,12 @@ class RerankAssembliesTest(_Fixture):
         # 1acb's entities are identical across the fixture (no code alignment in step 1): the engine's counter is set
         import dataclasses
         from foldmatch.structural import assembly
-        real = assembly.score_assemblies
+        real = assembly.score_stored
 
         def score(*args, **kwargs):
             return [dataclasses.replace(r, counts=dataclasses.replace(r.counts, n_sw_skipped=2)) for r in
                     real(*args, **kwargs)]
-        with patch.object(assembly, "score_assemblies", side_effect=score), \
+        with patch.object(assembly, "score_stored", side_effect=score), \
                 self.assertLogs("foldmatch.structural.search", logging.INFO) as logs:
             rerank_assemblies(self.queries, self.results("1acb-1"), self.store, SYSTEM)
         self.assertIn(f"{2 * len(ENTRIES)} chain pair(s) in {len(ENTRIES)} assembly pair(s) were too large for the "
@@ -485,7 +488,7 @@ class RerankAssembliesTest(_Fixture):
         def step(*args, **kwargs):
             seen.append(spy.threads)
             return real(*args, **kwargs)
-        with _entered(spy.patches()), patch.object(stepone, "step_one", side_effect=step):
+        with python_stages(), _entered(spy.patches()), patch.object(stepone, "step_one", side_effect=step):
             rerank_assemblies(self.queries, self.results("1acb-1"), self.store, SYSTEM)
         self.assertEqual(seen, [1] * len(ENTRIES))
         self.assertEqual(spy.threads, 8)

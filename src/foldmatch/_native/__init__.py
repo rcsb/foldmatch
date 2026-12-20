@@ -106,13 +106,16 @@ def source_sha256(source_dir: Optional[Path] = None) -> Optional[str]:
 # ---------------------------------------------------------------------------------------------------------------------
 FMSTRUCT_DIR = NATIVE_DIR / "fmstruct"
 #: Every source file of the fmstruct library (paths relative to ``fmstruct/``), in source-sha256 order.
-FMSTRUCT_SOURCE_FILES = ("fmstruct.c", "e0/tm_kernel.c", "e0/d1_seed_kernel.c", "e1/e1bounded.c", "e1/e1polish.c",
+FMSTRUCT_SOURCE_FILES = ("fmstruct.c", "assembly.c", "e0/tm_kernel.c", "e0/d1_seed_kernel.c", "e1/e1bounded.c", "e1/e1polish.c",
                          "e1b/tmc_kernel_e1b.c", "e1b/vendor/e0/tm_kernel.c", "d1x/d1x_kernel.c")
+#: FoldMatch's own files among them; the others are the research kernels, byte for byte (fmstruct/VENDORED.md).
+FMSTRUCT_OWN_FILES = ("fmstruct.c", "assembly.c")
 #: The compilation units (each its own object file) and the extra macros of each. ``e1bounded.c`` and
 #: ``tmc_kernel_e1b.c`` each include a copy of ``tm_kernel.c`` (as the research libraries were built), so the TMc
 #: unit's copies of E0's seven exported functions are renamed to keep one definition of each name in the library.
 FMSTRUCT_UNITS = (
     ("fmstruct.c", ()),
+    ("assembly.c", ()),
     ("e1/e1bounded.c", ()),
     ("e1/e1polish.c", ()),
     ("e1b/tmc_kernel_e1b.c", tuple(f"-D{n}=fmstruct_tmc_{n}" for n in (
