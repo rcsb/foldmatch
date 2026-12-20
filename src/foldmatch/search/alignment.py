@@ -860,8 +860,9 @@ def align_candidates(
             ``--cpu-bind`` pinning, kernel-clamped to the cgroup allocation) so a
             binding launcher like ``srun`` can't cap it below the node's cores.
             ``0`` or ``1`` runs serially in the calling thread. An explicit ``N > 1`` uses
-            N workers (also widening affinity so they can spread). Capped at the
-            number of queries.
+            N threads (also widening affinity so they can spread). A query's
+            candidates are split into tasks, so one query can use several
+            threads; there are never more threads than tasks.
         subject_db_size: total residue count of the subject database, used as the
             search space for the database E-value. If ``None`` (or ``0``, which is
             what an empty store reports), no E-value is reported (the pairwise
