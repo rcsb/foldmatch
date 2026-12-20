@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import math
 import time
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
@@ -521,18 +522,20 @@ def _kernel_row(run: _Run, target: _Target, pair: assembly_kernel.KernelPair, li
 
 def _score_pairs(run: _Run, targets: Sequence[_Target], alignment: bool = False
                  ) -> List[Tuple[AssemblyPairScore, Optional[_Aligned]]]:
-    """Every target's row, in order, with the alignment of an ok pair if asked. The C calls run on a thread, so that
-    this one takes Ctrl-C meanwhile: the running pair then ends at its next kernel call and the others are dropped. The
-    pairs left to the Python stages run here, in turn."""
+    """Every target's row, in order, with the alignment of an ok pair if asked. Called from the main thread,
+    the C calls run on another one, so that this one takes Ctrl-C meanwhile: the running pair then ends at its next
+    kernel call and the others are dropped. The pairs left to the Python stages run here, in turn."""
     if run.trace is not None or run.clock is not None or not assembly_kernel.supported(run.kernel, run.library):
         return [_python_pair(run, t) for t in targets]
     q = run.pq.record
     limits = [pair_time_limit(q.n_chains, sum(len(c.ca) > 0 for c in t.chains), run.time_limit) for t in targets]
     engine = assembly_kernel.AssemblyKernel(run.pq, run.kappa, run.params_s14, run.params_d, run.library)
-    executor = ThreadPoolExecutor(1, thread_name_prefix="foldmatch-assembly")
+    on_main = threading.current_thread() is threading.main_thread()           # the only one that takes Ctrl-C
+    executor = ThreadPoolExecutor(1, thread_name_prefix="foldmatch-assembly") if on_main else None
     rows = []
     try:
-        pairs = executor.map(lambda t, limit: engine.score(t.id, t.chains, limit, alignment=alignment), targets, limits)
+        pairs = (executor.map if on_main else map)(
+            lambda t, limit: engine.score(t.id, t.chains, limit, alignment=alignment), targets, limits)
         for target, limit, pair in zip(targets, limits, pairs):
             if pair is None:
                 rows.append(_python_pair(run, target))
@@ -546,7 +549,8 @@ def _score_pairs(run: _Run, targets: Sequence[_Target], alignment: bool = False
         engine.cancel()
         raise
     finally:
-        executor.shutdown(cancel_futures=True)
+        if on_main:
+            executor.shutdown(cancel_futures=True)
         engine.close()
     return rows
 

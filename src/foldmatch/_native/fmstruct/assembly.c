@@ -523,7 +523,13 @@ static int assemble(arena *A, side *s, const int64_t *tab, int n_tab, int dim, i
     {
         const int64_t *T = tab + COLUMNS * c;
         if (!T[N_CA])
+        {
+            const int32_t *none = at(T, ROW_CA);
+            for (int64_t r = 0; r < T[ROWS]; r++)
+                if (none[r] != -1)
+                    return BAD_CHAIN;
             continue;
+        }
         if (T[N_CA] > INT_MAX / 3 - off[n] || T[ROWS] > INT_MAX)
             return TOO_BIG;
         from[n] = T;

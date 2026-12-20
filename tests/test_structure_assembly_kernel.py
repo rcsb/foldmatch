@@ -14,7 +14,6 @@ import logging
 import math
 import os
 import re
-import signal
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -304,28 +303,63 @@ _INTERRUPTED = """
 import os, signal, sys, threading, time
 sys.path.insert(0, {tests!r})
 import test_structure_assembly_kernel as T
+from foldmatch.structural import assembly_kernel, native, system as S
+from foldmatch.structural.assembly import score_assemblies
+q = T.random_assembly(0)
+system = S.get(S.DEFAULT_STRUCTURE_CODES)
+lib = native.load().lib
+real, started = lib.fmstruct_assembly_score, threading.Event()
+
+def long_call(*args):                                # a pair that only ends when it is cancelled
+    while True:
+        code = real(*args)
+        started.set()
+        if code == assembly_kernel.CANCELLED:
+            return code
+
+lib.fmstruct_assembly_score = long_call
+def interrupt():
+    started.wait()
+    time.sleep(0.3)
+    os.kill(os.getpid(), signal.SIGINT)
+threading.Thread(target=interrupt, daemon=True).start()
+try:
+    score_assemblies(q, [q, q], system)
+except KeyboardInterrupt:
+    print("interrupted")
+"""
+
+
+def _run_script(script):
+    run = subprocess.run([sys.executable, "-c", script], env=dict(os.environ, PYTHONPATH=str(_SRC)),
+                         capture_output=True, text=True, timeout=120)
+    assert run.returncode == 0, run.stderr[-2000:]
+    return run.stdout.split()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="sends a POSIX signal")
+def test_ctrl_c_ends_the_running_pair(system):
+    assert _run_script(_INTERRUPTED.format(tests=str(Path(__file__).parent))) == ["interrupted"]
+
+
+_AFTER_MAIN = """
+import sys, threading
+sys.path.insert(0, {tests!r})
+import test_structure_assembly_kernel as T
 from foldmatch.structural import system as S
 from foldmatch.structural.assembly import score_assemblies
 q = T.random_assembly(0)
 system = S.get(S.DEFAULT_STRUCTURE_CODES)
-score_assemblies(q, [q], system)
-targets = [q] * 200000
-started = time.perf_counter()
-threading.Timer(1.0, os.kill, (os.getpid(), signal.SIGINT)).start()
-try:
-    score_assemblies(q, targets, system)
-except KeyboardInterrupt:
-    print("interrupted", time.perf_counter() - started)
+
+def work():
+    threading.main_thread().join()
+    print(score_assemblies(q, [q], system)[0].status)
+threading.Thread(target=work).start()
 """
 
 
-@pytest.mark.skipif(os.name != "posix", reason="sends a POSIX signal")
-def test_ctrl_c_stops_the_scoring(system):
-    run = subprocess.run([sys.executable, "-c", _INTERRUPTED.format(tests=str(Path(__file__).parent))],
-                         env=dict(os.environ, PYTHONPATH=str(_SRC)), capture_output=True, text=True, timeout=300)
-    assert run.returncode == 0, run.stderr[-2000:]
-    word, seconds = run.stdout.split()
-    assert word == "interrupted" and float(seconds) < 60
+def test_a_thread_that_outlives_the_main_one_can_score(system):
+    assert _run_script(_AFTER_MAIN.format(tests=str(Path(__file__).parent))) == ["ok"]
 
 
 # =====================================================================================================================
@@ -359,7 +393,9 @@ def _bad_records(t):
                       ("row_ca below -1", dict(row_ca=np.where(c.row_ca == 3, -2, c.row_ca))),
                       ("fewer codes", dict(codes=c.codes[1:])), ("fewer numbers", dict(res_id=c.res_id[1:])),
                       ("insertion codes", dict(ins_code=c.ins_code[1:])), ("CA shape", dict(ca=c.ca[:, :2])),
-                      ("fewer CAs", dict(ca=c.ca[1:]))):
+                      ("fewer CAs", dict(ca=c.ca[1:])), ("zero CAs", dict(ca=c.ca[:0])),
+                      ("zero CAs, row_ca below -1", dict(ca=c.ca[:0], row_ca=np.full(len(c.row_ca), -7))),
+                      ("vector shape", dict(vector=c.vector[None]))):
         yield name, (dataclasses.replace(c, **bad), *good[1:])
     yield "repeated chain", (*good, c)
 
@@ -387,6 +423,21 @@ def test_targets_the_query_cannot_be_scored_with(random_records, system):
                 dict(codes=np.zeros((len(good[0].row_ca), 4), np.uint8))):
         with pytest.raises(ValueError, match="dimensional|no chain vector|4-byte codes"):
             score_stored(q, [("bad", (dataclasses.replace(good[0], **bad), *good[1:]))], system, on_error="warn")
+
+
+def test_chains_made_by_hand(random_records, system):
+    """The types AssemblyRecord accepts beyond those of its own constructors."""
+    q, t = random_records[0], random_records[4]
+
+    def with_ids(rec, first):
+        ids = {s: first + k for k, s in enumerate(dict.fromkeys(c.entity_seq_id for c in rec.chains))}
+        return AssemblyRecord(rec.id, [dataclasses.replace(c, entity_seq_id=ids[c.entity_seq_id]) for c in rec.chains])
+    assert score_assemblies(with_ids(q, 0), [with_ids(t, 50)], system)[0].counts.n_ident == 0
+    whole = next(r for r in random_records if r.n_chains == 1 and r.L == len(r.chains[0].row_ca))
+    chain = dataclasses.replace(whole.chains[0], row_ca=np.arange(whole.L, dtype=np.uint32), entity=None)
+    other = AssemblyRecord("uint", [chain])
+    for a, b in ((with_ids(q, 0), with_ids(t, 50)), (other, q), (q, other)):
+        assert bits(score_assemblies(a, [b], system)[0]) == bits(_python(score_assemblies, a, [b], system)[0])
 
 
 def test_a_failure_of_the_kernel_is_scored_in_python(random_records, system, caplog):

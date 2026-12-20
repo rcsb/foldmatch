@@ -7,7 +7,9 @@ Its values are those of the Python stages (:mod:`.stepone`, :mod:`.cells`, :mod:
 
 The Python stages stay the reference, and they take every pair the kernel does not: it makes no error message, it
 returns a code, and the caller scores the pair with them, so that a failure is theirs, with its stage, chains and
-exception. The kernel reads the time limit's clock and the cancel flag where they check their deadline.
+exception. The kernel reads the time limit's clock and the cancel flag before every alignment and search. A pair that
+reaches its limit while chains are aligned names the one chain pair it was on (the Python stages name all those of a
+batch), and its counters are those reached by then.
 
 The call runs without Python's global lock, so a thread that waits for one can still take Ctrl-C (and then
 :meth:`AssemblyKernel.cancel` ends it at its next kernel call). numpy only at import.
@@ -79,11 +81,12 @@ def chain_table(chains: Sequence, dim: int, sequences: Dict[str, int], *, codes:
     reads (it checks their contents)."""
     table, keep, entities, others, names = [], [], {}, {}, set()
     for c in chains:
-        if c.entity is None or c.entity_seq_id is None or (c.name, c.copy) in names:
+        name, entity, entity_seq_id = (str(c.name), int(c.copy)), str(c.entity), str(c.entity_seq_id)
+        if name in names:
             return None
-        names.add((c.name, c.copy))
+        names.add(name)
         row_ca, n_rows = np.asarray(c.row_ca), len(c.row_ca)
-        if row_ca.dtype.kind != "i" or row_ca.ndim != 1 or len(c.ins_code) != n_rows:
+        if row_ca.dtype.kind not in "iu" or row_ca.ndim != 1 or len(c.ins_code) != n_rows:
             return None
         row_ca = np.ascontiguousarray(row_ca, np.int32)
         ca = np.ascontiguousarray(c.ca, np.float64)
@@ -99,19 +102,19 @@ def chain_table(chains: Sequence, dim: int, sequences: Dict[str, int], *, codes:
             k = np.ascontiguousarray(k)
             keep.append(k)
             code_address = _address(k)
+        if c.vector is not None and np.ndim(c.vector) != 1:
+            return None
         if dim:
-            if c.vector is None:
+            if c.vector is None or len(c.vector) != dim:
                 return None
             v = np.ascontiguousarray(c.vector, np.float64)
-            if v.shape != (dim,):
-                return None
             keep.append(v)
             vector_address = _address(v)
-        sequence = sequences.get(c.entity_seq_id)
+        sequence = sequences.get(entity_seq_id)
         if sequence is None:
-            sequence = others.setdefault(c.entity_seq_id, len(sequences) + len(others))
+            sequence = others.setdefault(entity_seq_id, len(sequences) + len(others))
         table.append((code_address, _address(row_ca), n_rows, _address(ca), len(ca), _address(res_id),
-                      vector_address, sequence, entities.setdefault(c.entity, len(entities))))
+                      vector_address, sequence, entities.setdefault(entity, len(entities))))
     return np.array(table, np.int64).reshape(-1, 9), keep
 
 
@@ -167,6 +170,8 @@ class AssemblyKernel:
         """The pair of the query and ``chains`` (the assembly ``target``, named in messages) under a time limit of
         ``limit`` seconds, with the alignment's lists if asked. None: the Python stages must score it."""
         try:
+            if any(c.entity is None or c.entity_seq_id is None for c in chains):        # not an assembly's record
+                return None
             got = chain_table(chains, self.dim, self.sequences)
             if got is None:
                 return None

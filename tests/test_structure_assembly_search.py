@@ -405,9 +405,9 @@ class RerankAssembliesTest(_Fixture):
         self.assertEqual(next(h for h in hits["1acb-1"] if h.target == "1acb-1").status, "error")
 
     def test_on_error_is_checked_before_scoring(self):
-        with patch.object(stepone, "step_one", side_effect=AssertionError("scored")):
-            with self.assertRaisesRegex(ValueError, "on_error"):
-                rerank_assemblies(self.queries, self.results("1acb-1"), self.store, SYSTEM, on_error="ignore")
+        store = Mock(get=Mock(side_effect=AssertionError("store read")))
+        with self.assertRaisesRegex(ValueError, "on_error"):
+            rerank_assemblies(self.queries, self.results("1acb-1"), store, SYSTEM, on_error="ignore")
 
     def test_time_limit_is_checked_before_any_pair(self):
         # DESIGN §2.9: a bad time_limit is a ValueError before any pair, the store read and record builds included
@@ -415,8 +415,6 @@ class RerankAssembliesTest(_Fixture):
         for mode in ("raise", "warn"):
             for bad in (-1, float("nan"), "x"):
                 with self.subTest(mode=mode, time_limit=bad), \
-                        patch.object(stepone, "step_one", side_effect=AssertionError("scored")), \
-                        patch.object(AssemblyRecord, "from_records", side_effect=AssertionError("record built")), \
                         self.assertRaisesRegex(ValueError, "time_limit"):
                     rerank_assemblies(self.queries, self.results("1acb-1"), store, SYSTEM, on_error=mode,
                                       time_limit=bad)
