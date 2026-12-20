@@ -8,8 +8,22 @@ While the major version is `0`, breaking changes are released in a minor bump.
 
 ## [Unreleased]
 
+### Added
+
+- **Structure searches of chains score on several threads** (`query structure`
+  and `query structures` with `--scoring structure --granularity chain`).
+  `--align-workers` sets how many (default: one per physical core, at most 8,
+  widening any scheduler `--cpu-bind` pinning; 0 or 1: the main thread, with
+  the pinning kept), and so does `num_workers` in `rerank_chains` and
+  `score_chains` (default 1). Hits, values and their order are the same.
+  Assemblies are still scored on one thread.
+
 ### Changed
 
+- The residue keys of a target chain (`ChainSide.keys` of
+  `ChainSide.from_records`) are made when they are first read: the scores do
+  not need them. `ChainSide` is no longer a dataclass; its constructor takes
+  the same arguments.
 - **Stage 2 aligns on threads instead of worker processes** (BLOSUM62 and
   esm-codes; `align_candidates`, `align_candidates_esm_codes`, and so
   `fm-search query`). The native kernels run without Python's global lock, so

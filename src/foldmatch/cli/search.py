@@ -201,6 +201,13 @@ _ON_PAIR_ERROR_HELP = (
     "warning naming the pair (and the stage and chains when known) and the error, goes on, and ends with a warning "
     "counting the failed pairs. A query that cannot be prepared is refused either way."
 )
+_STRUCTURE_ALIGN_WORKERS_HELP = (
+    "Under --scoring structure with --granularity chain: number of threads that score a query's candidates; 0 or 1 "
+    "scores them in the main thread. Default: one per physical core, at most 8 (widening any scheduler --cpu-bind "
+    "pinning; 0 or 1 keeps it). The hits are the same for any number. "
+    "Each thread needs about 5 bytes per residue pair of the pair it aligns (up to 1.3 GiB for the longest pairs "
+    "aligned, 2^28 residue pairs)."
+)
 _STRUCTURE_MIN_RES_HELP = (
     "Minimum residue length for chains. With --granularity assembly --scoring structure every protein chain takes "
     "part in the structural Stage 2; --min-res only decides which chains enter the assembly embedding (Stage 1)."
@@ -1057,6 +1064,9 @@ def query_database_from_structure(
         on_pair_error: Annotated[Optional[OnPairError], typer.Option(
             help=_ON_PAIR_ERROR_HELP
         )] = None,
+        align_workers: Annotated[Optional[int], typer.Option(
+            help=_STRUCTURE_ALIGN_WORKERS_HELP
+        )] = None,
         min_res: Annotated[int, typer.Option(
             help=_STRUCTURE_MIN_RES_HELP
         )] = 10,
@@ -1092,7 +1102,7 @@ def query_database_from_structure(
     top_k, threshold, on_error = _resolve_structure_scoring(scoring, granularity=granularity, top_k=top_k,
                                                             threshold=threshold, min_tm=min_tm,
                                                             on_pair_error=on_pair_error, chain_id=chain_id,
-                                                            assembly_id=assembly_id)
+                                                            assembly_id=assembly_id, align_workers=align_workers)
     _refuse_output_over_inputs(output_file, files=[("the query structure file", query_structure)],
                                databases=[("the database", db_path)])
     set_hub_progress_bars(log_level)  # the models and the bundle come from the Hub; no Lightning pass
@@ -1112,8 +1122,9 @@ def query_database_from_structure(
             if not ids:
                 raise RefusalError(_no_query_message(granularity, chain_id=chain_id, assembly_id=assembly_id))
             _structural_search(store, db_path, [(ids, vectors)], queries, granularity=granularity, top_k=top_k,
-                               min_tm=min_tm, on_error=on_error, use_gpu_index=use_gpu_index, nprobe=nprobe,
-                               output_file=output_file, format_mode=format_mode)
+                               min_tm=min_tm, on_error=on_error, align_workers=align_workers,
+                               use_gpu_index=use_gpu_index, nprobe=nprobe, output_file=output_file,
+                               format_mode=format_mode)
         return
 
     from foldmatch.search.embedding_computer import compute_from_structure_file
@@ -1175,6 +1186,9 @@ def query_database_from_structures(
         on_pair_error: Annotated[Optional[OnPairError], typer.Option(
             help=_ON_PAIR_ERROR_HELP
         )] = None,
+        align_workers: Annotated[Optional[int], typer.Option(
+            help=_STRUCTURE_ALIGN_WORKERS_HELP
+        )] = None,
         min_res: Annotated[int, typer.Option(
             help=_STRUCTURE_MIN_RES_HELP
         )] = 10,
@@ -1206,7 +1220,8 @@ def query_database_from_structures(
     set_log_level(log_level)
     top_k, threshold, on_error = _resolve_structure_scoring(scoring, granularity=granularity, top_k=top_k,
                                                             threshold=threshold, min_tm=min_tm,
-                                                            on_pair_error=on_pair_error)
+                                                            on_pair_error=on_pair_error,
+                                                            align_workers=align_workers)
     files = _query_structure_files(structure_folder, structure_format, file_extension)
     _refuse_output_over_inputs(output_file, files=[("a query structure file", f) for f in files],
                                databases=[("the database", db_path)])
@@ -1241,8 +1256,9 @@ def query_database_from_structures(
                 batches.append((ids, vectors))
                 queries.update(file_queries)
             _structural_search(store, db_path, batches, queries, granularity=granularity, top_k=top_k,
-                               min_tm=min_tm, on_error=on_error, use_gpu_index=use_gpu_index, nprobe=nprobe,
-                               output_file=output_file, format_mode=format_mode)
+                               min_tm=min_tm, on_error=on_error, align_workers=align_workers,
+                               use_gpu_index=use_gpu_index, nprobe=nprobe, output_file=output_file,
+                               format_mode=format_mode)
         return
 
     from foldmatch.search.embedding_computer import load_foldmatch, structure_file_embeddings
@@ -1263,11 +1279,12 @@ EMBEDDING_SCORING_THRESHOLD = 0.8
 def _resolve_structure_scoring(scoring: StructureScoring, *, granularity, top_k: Optional[int],
                                threshold: Optional[float], min_tm: Optional[float],
                                on_pair_error: Optional[OnPairError] = None, chain_id: Optional[str] = None,
-                               assembly_id: Optional[str] = None) -> Tuple[int, Optional[float], Optional[str]]:
+                               assembly_id: Optional[str] = None,
+                               align_workers: Optional[int] = None) -> Tuple[int, Optional[float], Optional[str]]:
     """``(top_k, threshold, on_error)`` of a structure query under ``scoring`` (P11 D6; ``on_error`` the structural
     Stage 2's ``"raise"`` or ``"warn"``, None under embedding scoring), refusing (exit status 2) before anything is
-    read: under --scoring structure, --threshold, --chain-id with assembly granularity and --assembly-id with chain
-    granularity; --min-tm and --on-pair-error without it."""
+    read: under --scoring structure, --threshold, --chain-id and --align-workers with assembly granularity and
+    --assembly-id with chain granularity; --min-tm, --on-pair-error and --align-workers without it."""
     scoring = StructureScoring(scoring)
     granularity = Granularity(granularity)
     if scoring is StructureScoring.structure:
@@ -1282,6 +1299,9 @@ def _resolve_structure_scoring(scoring: StructureScoring, *, granularity, top_k:
         if assembly_id is not None and granularity is Granularity.chain:
             raise typer.BadParameter("--assembly-id selects an assembly query: it needs --granularity assembly",
                                      param_hint="--assembly-id")
+        if align_workers is not None and granularity is Granularity.assembly:
+            raise typer.BadParameter("assemblies are scored on one thread: --align-workers needs --granularity chain",
+                                     param_hint="--align-workers")
         top_k = STRUCTURE_SCORING_TOP_K if top_k is None else top_k
         on_error = OnPairError(on_pair_error or OnPairError.raise_).value
     else:
@@ -1291,11 +1311,16 @@ def _resolve_structure_scoring(scoring: StructureScoring, *, granularity, top_k:
         if on_pair_error is not None:
             raise typer.BadParameter("--on-pair-error applies to the structural Stage 2: it needs --scoring "
                                      "structure", param_hint="--on-pair-error")
+        if align_workers is not None:
+            raise typer.BadParameter("--align-workers applies to the structural Stage 2: it needs --scoring "
+                                     "structure", param_hint="--align-workers")
         top_k = EMBEDDING_SCORING_TOP_K if top_k is None else top_k
         threshold = EMBEDDING_SCORING_THRESHOLD if threshold is None else threshold
         on_error = None
     if top_k < 1:
         raise typer.BadParameter(f"must be at least 1, got {top_k}", param_hint="--top-k")
+    if align_workers is not None and align_workers < 0:
+        raise typer.BadParameter(f"must be >= 0, got {align_workers}.", param_hint="--align-workers")
     if min_tm is not None and not 0.0 <= min_tm <= 1.0:
         raise typer.BadParameter(f"must be a TM-score between 0 and 1, got {min_tm}", param_hint="--min-tm")
     return top_k, threshold, on_error
@@ -1393,8 +1418,8 @@ def _embedding_search(db_path: str, embedding_batches, *, top_k: int, threshold:
 
 
 def _structural_search(store, db_path: str, embedding_batches, queries, *, granularity, top_k: int,
-                       min_tm: Optional[float], on_error: str, use_gpu_index: bool, nprobe: Optional[int],
-                       output_file: str, format_mode: FormatMode):
+                       min_tm: Optional[float], on_error: str, align_workers: Optional[int], use_gpu_index: bool,
+                       nprobe: Optional[int], output_file: str, format_mode: FormatMode):
     """Stage 1 (no threshold), then the structural Stage 2 of every hit, failed pairs handled by ``on_error``:
     ``STRUCTURE_OUTPUT_FIELDS`` rows (chain path) or ``ASSEMBLY_STRUCTURE_OUTPUT_FIELDS`` rows (assembly path)."""
     embedding_db = _load_embedding_database(db_path, use_gpu_index=use_gpu_index, nprobe=nprobe)
@@ -1416,7 +1441,8 @@ def _structural_search(store, db_path: str, embedding_batches, queries, *, granu
     else:
         from foldmatch.search.output import write_structure_results
         from foldmatch.structural.search import rerank_chains
-        hits = rerank_chains(queries, results, store, system, min_tm=min_tm, on_error=on_error)
+        hits = rerank_chains(queries, results, store, system, min_tm=min_tm, on_error=on_error,
+                             num_workers=align_workers)
         write_structure_results(hits, output_file, format_mode)
 
 
