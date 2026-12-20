@@ -29,15 +29,18 @@ regime once around their loop (and leave it before forking).
 
 The pairs run in C (:mod:`foldmatch.structural.assembly_kernel`): one call per pair does all of the above, bit for bit.
 The Python stages named above are the reference it is compared with, and they score the pairs it leaves to them: a pair
-that fails, so that its error is theirs.
+that fails, so that its error is theirs. With ``num_workers`` (:func:`score_assemblies`, :func:`score_stored`) a
+query's targets are scored on threads of this process, the largest first: the C calls run without Python's global
+lock. A pair's values depend only on the pair, so they are the same for any number of threads.
 
 numpy only at import (SciPy is imported by Stage A, the kernels when first used).
 """
 from __future__ import annotations
 
 import math
-import time
+import queue
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
@@ -290,8 +293,9 @@ _COUNT_FIELDS = tuple(StageCounts.__dataclass_fields__)
 
 @dataclass(frozen=True)
 class StageTimes:
-    """Research's row timers, in seconds (``perf_counter``; ``cpu_total``: ``process_time``): step 1, the
-    correspondences, the mapper, the polish (without the final scorer), the final scorer, the whole pair."""
+    """Research's row timers, in seconds (``perf_counter``; ``cpu_total``: the CPU time of the thread that scored the
+    pair, ``thread_time``): step 1, the correspondences, the mapper, the polish (without the final scorer), the final
+    scorer, the whole pair."""
     t_step1: float = 0.0
     t_corr: float = 0.0
     t_map: float = 0.0
@@ -388,7 +392,7 @@ def _run_pair(run: _Run, target: AssemblyRecord):
     counts: Dict[str, int] = {k: 0 for k in _COUNT_FIELDS}
     where = Where("pair start")
     limit = pair_time_limit(q.n_chains, target.n_chains, run.time_limit)
-    c0, w0 = time.process_time(), time.perf_counter()
+    c0, w0 = time.thread_time(), time.perf_counter()
     deadline = Deadline(w0, limit) if run.clock is None else Deadline(run.clock(), limit, clock=run.clock)
     status, reason, stage, chains = "ok", "", None, None
     qtm = ttm = 0.0
@@ -430,7 +434,7 @@ def _run_pair(run: _Run, target: AssemblyRecord):
         status, stage, chains = "error", where.stage, where.chains
         failure = e
     t_total = time.perf_counter() - w0
-    cpu_total = time.process_time() - c0
+    cpu_total = time.thread_time() - c0
     if status != "ok":
         qtm = ttm = 0.0
         n_aligned = n_chain_pairs = 0
@@ -520,22 +524,42 @@ def _kernel_row(run: _Run, target: _Target, pair: assembly_kernel.KernelPair, li
         times=StageTimes(*out.times), reason=reason, stage=stage, chains=chains)
 
 
-def _score_pairs(run: _Run, targets: Sequence[_Target], alignment: bool = False
+def _score_pairs(run: _Run, targets: Sequence[_Target], alignment: bool = False, workers: int = 1
                  ) -> List[Tuple[AssemblyPairScore, Optional[_Aligned]]]:
-    """Every target's row, in order, with the alignment of an ok pair if asked. Called from the main thread,
-    the C calls run on another one, so that this one takes Ctrl-C meanwhile: the running pair then ends at its next
-    kernel call and the others are dropped. The pairs left to the Python stages run here, in turn."""
+    """Every target's row, in order, with the alignment of an ok pair if asked. The C calls run on ``workers`` threads
+    (on one other thread when called from the main thread with one worker, so that the main one takes Ctrl-C
+    meanwhile), the largest targets first; Ctrl-C or an error ends the running pairs at their next kernel call and
+    drops the others. The pairs left to the Python stages run on the calling thread, in turn."""
+    from foldmatch.search.alignment import submit
     if run.trace is not None or run.clock is not None or not assembly_kernel.supported(run.kernel, run.library):
         return [_python_pair(run, t) for t in targets]
     q = run.pq.record
+    sizes = [sum(len(c.ca) for c in t.chains) for t in targets]
     limits = [pair_time_limit(q.n_chains, sum(len(c.ca) > 0 for c in t.chains), run.time_limit) for t in targets]
     engine = assembly_kernel.AssemblyKernel(run.pq, run.kappa, run.params_s14, run.params_d, run.library)
     on_main = threading.current_thread() is threading.main_thread()           # the only one that takes Ctrl-C
-    executor = ThreadPoolExecutor(1, thread_name_prefix="foldmatch-assembly") if on_main else None
+    workers = min(workers, len(targets))
+    executor = (ThreadPoolExecutor(max(1, workers), thread_name_prefix="foldmatch-assembly")
+                if workers > 1 or on_main else None)
     rows = []
     try:
-        pairs = (executor.map if on_main else map)(
-            lambda t, limit: engine.score(t.id, t.chains, limit, alignment=alignment), targets, limits)
+        def score(k):
+            return engine.score(targets[k].id, targets[k].chains, limits[k], alignment=alignment)
+
+        def in_order():
+            """The C calls' answers in the order of the targets. The calling thread waits on a queue and not on the
+            futures, and scores alone once the main thread has ended (:func:`foldmatch.search.alignment.submit`)."""
+            done, ready = queue.SimpleQueue(), {}
+            for k in sorted(range(len(targets)), key=lambda k: -sizes[k]):
+                submit(executor, done, k, score, k)
+            for k in range(len(targets)):
+                while k not in ready:
+                    tag, pair, error = done.get()
+                    if error is not None:
+                        raise error
+                    ready[tag] = pair
+                yield ready.pop(k)
+        pairs = map(score, range(len(targets))) if executor is None else in_order()
         for target, limit, pair in zip(targets, limits, pairs):
             if pair is None:
                 rows.append(_python_pair(run, target))
@@ -549,7 +573,7 @@ def _score_pairs(run: _Run, targets: Sequence[_Target], alignment: bool = False
         engine.cancel()
         raise
     finally:
-        if on_main:
+        if executor is not None:
             executor.shutdown(cancel_futures=True)
         engine.close()
     return rows
@@ -617,8 +641,8 @@ def _make_run(query, system, kappa, time_limit, on_error, kernel, library, trace
 
 def score_assemblies(query: AssemblyRecord, targets: Sequence[AssemblyRecord], system, *,
                      kappa: Optional[float] = KAPPA, time_limit: Optional[float] = None, on_error: str = "raise",
-                     kernel=None, library: Optional[native.Library] = None, _trace: Trace = None,
-                     _clock: Optional[Callable[[], float]] = None) -> List[AssemblyPairScore]:
+                     kernel=None, library: Optional[native.Library] = None, num_workers: Optional[int] = 1,
+                     _trace: Trace = None, _clock: Optional[Callable[[], float]] = None) -> List[AssemblyPairScore]:
     """The assembly path's rows of ``query`` against every target, in order (module docstring).
 
     ``system``: the structure-code system (its settings ``setting_chain`` (s14) and ``setting_corr`` (D) and
@@ -627,30 +651,43 @@ def score_assemblies(query: AssemblyRecord, targets: Sequence[AssemblyRecord], s
     3,600 s; ``0`` times out every pair; ``math.inf`` disables it); ``on_error``: ``"raise"`` or ``"warn"`` (module
     docstring). Refused (``ValueError``, before any pair): another ``on_error``, a non-finite ``kappa``, a negative or
     NaN ``time_limit``, a query chain without query encodings, a target chain without codes or with codes of another
-    width, and with ``kappa`` set a chain without a vector or a target vector of another dimension.
+    width, and with ``kappa`` set a chain without a vector or a target vector of another dimension, and a
+    ``num_workers`` :func:`~foldmatch.structural.chain.worker_threads` refuses.
+
+    ``num_workers``: the threads that score the targets (:func:`~foldmatch.structural.chain.worker_threads`: 0 or 1 one
+    thread, the default; ``None`` one per physical core, at most
+    :data:`~foldmatch.structural.chain.MAX_DEFAULT_WORKERS`). They change no value; the WARNINGs of several pairs can
+    come in another order, and a pair's time limit is wall-clock time, so more threads than cores make it come
+    sooner.
 
     The query's kernel prep of each chain is made once per call. Logs one WARNING per failed (``warn``) or timed-out
     pair and no summary. Runs with BLAS at one thread, process-wide, for the call."""
     from foldmatch.search import code_alignment
+    from foldmatch.structural.chain import worker_threads
     targets = list(targets)
     mode, kappa, time_limit = _check_args(query, targets, system, kappa, time_limit, on_error)
+    workers = worker_threads(num_workers)
     with code_alignment._in_process_regime():
         run = _make_run(query, system, kappa, time_limit, mode, kernel, library, _trace, _clock)
-        return [row for row, _ in _score_pairs(run, [_Target(t.id, t.chains, t) for t in targets])]
+        return [row for row, _ in _score_pairs(run, [_Target(t.id, t.chains, t) for t in targets], workers=workers)]
 
 
 def score_stored(query: AssemblyRecord, targets: Sequence[Tuple[str, Sequence[ChainRecord]]], system, *,
                  kappa: Optional[float] = KAPPA, time_limit: Optional[float] = None, on_error: str = "raise",
-                 kernel=None, library: Optional[native.Library] = None) -> List[AssemblyPairScore]:
+                 kernel=None, library: Optional[native.Library] = None,
+                 num_workers: Optional[int] = 1) -> List[AssemblyPairScore]:
     """The rows of :func:`score_assemblies` for entries of an assembly structure store, each ``(id, its records)``
     (``store.get(ids)[id]``), without an :class:`AssemblyRecord` of each: the C call makes what it needs of the target.
     An entry that :class:`AssemblyRecord` refuses is a failed pair (stage ``"target record"``, ``tL`` and ``tn`` 0).
     Arguments and refusals as :func:`score_assemblies`, the targets' when their pair comes."""
     from foldmatch.search import code_alignment
+    from foldmatch.structural.chain import worker_threads
     mode, kappa, time_limit = _check_args(query, [], system, kappa, time_limit, on_error)
+    workers = worker_threads(num_workers)
     with code_alignment._in_process_regime():
         run = _make_run(query, system, kappa, time_limit, mode, kernel, library, None, None)
-        return [row for row, _ in _score_pairs(run, [_Target(str(i), tuple(records)) for i, records in targets])]
+        return [row for row, _ in _score_pairs(run, [_Target(str(i), tuple(records)) for i, records in targets],
+                                               workers=workers)]
 
 
 def _residue_keys(rec: AssemblyRecord, g: np.ndarray) -> Tuple[AssemblyResidueKey, ...]:

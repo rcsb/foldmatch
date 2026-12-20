@@ -16,6 +16,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
@@ -324,9 +325,9 @@ def interrupt():
     os.kill(os.getpid(), signal.SIGINT)
 threading.Thread(target=interrupt, daemon=True).start()
 try:
-    score_assemblies(q, [q, q], system)
+    score_assemblies(q, [q] * 6, system, num_workers={workers})
 except KeyboardInterrupt:
-    print("interrupted")
+    print("interrupted", threading.active_count())
 """
 
 
@@ -338,8 +339,12 @@ def _run_script(script):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="sends a POSIX signal")
-def test_ctrl_c_ends_the_running_pair(system):
-    assert _run_script(_INTERRUPTED.format(tests=str(Path(__file__).parent))) == ["interrupted"]
+@pytest.mark.parametrize("workers", [1, 3])
+def test_ctrl_c_ends_the_running_pairs(system, workers):
+    """Every running pair ends (it would run forever) and no scoring thread is left: the main one and the
+    interrupter's (which may have ended), nothing else."""
+    out = _run_script(_INTERRUPTED.format(tests=str(Path(__file__).parent), workers=workers))
+    assert out[0] == "interrupted" and int(out[1]) <= 2
 
 
 _AFTER_MAIN = """
@@ -353,13 +358,14 @@ system = S.get(S.DEFAULT_STRUCTURE_CODES)
 
 def work():
     threading.main_thread().join()
-    print(score_assemblies(q, [q], system)[0].status)
+    print(score_assemblies(q, [q], system)[0].status, *{{r.status for r in score_assemblies(q, [q] * 4, system,
+                                                                                         num_workers=2)}})
 threading.Thread(target=work).start()
 """
 
 
 def test_a_thread_that_outlives_the_main_one_can_score(system):
-    assert _run_script(_AFTER_MAIN.format(tests=str(Path(__file__).parent))) == ["ok"]
+    assert _run_script(_AFTER_MAIN.format(tests=str(Path(__file__).parent))) == ["ok", "ok"]
 
 
 # =====================================================================================================================
@@ -440,15 +446,28 @@ def test_chains_made_by_hand(random_records, system):
         assert bits(score_assemblies(a, [b], system)[0]) == bits(_python(score_assemblies, a, [b], system)[0])
 
 
+def _signature(chains):
+    """The rows and CAs of each chain with a CA, which tell this test's targets apart."""
+    return tuple((len(c.row_ca), len(c.ca)) for c in chains if len(c.ca))
+
+
+def _called_with(args):
+    """:func:`_signature` of the target of a ``fmstruct_assembly_score`` call, read from its chain table."""
+    table = np.ctypeslib.as_array(ctypes.cast(args[1], ctypes.POINTER(ctypes.c_int64)), (args[2], 9))
+    return tuple((int(n_rows), int(n_ca)) for n_rows, n_ca in table[:, [2, 4]] if n_ca)
+
+
 def test_a_failure_of_the_kernel_is_scored_in_python(random_records, system, caplog):
     q, targets = random_records[0], random_records[:6]
     want = [bits(r) for r in score_assemblies(q, targets, system)]
     lib = native.load()
-    real, calls = lib.lib.fmstruct_assembly_score, itertools.count()
+    real = lib.lib.fmstruct_assembly_score
+    signatures = [_signature(t.chains) for t in targets]
+    assert len(set(signatures)) == len(signatures)
 
     def failing(*args):
         code = real(*args)
-        return -7 if next(calls) == 2 else code
+        return -7 if _called_with(args) == signatures[2] else code
     with mock.patch.object(lib.lib, "fmstruct_assembly_score", failing), \
             caplog.at_level(logging.WARNING, logger=LOGGER):
         got = [bits(r) for r in score_assemblies(q, targets, system)]
@@ -487,6 +506,138 @@ def test_threads_share_a_query(random_records, system):
             assert list(ex.map(row, random_records * 5)) == one * 5
     finally:
         engine.close()
+
+
+def _scoring_threads():
+    return [t for t in threading.enumerate() if t.name.startswith("foldmatch-assembly")]
+
+
+def _with_nan_encodings(base):
+    """``base`` with a NaN in its first chain's query encodings: the pairs that need that chain fail in Python."""
+    q16 = np.array(base.chains[0].q16)
+    q16[3, 5] = np.nan
+    return AssemblyRecord(base.id, (dataclasses.replace(base.chains[0], q16=q16), *base.chains[1:]))
+
+
+def test_threads_give_the_same_rows(random_records, system, caplog):
+    """Any number of threads: the rows of one thread, bit for bit, with pairs left to Python, failed, timed out and
+    empty among them, through every public function; one WARNING per failed pair; no thread is left."""
+    q = random_records[1]
+    targets = random_records * 2
+    want = [bits(r) for r in score_assemblies(q, targets, system)]
+    assert {r[2] for r in want} >= {"ok", "empty"}
+    entries = [(t.id, stored(t)) for t in targets]
+    bad = _with_nan_encodings(next(r for r in random_records if r.n_chains > 2 and min(r.chain_len) >= stepone.LMIN))
+    want_bad = [bits(r) for r in score_assemblies(bad, targets, system, on_error="warn")]
+    assert 0 < sum(r[2] == "error" for r in want_bad) < len(want_bad)
+    want_timeout = [bits(r) for r in score_assemblies(q, targets[:8], system, time_limit=0)]
+    for workers in (0, 2, 3, 8, 100, None):
+        assert [bits(r) for r in score_assemblies(q, targets, system, num_workers=workers)] == want, workers
+        assert [bits(r) for r in score_stored(q, entries, system, num_workers=workers)] == want, workers
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger=LOGGER):
+            got = [bits(r) for r in score_assemblies(bad, targets, system, on_error="warn", num_workers=workers)]
+        assert got == want_bad, workers
+        assert len(caplog.records) == sum(r[2] == "error" for r in want_bad)
+        assert [bits(r) for r in score_assemblies(q, targets[:8], system, time_limit=0,
+                                                  num_workers=workers)] == want_timeout
+        assert not _scoring_threads()
+
+
+def test_threads_run_at_the_same_time(random_records, system):
+    """Two pairs inside the kernel together (each waits for the other), on the scoring threads."""
+    lib = native.load()
+    real, both, names = lib.lib.fmstruct_assembly_score, threading.Barrier(2, timeout=30), set()
+
+    def score(*args):
+        names.add(threading.current_thread().name)
+        both.wait()
+        return real(*args)
+    with mock.patch.object(lib.lib, "fmstruct_assembly_score", score):
+        rows = score_assemblies(random_records[0], random_records[:2], system, num_workers=2)
+    assert len(names) == 2 and all(n.startswith("foldmatch-assembly") for n in names)
+    assert [bits(r) for r in rows] == [bits(r) for r in score_assemblies(random_records[0], random_records[:2],
+                                                                        system)]
+
+
+def test_the_largest_targets_go_first(random_records, system):
+    """Fewer idle threads at the end: the C calls start with the most CA atoms, ties in the order given."""
+    lib = native.load()
+    real, calls = lib.lib.fmstruct_assembly_score, []
+
+    def score(*args):
+        calls.append(_called_with(args))
+        return real(*args)
+    targets = random_records[:20]
+    with mock.patch.object(lib.lib, "fmstruct_assembly_score", score):
+        score_assemblies(random_records[0], targets, system)
+    order = sorted(range(len(targets)), key=lambda k: -targets[k].L)
+    assert calls == [_signature(targets[k].chains) for k in order]
+    assert [targets[k].L for k in order] != [t.L for t in targets]
+
+
+def test_threads_raise_the_first_failing_pair(random_records, system):
+    """``on_error="raise"``: the error of the first failing pair in the order of the targets, whichever thread
+    finishes first; the pairs still running end and no thread is left."""
+    bad = _with_nan_encodings(next(r for r in random_records if r.n_chains > 2 and min(r.chain_len) >= stepone.LMIN))
+    rows = score_assemblies(bad, random_records, system, on_error="warn")
+    first = next(r for r in rows if r.status == "error")
+    for workers in (1, 4):
+        with pytest.raises(PairScoringError) as e:
+            score_assemblies(bad, random_records, system, num_workers=workers)
+        assert (e.value.target, e.value.stage) == (first.target, first.stage)
+        assert not _scoring_threads()
+
+
+def test_the_calling_thread_waits_on_a_queue_not_on_futures(random_records, system):
+    """A future's lock that Ctrl-C leaves held would leave its worker waiting for ever: no future is waited on."""
+    from concurrent.futures import Future
+    q = random_records[0]
+    want = [bits(r) for r in score_assemblies(q, random_records[:12], system)]
+    with mock.patch.object(Future, "result", side_effect=AssertionError("waited on a future")):
+        for workers in (1, 4):
+            assert [bits(r) for r in score_assemblies(q, random_records[:12], system, num_workers=workers)] == want
+
+
+def test_a_pool_that_takes_no_more_work_scores_on_the_calling_thread(random_records, system):
+    """Once the interpreter shuts down, a pool refuses new work before the main thread ends: the pairs are then
+    scored on the calling thread, with the same rows."""
+    real = assembly.ThreadPoolExecutor
+
+    class Closed(real):
+        def submit(self, *args, **kwargs):
+            raise RuntimeError("cannot schedule new futures after interpreter shutdown")
+    q = random_records[0]
+    want = [bits(r) for r in score_assemblies(q, random_records[:12], system)]
+    with mock.patch.object(assembly, "ThreadPoolExecutor", Closed):
+        assert [bits(r) for r in score_assemblies(q, random_records[:12], system, num_workers=4)] == want
+    assert not _scoring_threads()
+
+
+def test_the_number_of_threads(random_records, system):
+    from foldmatch.search import code_alignment
+    from foldmatch.structural.search import rerank_assemblies
+    q = random_records[0]
+    for bad in (-1, True, 2.0, "2"):
+        with pytest.raises(ValueError, match="num_workers"):
+            score_assemblies(q, random_records[:2], system, num_workers=bad)
+        with pytest.raises(ValueError, match="num_workers"):
+            score_stored(q, [], system, num_workers=bad)
+        store = mock.Mock()
+        with pytest.raises(ValueError, match="num_workers"):
+            rerank_assemblies({"q": q}, {"q": (["x"], [0.5])}, store, system, num_workers=bad)
+        store.get.assert_not_called()
+    with mock.patch.object(code_alignment, "_physical_cpus", return_value=64):
+        made = []
+        real = assembly.ThreadPoolExecutor
+
+        def executor(n, **kw):
+            made.append(n)
+            return real(n, **kw)
+        with mock.patch.object(assembly, "ThreadPoolExecutor", executor):
+            for workers in (None, 0, 1, 2, 64):
+                score_assemblies(q, random_records[:12], system, num_workers=workers)
+        assert made == [8, 1, 1, 2, 12]                          # the default at most 8; at most one per target
 
 
 def test_the_fmstruct_library_exports_the_sizes(system):

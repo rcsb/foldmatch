@@ -822,8 +822,8 @@ class CliTest(unittest.TestCase):
                     (["--scoring", "structure", "--top-k", "0"], 2, "at least 1"),
                     (["--align-workers", "2"], 2, "--align-workers applies to the structural Stage 2"),
                     (["--scoring", "structure", "--align-workers", "-1"], 2, "must be >= 0"),
-                    (["--scoring", "structure", "--granularity", "assembly", "--align-workers", "2"], 2,
-                     "needs --granularity chain")):
+                    (["--scoring", "structure", "--granularity", "assembly", "--align-workers", "-1"], 2,
+                     "must be >= 0")):
                 with self.subTest(args=args):
                     r, _ = self._query("structure", *args)
                     self.assertEqual(r.exit_code, code, r.output)
