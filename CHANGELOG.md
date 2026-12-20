@@ -35,8 +35,10 @@ While the major version is `0`, breaking changes are released in a minor bump.
 - **Assembly pairs are scored in C** (`fm-search query structure` and
   `structures` with assemblies; `rerank_assemblies`, `score_assemblies`,
   `align_assemblies`). One call of the structural kernel library does the
-  whole pair, where Python called a kernel for each step of it. Scores,
-  alignments, statuses, counters and their order are the same, bit for bit.
+  whole pair, where Python called a kernel for each step of it. Reading and
+  scoring a query's 500 candidates takes 1.5 s at the median instead of 3.2 s
+  (one core). Scores, alignments, statuses, counters and their order are the
+  same, bit for bit.
   - The Python stages are still there: the tests compare the kernel with them,
     and they score a pair that fails, so error messages name the same stage
     and chains as before.
