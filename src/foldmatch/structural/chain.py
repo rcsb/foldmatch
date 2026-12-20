@@ -20,11 +20,18 @@ Steps 2-4 run natively, one call per chunk (:func:`_score_pairs`: fmstruct's ``f
 score (a side not in :class:`ChainSide`'s documented layout, a row or CA index numpy would refuse, a kernel status
 such as non-finite coordinates) is scored by the per-pair code (:func:`_score`), so its result, or its failure, is
 that code's.
+
+With ``num_workers`` (:func:`score_chains`) a query's targets are scored in slices on threads of this process: the
+kernels run without Python's global lock. A pair's values depend only on the pair, so they are the same for every
+``chunk`` and number of threads.
 """
 from __future__ import annotations
 
+import functools
+import queue
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import List, Optional, Sequence, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -36,18 +43,37 @@ from foldmatch.structural.tmscore import BoundedTM, Transform, tm_score_bounded
 MIN_PAIRS = 3
 #: Targets per fmsw call.
 CHUNK = 2000
+#: The most similarity cells (query length x target lengths) of a thread's slice, a fraction of a second: an error or
+#: Ctrl-C waits for the slices that run. A pair with more is a slice of its own.
+SLICE_CELLS = 1 << 26
+#: The most threads ``num_workers=None`` uses: a search of the default 500 candidates got slower with more.
+MAX_DEFAULT_WORKERS = 8
 
 #: A residue's key in alignments: (chain name, residue number, insertion code; "" = none).
 ResidueKey = Tuple[str, int, str]
 
 
-@dataclass(frozen=True)
+def _record_keys(records: Sequence[ChainRecord]) -> Tuple[ResidueKey, ...]:
+    return tuple((rec.name, k[0], k[1]) for rec in records for k in rec.row_keys())
+
+
 class ChainSide:
     """One side's residue map: ``row_ca`` int64 ``[L]`` (each code row's index among the residues with a CA, ``-1``
-    for none), ``ca`` float64 ``[n_ca, 3]`` C-contiguous, and ``keys``, each row's :data:`ResidueKey`."""
-    row_ca: np.ndarray
-    ca: np.ndarray
-    keys: Tuple[ResidueKey, ...]
+    for none), ``ca`` float64 ``[n_ca, 3]`` C-contiguous, and ``keys``, each row's :data:`ResidueKey` (or a function
+    that makes them, called when they are first read: the scores do not need them)."""
+
+    def __init__(self, row_ca: np.ndarray, ca: np.ndarray,
+                 keys: Union[Tuple[ResidueKey, ...], Callable[[], Tuple[ResidueKey, ...]]]):
+        self.row_ca = row_ca
+        self.ca = ca
+        self._keys = keys
+
+    @property
+    def keys(self) -> Tuple[ResidueKey, ...]:
+        keys = self._keys                       # read once: another thread may be making them too
+        if callable(keys):
+            keys = self._keys = keys()
+        return keys
 
     @property
     def n_rows(self) -> int:
@@ -60,16 +86,16 @@ class ChainSide:
     @classmethod
     def from_records(cls, records: Sequence[ChainRecord]) -> "ChainSide":
         """The rows of ``records`` in order (several records: their ``row_ca`` shifted by the CAs before them)."""
-        row_ca, ca, keys, off = [], [], [], 0
+        records = tuple(records)
+        row_ca, ca, off = [], [], 0
         for rec in records:
             r = np.asarray(rec.row_ca, dtype=np.int64)
             row_ca.append(np.where(r >= 0, r + off, -1))
             ca.append(np.asarray(rec.ca, dtype=np.float64))
-            keys.extend((rec.name, k[0], k[1]) for k in rec.row_keys())
             off += rec.n_ca
         return cls(row_ca=np.concatenate(row_ca) if row_ca else np.zeros(0, np.int64),
                    ca=np.ascontiguousarray(np.concatenate(ca) if ca else np.zeros((0, 3))),
-                   keys=tuple(keys))
+                   keys=functools.partial(_record_keys, records))
 
     @classmethod
     def from_geometry(cls, geometry: ChainGeometry) -> "ChainSide":
@@ -277,32 +303,75 @@ def _query_prep(query: ChainQuery, kern) -> np.ndarray:
                             f"{e}") from e
 
 
+def _on_threads(fn, slices: Sequence[Tuple[int, int]], workers: int) -> None:
+    """``fn(c0, c1)`` of every slice on ``workers`` threads. After an error the slices not started yet are dropped and
+    those running end. The slices start in order, so the error raised is the one a loop over ``slices`` meets first."""
+    from foldmatch.search import code_alignment, swkern
+    from foldmatch.search.alignment import submit
+
+    def task(c0, c1):
+        try:
+            fn(c0, c1)
+        finally:
+            swkern.default_workspace().release(code_alignment.WORKSPACE_KEEP_BYTES)     # this thread's buffers
+
+    done: "queue.SimpleQueue" = queue.SimpleQueue()
+    ended = []                                                      # (slice number, None, its error or None)
+    executor = ThreadPoolExecutor(workers, thread_name_prefix="foldmatch-chain")
+    try:
+        for i, (c0, c1) in enumerate(slices):
+            submit(executor, done, i, task, c0, c1)
+        while len(ended) < len(slices) and not (ended and ended[-1][2]):
+            ended.append(done.get())
+    finally:
+        executor.shutdown(cancel_futures=True)
+    while not done.empty():
+        ended.append(done.get())
+    errors = [(isinstance(error, Exception), i, error) for i, _, error in ended if error is not None]
+    if errors:                                                      # KeyboardInterrupt and SystemExit first
+        raise min(errors, key=lambda e: e[:2])[2]
+
+
+def worker_threads(num_workers: Optional[int]) -> int:
+    """The threads ``num_workers`` asks for: ``0`` or ``1`` the calling thread alone, ``N > 1`` N threads, ``None`` one
+    per physical core, at most :data:`MAX_DEFAULT_WORKERS`. Anything else is a ``ValueError``. More than one widens
+    the process's CPU affinity, as Stage 2 of a sequence query does."""
+    from foldmatch.search.code_alignment import CodeAlignmentPool
+    n = CodeAlignmentPool(num_workers).workers()
+    return min(n, MAX_DEFAULT_WORKERS) if num_workers is None else n
+
+
 def score_chains(query: ChainQuery, targets: Sequence[ChainTarget], system, *, kernel=None,
                  library: Optional[native.Library] = None, chunk: int = CHUNK,
-                 on_error: str = "raise") -> ChainScores:
+                 on_error: str = "raise", num_workers: Optional[int] = 1) -> ChainScores:
     """The chain path's scores of ``query`` against every target (module docstring).
 
     ``on_error`` (:mod:`foldmatch.structural.failures`): what a failure of one pair does. ``"raise"`` (the default)
     raises :class:`~foldmatch.errors.PairScoringError` naming the pair and the stage (``"code alignment"``,
-    ``"TM-score"``); ``"warn"`` logs one WARNING for the pair and scores it 0 with status ``error``. A chunk of
-    targets whose code alignment fails is aligned again one target per call, so the failure is the pair's that fails
-    alone, and every other pair's bits are those of the chunked call (a chunk whose targets all align alone logs one
-    WARNING with the chunk's exception). Only ``Exception`` is handled: KeyboardInterrupt
-    and SystemExit propagate. The query's kernel prep is not a pair's: query encodings it refuses (NaN or Inf) raise
-    :class:`~foldmatch.errors.InternalError`. No summary is logged (the rerank's). Another ``on_error`` is a
-    ``ValueError``.
+    ``"TM-score"``), of the first pair that fails in the order of ``targets``; ``"warn"`` logs one WARNING for the
+    pair and scores it 0 with status ``error``. A chunk of targets whose code alignment fails is aligned again one
+    target per call, so the failure is the pair's that fails alone, and every other pair's bits are those of the
+    chunked call (a chunk whose targets all align alone logs one WARNING with the chunk's exception). Only
+    ``Exception`` is handled: KeyboardInterrupt and SystemExit propagate. The query's kernel prep is not a pair's:
+    query encodings it refuses (NaN or Inf) raise :class:`~foldmatch.errors.InternalError`. No summary is logged (the
+    rerank's). Another ``on_error`` is a ``ValueError``.
+
+    ``num_workers``: the threads that score (:func:`worker_threads`; default: the calling thread alone). They change
+    no value; the WARNINGs of several failed pairs can come in another order. Each thread needs about 5 bytes per
+    residue pair of the longest pair it aligns (up to 1.3 GiB for the longest the kernel takes).
 
     Runs with BLAS at one thread (``code_alignment._in_process_regime``): the limit is process-wide, so other threads
     of the process run BLAS at one thread while the call is active."""
     from foldmatch.search import code_alignment
     from foldmatch.structural.failures import check_on_error
     mode = check_on_error(on_error)
+    workers = worker_threads(num_workers)
     with code_alignment._in_process_regime():
-        return _score_chains(query, targets, system, kernel, library, int(chunk), mode)
+        return _score_chains(query, targets, system, kernel, library, int(chunk), mode, workers)
 
 
-def _score_chains(query, targets, system, kernel, library, chunk, on_error) -> ChainScores:
-    from foldmatch.search import swkern
+def _score_chains(query, targets, system, kernel, library, chunk, on_error, workers) -> ChainScores:
+    from foldmatch.search import code_alignment, swkern
     from foldmatch.structural.failures import logger, pair_failed
     kern = kernel or swkern.load()
     lib = library or native.load()
@@ -348,8 +417,10 @@ def _score_chains(query, targets, system, kernel, library, chunk, on_error) -> C
     table = swkern.query_table(_query_prep(query, kern), kern)   # S6 table: once per query, for every align call
     qp = table.qp                                       # its read-only copy: each call's table check is an identity
     codes, starts, lens = _layout(targets)
-    for c0 in range(0, n, chunk):
-        js = np.arange(c0, min(n, c0 + chunk))
+
+    def score_slice(c0, c1):
+        """Targets ``c0`` to ``c1``: one ``align`` call. Writes only those targets' values."""
+        js = np.arange(c0, c1)
         try:
             r = swkern.align(qp, codes, starts[js], params, lengths=lens[js], table=table, kernel=kern)
         except Exception as chunk_exc:  # noqa: BLE001 -- a chunk's failure: each of its pairs alone says whose it is
@@ -367,7 +438,7 @@ def _score_chains(query, targets, system, kernel, library, chunk, on_error) -> C
                 logger.warning(f"structural Stage 2: code alignment of {len(js)} target(s) of query {query.id} "
                                f"failed as one call ({type(chunk_exc).__name__}: {chunk_exc}); each aligned alone")
                 logger.debug("structural Stage 2: traceback of the failed chunk", exc_info=chunk_exc)
-            continue
+            return
         cq, ct, cn, code = _score_pairs(query.side, [targets[j].side for j in js.tolist()], r, lib)
         ok = code == 0
         if ok.any():
@@ -375,6 +446,18 @@ def _score_chains(query, targets, system, kernel, library, chunk, on_error) -> C
             qtm[jo], ttm[jo], n_aligned[jo], sw[jo] = cq[ok], ct[ok], cn[ok], r.scores[ok]
         for k in np.flatnonzero(~ok).tolist():                    # skipped, and the pairs left to the per-pair code
             scored(int(js[k]), r, k)
+
+    slices = [(0, n)]
+    if workers > 1:
+        n_rows, rows = len(qp), lens.tolist()
+        cells = code_alignment.target_task_cells(n_rows * sum(rows), workers, SLICE_CELLS)
+        slices = code_alignment.plan_chunks(n_rows, rows, cells)
+    slices = [(c0, min(c1, c0 + chunk)) for k0, c1 in slices for c0 in range(k0, c1, chunk)]
+    if workers > 1 and len(slices) > 1:
+        _on_threads(score_slice, slices, min(workers, len(slices)))
+    else:
+        for c0, c1 in slices:
+            score_slice(c0, c1)
     return ChainScores(qtm, ttm, n_aligned, sw, status, tuple(reason))
 
 
