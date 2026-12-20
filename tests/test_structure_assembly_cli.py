@@ -305,7 +305,7 @@ class AssemblyQueryCliTest(_Databases):
                     del seen[:]
                     r, path = self._asm(command, *args)
                     self.assertEqual(r.exit_code, 0, r.output)
-                    self.assertEqual(set(seen), {int(args[1]) or 1 if args else chain.worker_threads(None)})
+                    self.assertEqual(set(seen), {int(args[1]) or 1 if args else chain.worker_threads(None, assembly.MAX_DEFAULT_WORKERS)})
                     out[args] = path.read_bytes()
                 self.assertEqual(len(set(out.values())), 1, command)
 

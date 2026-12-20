@@ -13,13 +13,14 @@ While the major version is `0`, breaking changes are released in a minor bump.
 - **Structure searches score a query's candidates on several threads**, chains
   and assemblies (`query structure` and `query structures` with
   `--scoring structure`). `--align-workers` sets how many (default: one per
-  physical core, at most 8, widening any scheduler `--cpu-bind` pinning; 0 or
-  1: one thread, with the pinning kept), and so does `num_workers` in
-  `rerank_chains`, `score_chains`, `rerank_assemblies`, `score_assemblies` and
-  `score_stored` (default 1). Hits, values and their order are the same.
-  Reading and scoring a query's 500 assembly candidates takes 0.25 s at the
-  median and 0.8 s at the 99th percentile on 8 threads, against 1.3 s and
-  5.2 s on one (64 PDB queries, AMD EPYC 7763 cores).
+  physical core, at most 8 for chains and 16 for assemblies, widening any
+  scheduler `--cpu-bind` pinning; 0 or 1: one thread, with the pinning kept),
+  and so does `num_workers` in `rerank_chains`, `score_chains`,
+  `rerank_assemblies`, `score_assemblies` and `score_stored` (default 1).
+  Hits, values and their order are the same. Reading and scoring a query's
+  500 assembly candidates takes 0.17 s at the median and 0.44 s at the 99th
+  percentile on 16 threads and 0.25 s and 0.8 s on 8, against 1.3 s and 5.2 s
+  on one (64 PDB queries, AMD EPYC 7763 cores).
   - Assembly targets start largest first, so that one large pair does not
     finish alone at the end. A pair's time limit is wall-clock time: with more
     threads than cores it comes sooner.

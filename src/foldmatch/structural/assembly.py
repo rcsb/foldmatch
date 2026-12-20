@@ -53,6 +53,10 @@ from foldmatch.structural.outcome import Deadline, PairTimeout, Where, check_tim
 from foldmatch.structural.records import NO_INS_CODE, ChainGeometry, ChainRecord
 from foldmatch.structural.tmscore import Transform
 
+#: The most threads ``num_workers=None`` uses: a query's 500 candidates took 0.17 s at the median on 16 threads
+#: against 0.25 s on 8 (AMD EPYC 7763 cores).
+MAX_DEFAULT_WORKERS = 16
+
 #: A chain of an assembly: ``(name, copy)`` (copy = biotite ``sym_id``, 0 when absent).
 ChainKey = Tuple[str, int]
 #: A residue of an assembly in alignments: ``(chain name, copy, residue number, insertion code; "" = none)``.
@@ -656,7 +660,7 @@ def score_assemblies(query: AssemblyRecord, targets: Sequence[AssemblyRecord], s
 
     ``num_workers``: the threads that score the targets (:func:`~foldmatch.structural.chain.worker_threads`: 0 or 1 one
     thread, the default; ``None`` one per physical core, at most
-    :data:`~foldmatch.structural.chain.MAX_DEFAULT_WORKERS`). They change no value; the WARNINGs of several pairs can
+    :data:`MAX_DEFAULT_WORKERS`, 16). They change no value; the WARNINGs of several pairs can
     come in another order, and a pair's time limit is wall-clock time, so more threads than cores make it come
     sooner.
 
@@ -666,7 +670,7 @@ def score_assemblies(query: AssemblyRecord, targets: Sequence[AssemblyRecord], s
     from foldmatch.structural.chain import worker_threads
     targets = list(targets)
     mode, kappa, time_limit = _check_args(query, targets, system, kappa, time_limit, on_error)
-    workers = worker_threads(num_workers)
+    workers = worker_threads(num_workers, MAX_DEFAULT_WORKERS)
     with code_alignment._in_process_regime():
         run = _make_run(query, system, kappa, time_limit, mode, kernel, library, _trace, _clock)
         return [row for row, _ in _score_pairs(run, [_Target(t.id, t.chains, t) for t in targets], workers=workers)]
@@ -683,7 +687,7 @@ def score_stored(query: AssemblyRecord, targets: Sequence[Tuple[str, Sequence[Ch
     from foldmatch.search import code_alignment
     from foldmatch.structural.chain import worker_threads
     mode, kappa, time_limit = _check_args(query, [], system, kappa, time_limit, on_error)
-    workers = worker_threads(num_workers)
+    workers = worker_threads(num_workers, MAX_DEFAULT_WORKERS)
     with code_alignment._in_process_regime():
         run = _make_run(query, system, kappa, time_limit, mode, kernel, library, None, None)
         return [row for row, _ in _score_pairs(run, [_Target(str(i), tuple(records)) for i, records in targets],

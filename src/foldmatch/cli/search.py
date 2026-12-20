@@ -203,7 +203,7 @@ _ON_PAIR_ERROR_HELP = (
 )
 _STRUCTURE_ALIGN_WORKERS_HELP = (
     "Under --scoring structure: number of threads that score a query's candidates (chains or assemblies); 0 or 1 "
-    "scores them in one thread. Default: one per physical core, at most 8 (widening any scheduler --cpu-bind "
+    "scores them in one thread. Default: one per physical core, at most 8 for chains and 16 for assemblies (widening any scheduler --cpu-bind "
     "pinning; 0 or 1 keeps it). The hits are the same for any number. "
     "Each thread needs about 5 bytes per residue pair of the chain pair it aligns (up to 1.3 GiB for the longest "
     "pairs aligned, 2^28 residue pairs)."

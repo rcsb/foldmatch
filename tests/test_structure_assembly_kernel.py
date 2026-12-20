@@ -27,7 +27,7 @@ import pytest
 import structure_assembly_cases as C
 from foldmatch import _native
 from foldmatch.errors import PairScoringError
-from foldmatch.structural import assembly, assembly_kernel, mapper, native, polish, stepone, tmscore
+from foldmatch.structural import assembly, assembly_kernel, chain, mapper, native, polish, stepone, tmscore
 from foldmatch.structural import system as structure_system
 from foldmatch.structural.assembly import (AssemblyChain, AssemblyRecord, align_assemblies, score_assemblies,
                                             score_stored)
@@ -636,8 +636,11 @@ def test_the_number_of_threads(random_records, system):
             return real(n, **kw)
         with mock.patch.object(assembly, "ThreadPoolExecutor", executor):
             for workers in (None, 0, 1, 2, 64):
-                score_assemblies(q, random_records[:12], system, num_workers=workers)
-        assert made == [8, 1, 1, 2, 12]                          # the default at most 8; at most one per target
+                score_assemblies(q, random_records[:20], system, num_workers=workers)
+        assert made == [16, 1, 1, 2, 20]                         # the default at most 16; at most one per target
+    with mock.patch.object(code_alignment, "_physical_cpus", return_value=64):
+        assert (assembly.MAX_DEFAULT_WORKERS, chain.worker_threads(None),
+                chain.worker_threads(None, assembly.MAX_DEFAULT_WORKERS)) == (16, 8, 16)
 
 
 def test_the_fmstruct_library_exports_the_sizes(system):

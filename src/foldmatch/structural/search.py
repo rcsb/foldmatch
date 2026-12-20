@@ -180,18 +180,19 @@ def rerank_assemblies(queries: Mapping[str, "AssemblyRecord"],
     ``min_tm``: keep only hits with ``tm >= min_tm`` (every status; a pair scored 0 is dropped when ``min_tm > 0``);
     ``on_error``: ``"raise"`` or ``"warn"`` (module docstring); ``time_limit``: seconds per pair (``None``: 600 s up
     to 24 kept chains on both sides, else 3,600 s; ``math.inf`` disables it); ``num_workers``: the threads that score
-    a query's targets, as in :func:`rerank_chains`. The hits are the same. The summaries count every pair, before
-    ``min_tm``.
+    a query's targets, as in :func:`rerank_chains` but ``None`` uses at most
+    :data:`~foldmatch.structural.assembly.MAX_DEFAULT_WORKERS` (16). The hits are the same. The summaries count every
+    pair, before ``min_tm``.
 
     Runs with BLAS at one thread for the whole call (process-wide while it is active)."""
     from foldmatch.search import code_alignment, swkern
     from foldmatch.structural import native
-    from foldmatch.structural.assembly import score_stored
+    from foldmatch.structural.assembly import MAX_DEFAULT_WORKERS, score_stored
     from foldmatch.structural.failures import check_on_error
     from foldmatch.structural.outcome import check_time_limit
     mode = check_on_error(on_error)
     time_limit = check_time_limit(time_limit)               # a ValueError before any store read or pair
-    workers = worker_threads(num_workers)
+    workers = worker_threads(num_workers, MAX_DEFAULT_WORKERS)
     kern, lib = swkern.load(), native.load()
     out: Dict[str, List[AssemblyStructureHit]] = {}
     total = n_timeout = n_empty = n_sw_skipped = n_sw_skipped_pairs = 0

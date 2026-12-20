@@ -46,7 +46,8 @@ CHUNK = 2000
 #: The most similarity cells (query length x target lengths) of a thread's slice, a fraction of a second: an error or
 #: Ctrl-C waits for the slices that run. A pair with more is a slice of its own.
 SLICE_CELLS = 1 << 26
-#: The most threads ``num_workers=None`` uses: a search of the default 500 candidates got slower with more.
+#: The most threads ``num_workers=None`` uses for chains: a search of the default 500 candidates got slower with
+#: more (assemblies: :data:`foldmatch.structural.assembly.MAX_DEFAULT_WORKERS`).
 MAX_DEFAULT_WORKERS = 8
 
 #: A residue's key in alignments: (chain name, residue number, insertion code; "" = none).
@@ -332,13 +333,13 @@ def _on_threads(fn, slices: Sequence[Tuple[int, int]], workers: int) -> None:
         raise min(errors, key=lambda e: e[:2])[2]
 
 
-def worker_threads(num_workers: Optional[int]) -> int:
+def worker_threads(num_workers: Optional[int], cap: int = MAX_DEFAULT_WORKERS) -> int:
     """The threads ``num_workers`` asks for: ``0`` or ``1`` the calling thread alone, ``N > 1`` N threads, ``None`` one
-    per physical core, at most :data:`MAX_DEFAULT_WORKERS`. Anything else is a ``ValueError``. More than one widens
+    per physical core, at most ``cap``. Anything else is a ``ValueError``. More than one widens
     the process's CPU affinity, as Stage 2 of a sequence query does."""
     from foldmatch.search.code_alignment import CodeAlignmentPool
     n = CodeAlignmentPool(num_workers).workers()
-    return min(n, MAX_DEFAULT_WORKERS) if num_workers is None else n
+    return min(n, cap) if num_workers is None else n
 
 
 def score_chains(query: ChainQuery, targets: Sequence[ChainTarget], system, *, kernel=None,
