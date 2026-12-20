@@ -18,7 +18,7 @@ While the major version is `0`, breaking changes are released in a minor bump.
   and so does `num_workers` in `rerank_chains`, `score_chains`,
   `rerank_assemblies`, `score_assemblies` and `score_stored` (default 1).
   Hits, values and their order are the same. Reading and scoring a query's
-  500 assembly candidates takes 0.17 s at the median and 0.44 s at the 99th
+  500 assembly candidates takes 0.18 s at the median and 0.46 s at the 99th
   percentile on 16 threads and 0.25 s and 0.8 s on 8, against 1.3 s and 5.2 s
   on one (64 PDB queries, AMD EPYC 7763 cores).
   - Assembly targets start largest first, so that one large pair does not

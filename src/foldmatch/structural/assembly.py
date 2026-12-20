@@ -53,7 +53,7 @@ from foldmatch.structural.outcome import Deadline, PairTimeout, Where, check_tim
 from foldmatch.structural.records import NO_INS_CODE, ChainGeometry, ChainRecord
 from foldmatch.structural.tmscore import Transform
 
-#: The most threads ``num_workers=None`` uses: a query's 500 candidates took 0.17 s at the median on 16 threads
+#: The most threads ``num_workers=None`` uses: a query's 500 candidates took 0.18 s at the median on 16 threads
 #: against 0.25 s on 8 (AMD EPYC 7763 cores).
 MAX_DEFAULT_WORKERS = 16
 
