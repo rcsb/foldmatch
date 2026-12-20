@@ -1,8 +1,9 @@
 import logging
 import math
 import os
-import sys
+import queue
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple, Union
 
@@ -58,9 +59,9 @@ _ROBINSON_FREQUENCIES = {
 }
 
 # Which output columns require an expensive per-hit string, so the aligner can
-# skip materializing (and pickling back) anything the active format never asks
-# for. The columns themselves are declared and rendered in :mod:`output`; this
-# is purely the compute-side gate.
+# skip materializing anything the active format never asks for. The columns
+# themselves are declared and rendered in :mod:`output`; this is purely the
+# compute-side gate.
 @dataclass(frozen=True)
 class _FieldNeeds:
     """Which heavy per-hit strings the requested columns actually require."""
@@ -95,16 +96,13 @@ def _available_cpus() -> int:
         return os.cpu_count() or 1
 
 
-def _pool_start_method() -> str:
-    """Start method of the Stage-2 worker pool: the platform default up to Python 3.13.
-
-    That is ``'fork'`` on Linux (and other POSIX systems) and ``'spawn'`` on
-    macOS and Windows. Pinned through ``multiprocessing.get_context`` instead of
-    inherited, so Python 3.14's switch of the POSIX default to ``'forkserver'``
-    (or a ``set_start_method`` call by an embedding application) cannot silently
-    change how the workers start.
-    """
-    return "spawn" if sys.platform in ("darwin", "win32") else "fork"
+def _biotite_align():
+    """``biotite.sequence.align``, imported when first needed and after the
+    package that contains it. ``biotite.sequence`` imports it too, so two
+    threads that import the two in different orders fail with a deadlock."""
+    import biotite.sequence  # noqa: F401
+    import biotite.sequence.align as align
+    return align
 
 
 def _resolve_num_workers(requested: Optional[int], n_tasks: int) -> int:
@@ -118,9 +116,9 @@ def _expand_cpu_affinity(purpose: str = "alignment") -> int:
 
     A process launched under a binding scheduler (e.g. NERSC ``srun`` pins each
     of N tasks to cpu_count/N cores) inherits a narrow mask; Stage-2 runs single-
-    process on rank 0 and would otherwise see only that slice. Widening lets it
-    (and its forked pool workers) use the whole node, so this must run *before*
-    the pool is created.
+    process on rank 0 and would otherwise see only that slice. The mask is the
+    calling thread's, and the threads it starts inherit it, so this must run
+    *before* the workers are started.
 
     This is safe even on shared/allocated machines: the kernel intersects the
     requested set with the process's cpuset cgroup, so ``sched_setaffinity``
@@ -169,39 +167,45 @@ _MMSEQS_BLOSUM62_BACKGROUND = (
 # Window over which the local composition is measured: [i-20, i+20).
 _COMP_BIAS_WINDOW = 40
 
-# Per-process globals populated by the multiprocessing initializer so the
-# kernel and the substitution matrix are loaded once per worker.
-# The integer kernel (swint.IntKernel) and biotite's BLOSUM62 as an int32
-# 24x24 table in swint.ALPHABET order (the rows of every query profile).
-_INT_KERNEL: Optional["swint.IntKernel"] = None
-_INT_MATRIX: Optional[np.ndarray] = None
-# Positive gap costs (open, extend), as the kernel takes them.
-_GAP_COSTS: Tuple[int, int] = (11, 1)
-# Karlin-Altschul E-value estimator (biotite) and the subject-DB residue total,
-# also per-process. _ESTIMATOR is None unless significance_mode='sampled'.
-_ESTIMATOR = None
-_DB_RESIDUES: Optional[int] = None
-# Calibrated ALP parameter set; None unless significance_mode='default'.
-_ALP = None
-# The active lambda/K (calibrated or sampled), kept so the bit score can be
-# computed directly. None when significance is not being computed at all —
-# this is the single gate for "is significance on?".
-_LAMBDA: Optional[float] = None
-_K: Optional[float] = None
-# Which heavy per-hit strings the active output format requires; set per-process
-# by the pool initializer so workers only build (and pickle back) what's needed.
-_OUTPUT_NEEDS: "_FieldNeeds" = _FieldNeeds(False, False, False, False, False)
-# Compositional bias correction scale, or None when the correction is off; set
-# per-process by the pool initializer.
-_COMP_BIAS_SCALE: Optional[float] = None
-# A pool worker whose initializer failed keeps the error here and every task it
-# gets raises it: an initializer that raised would make multiprocessing.Pool
-# start a new worker for ever, and Stage 2 would hang instead of failing.
-_INIT_ERROR: Optional[BaseException] = None
+
+@dataclass(frozen=True)
+class _RunState:
+    """What every task of one run needs (:func:`_run_state`). It is passed to :func:`_align_query`, never kept in a
+    module global: the threads of a run share one, and several runs can align at once, each with its own options."""
+    # The integer kernel (swint.IntKernel) and biotite's BLOSUM62 as an int32
+    # 24x24 table in swint.ALPHABET order (the rows of every query profile).
+    kernel: "swint.IntKernel"
+    matrix: np.ndarray
+    # Positive gap costs (open, extend), as the kernel takes them.
+    gap_costs: Tuple[int, int]
+    # Which heavy per-hit strings the active output format requires, so a task
+    # only builds what's needed.
+    needs: _FieldNeeds
+    # The active lambda/K (calibrated or sampled), kept so the bit score can be
+    # computed directly. None when significance is not being computed at all —
+    # this is the single gate for "is significance on?".
+    lam: Optional[float]
+    k: Optional[float]
+    # Calibrated ALP parameter set; None unless significance_mode='default'.
+    alp: Optional["karlin_altschul.AlpParams"]
+    # Karlin-Altschul E-value estimator (biotite); None unless
+    # significance_mode='sampled'.
+    estimator: Optional[object]
+    # The subject database's residue total (the E-value's search space).
+    db_residues: Optional[int]
+    # Compositional bias correction scale, or None when the correction is off.
+    comp_bias_scale: Optional[float]
+    # (min_seq_identity, min_coverage, max_evalue): the hits to build, or None
+    # for every candidate.
+    thresholds: Optional[Tuple[float, float, Optional[float]]] = None
+
+
 # Cell-based dispatch (as the esm-codes Stage 2): tasks of contiguous candidates
-# of at most max(floor, total / (TASKS_PER_WORKER * workers)) DP cells, queued
-# longest first.
+# of at most max(floor, total / (TASKS_PER_WORKER * workers)) DP cells, and at
+# most the cap, queued longest first. An error or Ctrl-C waits for the tasks that
+# run: the cap (well under a second of one core) keeps that short.
 _TASK_CELLS_FLOOR = 1 << 20
+_TASK_CELLS_CAP = 1 << 30
 _TASKS_PER_WORKER = 4
 # MMseqs2's (integer BLOSUM62, background) pair for the correction, built lazily.
 _MMSEQS_SCORING: Optional[Tuple[np.ndarray, np.ndarray]] = None
@@ -298,7 +302,7 @@ def _mmseqs_blosum62() -> Tuple[np.ndarray, np.ndarray]:
     """
     global _MMSEQS_SCORING
     if _MMSEQS_SCORING is None:
-        import biotite.sequence.align as align
+        align = _biotite_align()
         std = align.SubstitutionMatrix.std_protein_matrix()
         idx = [std.get_alphabet1().encode(c) for c in _MMSEQS_ALPHABET[:20]]
         matrix = np.full((21, 21), -1, dtype=np.int64)
@@ -381,7 +385,7 @@ def _estimate_lambda_k(
     docstring). Seeded for reproducibility.
     """
     import biotite.sequence as seq
-    import biotite.sequence.align as align
+    align = _biotite_align()
     alphabet = seq.ProteinSequence.alphabet
     np.random.seed(seed)
     estimator = align.EValueEstimator.from_samples(
@@ -423,51 +427,44 @@ def _bit_score(score: int, lam: float, k: float) -> float:
     return (lam * score - math.log(k)) / math.log(2.0)
 
 
-def _worker_init(gap_open: int, gap_extend: int, lam: Optional[float], k: Optional[float],
-                 db_residues: Optional[int], alp_params=None, needs: Optional["_FieldNeeds"] = None,
-                 comp_bias_scale: Optional[float] = None, isa: Optional[str] = None):
-    """Set what every task needs, once per process: the kernel of ``isa`` (the
-    one the parent loaded; ``None`` dispatches), the matrix, the gap costs, the
-    significance parameters and the output needs. The serial path calls it
-    in-process, where an error is raised at once; see :func:`_pool_worker_init`."""
-    global _INT_KERNEL, _INT_MATRIX, _GAP_COSTS, _ESTIMATOR, _DB_RESIDUES, _LAMBDA, _K, _ALP, _OUTPUT_NEEDS
-    global _COMP_BIAS_SCALE, _INIT_ERROR
-    import biotite.sequence.align as align
-    _INIT_ERROR = None
-    _OUTPUT_NEEDS = needs if needs is not None else _FieldNeeds(False, False, False, False, False)
-    _INT_KERNEL = swint.load(isa)
+def _run_state(gap_open: int, gap_extend: int, lam: Optional[float], k: Optional[float],
+               db_residues: Optional[int], alp_params=None, needs: Optional["_FieldNeeds"] = None,
+               comp_bias_scale: Optional[float] = None, isa: Optional[str] = None,
+               thresholds: Optional[Tuple[float, float, Optional[float]]] = None) -> _RunState:
+    """The :class:`_RunState` of a run: the kernel of ``isa`` (``None``
+    dispatches), the matrix, the gap costs, the significance parameters and the
+    output needs."""
+    align = _biotite_align()
+    kernel = swint.load(isa)
     matrix = align.SubstitutionMatrix.std_protein_matrix()  # BLOSUM62
     if "".join(matrix.get_alphabet1().get_symbols()) != swint.ALPHABET:
         raise RuntimeError("biotite's protein alphabet differs from the kernel's code order (swint.ALPHABET)")
-    _INT_MATRIX = np.ascontiguousarray(matrix.score_matrix(), dtype=np.int32)
-    # The kernel charges a length-L gap as open + (L-1)*extend, biotite's and
-    # MMseqs2's convention, so 11/1 here is the scoring system the hardcoded
-    # lambda/K were shipped with. The sign of a cost is ignored, as it always was.
-    _GAP_COSTS = (abs(gap_open), abs(gap_extend))
-    _ALP = alp_params
+    estimator = None
     if alp_params is not None:
-        _ESTIMATOR = None
-        _LAMBDA, _K = alp_params.lam, alp_params.k
-    else:
-        _ESTIMATOR = align.EValueEstimator(lam, k) if lam is not None else None
-        _LAMBDA, _K = lam, k
-    _DB_RESIDUES = db_residues
-    _COMP_BIAS_SCALE = comp_bias_scale
+        lam, k = alp_params.lam, alp_params.k
+    elif lam is not None:
+        estimator = align.EValueEstimator(lam, k)
+    return _RunState(
+        kernel=kernel,
+        matrix=np.ascontiguousarray(matrix.score_matrix(), dtype=np.int32),
+        # The kernel charges a length-L gap as open + (L-1)*extend, biotite's and
+        # MMseqs2's convention, so 11/1 here is the scoring system the hardcoded
+        # lambda/K were shipped with. The sign of a cost is ignored, as it always was.
+        gap_costs=(abs(gap_open), abs(gap_extend)),
+        needs=needs if needs is not None else _FieldNeeds(False, False, False, False, False),
+        lam=lam,
+        k=k,
+        alp=alp_params,
+        estimator=estimator,
+        db_residues=db_residues,
+        comp_bias_scale=comp_bias_scale,
+        thresholds=thresholds,
+    )
 
 
-def _pool_worker_init(*init_args):
-    """The pool's initializer: :func:`_worker_init` with its error kept for the
-    tasks, which raise it (as the esm-codes Stage 2 does), so a worker that
-    cannot load the kernel fails Stage 2 instead of hanging it."""
-    global _INIT_ERROR
-    try:
-        _worker_init(*init_args)
-    except BaseException as e:  # noqa: BLE001  (re-raised by every task of this worker)
-        _INIT_ERROR = e
-
-
-def _align_query(task):
-    """Align one query against a chunk of its candidate subjects. Runs in a worker.
+def _align_query(task, state: _RunState):
+    """Align one query against a chunk of its candidate subjects, with the run's
+    ``state``. Runs in a worker thread, or in the caller's.
 
     The chunk may be all of a query's candidates or a slice of them (see
     :func:`_chunk_candidate_tasks`); either way the query profile is built once
@@ -475,8 +472,6 @@ def _align_query(task):
     partial hit list is returned, keyed by ``query_id`` so the caller can
     regroup a query that was split across several chunks.
     """
-    if _INIT_ERROR is not None:
-        raise _INIT_ERROR
     query_id, query_seq, candidates = task
     qbytes = _sanitized_bytes(query_seq)
     if not qbytes:
@@ -485,11 +480,11 @@ def _align_query(task):
     query_len = len(qbytes)
     qcodes = swint.codes_of(qbytes)
     bias = None
-    if _COMP_BIAS_SCALE is not None:
+    if state.comp_bias_scale is not None:
         # Built from the raw sequence so MMseqs2's letter folding (e.g. J->L)
         # applies; sanitize_sequence maps characters 1:1, so positions line up.
-        bias = local_composition_bias(query_seq, _COMP_BIAS_SCALE)
-    qprof = swint.query_profile(qcodes, _INT_MATRIX, bias)
+        bias = local_composition_bias(query_seq, state.comp_bias_scale)
+    qprof = swint.query_profile(qcodes, state.matrix, bias)
     ids: List[str] = []
     embs: List[float] = []
     cleans: List[bytes] = []
@@ -506,21 +501,42 @@ def _align_query(task):
     offs = np.zeros(len(cleans), dtype=np.int64)
     if len(cleans) > 1:
         np.cumsum(lens[:-1], out=offs[1:])
-    needs = _OUTPUT_NEEDS
+    needs = state.needs
     want_ops = needs.cigar or needs.qaln or needs.taln
     res = swint.align_batch(qcodes, qprof, swint.codes_of(b"".join(cleans)), offs, lens,
-                            _GAP_COSTS[0], _GAP_COSTS[1], ops=want_ops, kernel=_INT_KERNEL)
-    rows = res.out.tolist()
+                            state.gap_costs[0], state.gap_costs[1], ops=want_ops, kernel=state.kernel)
     q_seq = query_clean if needs.qseq else None
-    lam, kk, alp, est, db_res = _LAMBDA, _K, _ALP, _ESTIMATOR, _DB_RESIDUES
+    lam, kk, alp, est, db_res = state.lam, state.k, state.alp, state.estimator, state.db_residues
     # Bit scores and database E-values depend only on the score within a task
     # (one query), so each is computed once per distinct score.
     bits_of: Dict[int, Optional[float]] = {}
     evalue_of: Dict[int, Optional[float]] = {}
+
+    def db_evalue(score):
+        if score not in evalue_of:
+            if alp is not None:
+                evalue_of[score] = karlin_altschul.evalue(score, query_len, db_res, alp)
+            else:
+                evalue_of[score] = _evalue_from_log(est.log_evalue(score, query_len, db_res))
+        return evalue_of[score]
+
     hits: List[Hit] = []
-    for idx, (subject_id, emb_score, clean, row) in enumerate(zip(ids, embs, cleans, rows)):
+    for idx, (subject_id, emb_score, clean, row) in enumerate(zip(ids, embs, cleans, res.out.tolist())):
         (score, q_start, q_end, t_start, t_end, aln_len, n_ident, gap_open, n_qgap, n_tgap, _wide) = row
         subject_len = len(clean)
+        if state.thresholds is not None:
+            # Most candidates fail the thresholds. They are left out before
+            # anything else is computed for them: this loop holds the GIL, so
+            # its length limits how many threads can work at a time. A candidate
+            # with no positive-scoring local alignment has an empty trace
+            # (aln_len == 0) and no coordinates; it is not a hit (MMseqs2 never
+            # emits an alnlen=0 / position-0 row).
+            min_identity, min_coverage, max_evalue = state.thresholds
+            if not (aln_len > 0 and n_ident / aln_len >= min_identity
+                    and (aln_len - n_qgap) / query_len >= min_coverage
+                    and (aln_len - n_tgap) / subject_len >= min_coverage
+                    and (max_evalue is None or db_evalue(score) <= max_evalue)):
+                continue
         subject_str = clean.decode("ascii") if (needs.tseq or needs.taln or needs.qaln) else None
         t_seq = subject_str if needs.tseq else None
         # The bit score is computed here so both return paths carry it. None when
@@ -562,15 +578,12 @@ def _align_query(task):
             # space = the whole target DB as one concatenated sequence, exactly as
             # MMseqs2 does (no per-sequence term, no multiply by sequence count).
             if db_res:
-                if score in evalue_of:
-                    evalue = evalue_of[score]
-                else:
-                    evalue = evalue_of[score] = karlin_altschul.evalue(score, query_len, db_res, alp)
+                evalue = db_evalue(score)
         elif est is not None:
             # Sampled/relative-only: biotite's raw K*m*n*exp(-lambda*S), no edge correction.
             pvalue = _pvalue_from_evalue(_evalue_from_log(est.log_evalue(score, query_len, subject_len)))
             if db_res:
-                evalue = _evalue_from_log(est.log_evalue(score, query_len, db_res))
+                evalue = db_evalue(score)
         # Identity is n_ident (aligned pairs with equal residues) over the
         # alignment length ('all') or the shorter full sequence ('shortest'), as
         # biotite's get_sequence_identity counts it; both divide Python ints.
@@ -603,10 +616,33 @@ def _align_query(task):
     return query_id, hits
 
 
-def _align_indexed(item):
-    """Pool entry point: ``(index, task) -> (index, _align_query(task))``."""
-    index, task = item
-    return index, _align_query(task)
+def submit(executor: ThreadPoolExecutor, done: queue.SimpleQueue, tag, fn, *args) -> None:
+    """Run ``fn(*args)`` on a thread of ``executor`` and put ``(tag, result,
+    None)`` or ``(tag, None, error)`` on ``done``.
+
+    The caller waits on ``done`` and not on the executor's futures: their locks
+    are Python objects, and Ctrl-C while the main thread holds one would leave
+    it locked, with the workers waiting for it for ever. Executors refuse new
+    work once the main thread has ended, while the other threads of the process
+    may go on and align; ``fn`` then runs here.
+    """
+    try:
+        executor.submit(_run_task, done, tag, fn, *args)
+    except RuntimeError as e:
+        if not str(e).startswith("cannot schedule new futures"):
+            raise
+        _run_task(done, tag, fn, *args)
+
+
+def _run_task(done: queue.SimpleQueue, tag, fn, *args) -> None:
+    try:
+        done.put((tag, fn(*args), None))
+    except BaseException as e:
+        done.put((tag, None, e))
+
+
+def _align_queries(tasks, state: _RunState):
+    return [_align_query(task, state) for task in tasks]
 
 
 def _chunk_candidate_tasks(tasks, worker_budget: int, tasks_per_worker: int = _TASKS_PER_WORKER,
@@ -617,8 +653,8 @@ def _chunk_candidate_tasks(tasks, worker_budget: int, tasks_per_worker: int = _T
     one worker (every other core idle); splitting a query's candidate list into
     slices lets the pool spread those alignments across all workers. The slice
     budget is ``max(floor_cells, ceil(total_cells / (tasks_per_worker *
-    worker_budget)))`` (``floor_cells`` defaults to :data:`_TASK_CELLS_FLOOR`,
-    enough cells to amortize a task's pickling and its kernel call), with
+    worker_budget)))``, at most :data:`_TASK_CELLS_CAP` (``floor_cells`` defaults
+    to :data:`_TASK_CELLS_FLOOR`, enough cells to amortize a kernel call), with
     ``cells = len(query) * len(subject)`` on the unsanitised strings (an
     estimate for scheduling only); a candidate that alone exceeds the budget is
     its own slice. Returns ``(chunks, cells)`` in query-then-candidate order, so
@@ -637,7 +673,8 @@ def _chunk_candidate_tasks(tasks, worker_budget: int, tasks_per_worker: int = _T
         cells = [n * len(seq) for _, seq, _ in candidates]
         per_task.append(cells)
         total += sum(cells)
-    budget = max(int(floor_cells), -(-total // (max(1, tasks_per_worker) * max(1, worker_budget))))
+    budget = -(-total // (max(1, tasks_per_worker) * max(1, worker_budget)))
+    budget = max(int(floor_cells), min(budget, _TASK_CELLS_CAP))
     chunks, chunk_cells = [], []
     for (query_id, query_seq, candidates), cells in zip(tasks, per_task):
         start, acc = 0, 0
@@ -818,13 +855,14 @@ def align_candidates(
             ``mmseqs search`` (``--comp-bias-corr 1``).
         comp_bias_corr_scale: multiplier applied to the correction before
             rounding (``--comp-bias-corr-scale``, 0-1); ``0`` turns it off.
-        num_workers: process-pool size. ``None`` (default) uses **all** CPUs:
-            it first widens the process CPU-affinity mask (undoing any scheduler
+        num_workers: the threads that align. ``None`` (default) uses **all** CPUs:
+            it first widens the CPU-affinity mask (undoing any scheduler
             ``--cpu-bind`` pinning, kernel-clamped to the cgroup allocation) so a
             binding launcher like ``srun`` can't cap it below the node's cores.
-            ``0`` or ``1`` runs serially in-process. An explicit ``N > 1`` uses
-            N workers (also widening affinity so they can spread). Capped at the
-            number of queries.
+            ``0`` or ``1`` runs serially in the calling thread. An explicit ``N > 1`` uses
+            N threads (also widening affinity so they can spread). A query's
+            candidates are split into tasks, so one query can use several
+            threads; there are never more threads than tasks.
         subject_db_size: total residue count of the subject database, used as the
             search space for the database E-value. If ``None`` (or ``0``, which is
             what an empty store reports), no E-value is reported (the pairwise
@@ -862,7 +900,9 @@ def align_candidates(
 
     The alignments run on the native kernel (:mod:`swint`), loaded before any
     sequence is read: :class:`~foldmatch.search.swkern.KernelError` (with the
-    rebuild command) when it cannot be used. There is no fallback.
+    rebuild command) when it cannot be used. There is no fallback. The
+    workers are threads of this process: the kernel runs without Python's global
+    lock, so they align in parallel.
     """
     start_time = time.perf_counter()
     # An E-value threshold only means something once the significance pass has
@@ -940,7 +980,7 @@ def align_candidates(
 
     # Unless explicitly serial, widen the affinity mask before sizing the pool
     # so a scheduler-pinned rank (e.g. srun-bound) still uses the whole node and
-    # the forked workers inherit the widened mask. Kernel-clamped to the cgroup,
+    # the threads it starts inherit the widened mask. Kernel-clamped to the cgroup,
     # so this can't grab cores outside a real allocation.
     serial = num_workers is not None and num_workers <= 1
     if not serial and tasks:
@@ -948,7 +988,8 @@ def align_candidates(
 
     if comp_bias_scale is not None and tasks:
         logger.info(f"Applying compositional bias correction (scale {comp_bias_scale:g})")
-    init_args = (gap_open, gap_extend, lam, k, subject_db_size, alp_params, needs, comp_bias_scale, kernel.isa)
+    state = _run_state(gap_open, gap_extend, lam, k, subject_db_size, alp_params, needs, comp_bias_scale, kernel.isa,
+                       thresholds=(min_seq_identity, min_coverage, max_evalue))
     if not serial and tasks:
         # Parallelize over (query, subject) *pairs* rather than whole queries by
         # cutting each query's candidate list into slices of about equal DP
@@ -969,59 +1010,58 @@ def align_candidates(
             f"queries in {len(pair_tasks)} chunks across {n_workers} CPU workers "
             f"(kernel {kernel.isa})"
         )
-        import multiprocessing as mp
-        with mp.get_context(_pool_start_method()).Pool(
-            processes=n_workers,
-            initializer=_pool_worker_init,
-            initargs=init_args,
-        ) as pool:
-            # chunksize=1: each slice is its own dispatch unit (we've already
-            # sized them), queued longest first so the largest ones do not end
-            # the run alone. The results are put back by task index, so the
-            # per-query hit lists below are built in input order and the stable
-            # sort sees the same input whatever the completion order.
-            order = sorted(range(len(pair_tasks)), key=lambda i: -chunk_cells[i])
-            raw = [None] * len(pair_tasks)
-            for index, result in pool.imap_unordered(
-                    _align_indexed, [(i, pair_tasks[i]) for i in order], chunksize=1):
-                raw[index] = result
+        # The slices go to the threads longest first, so the largest ones do not
+        # end the run alone, and small ones several at a time, since each
+        # hand-over costs time. The results are put back by task index, so the
+        # per-query hit lists below are built in input order and the stable sort
+        # sees the same input whatever the completion order.
+        raw = [None] * len(pair_tasks)
+        waiting = sorted(range(len(pair_tasks)), key=chunk_cells.__getitem__)
+        group_cells = min(sum(chunk_cells) // (_TASKS_PER_WORKER * n_workers), _TASK_CELLS_CAP)
+        done: queue.SimpleQueue = queue.SimpleQueue()
+        running = 0
+        executor = ThreadPoolExecutor(n_workers, thread_name_prefix="foldmatch-align")
+        try:
+            while waiting or running:
+                # Two groups per thread, so each has its next one queued. The rest
+                # is not handed over yet: at exit, Python waits for what was.
+                while waiting and running < 2 * n_workers:
+                    group = [waiting.pop()]
+                    cells = chunk_cells[group[0]]
+                    while waiting and cells + chunk_cells[waiting[-1]] <= group_cells:
+                        cells += chunk_cells[waiting[-1]]
+                        group.append(waiting.pop())
+                    submit(executor, done, group, _align_queries, [pair_tasks[i] for i in group], state)
+                    running += 1
+                group, aligned, error = done.get()
+                running -= 1
+                if error is not None:
+                    raise error
+                for i, hits in zip(group, aligned):
+                    raw[i] = hits
+        finally:
+            # After an error (or Ctrl-C) the slices not started yet are dropped.
+            executor.shutdown(cancel_futures=True)
     else:
-        _worker_init(*init_args)
-        raw = [_align_query(task) for task in pair_tasks]
+        raw = [_align_query(task, state) for task in pair_tasks]
 
-    # A query may now span several chunks, so accumulate its hits before
-    # filtering/sorting. Pre-seed every query (in prefilter order) so those with
-    # no candidates still map to [] and the result ordering is preserved.
-    per_query: Dict[str, List[Hit]] = {query_id: [] for query_id, _, _ in tasks}
+    # A query may span several chunks, so accumulate its hits before sorting.
+    # Pre-seed every query (in prefilter order) so those with no hits still map
+    # to [] and the result ordering is preserved.
+    results: Dict[str, List[Hit]] = {query_id: [] for query_id, _, _ in tasks}
     for query_id, hits in raw:
-        per_query[query_id].extend(hits)
-
-    results: Dict[str, List[Hit]] = {}
-    for query_id, hits in per_query.items():
-        kept = [
-            hit for hit in hits
-            # A candidate with no positive-scoring local alignment yields an empty
-            # trace (aln_len == 0) and thus no valid coordinates; it is not a hit,
-            # so drop it outright (MMseqs2 never emits an alnlen=0 / position-0
-            # row). This matters when the thresholds below are relaxed to 0.
-            if hit.metrics.aln_len > 0
-            and hit.metrics.identity_aln >= min_seq_identity
-            and min(hit.metrics.query_coverage, hit.metrics.subject_coverage) >= min_coverage
-            # evalue is guaranteed non-None here: a max_evalue forces the
-            # significance pass and a subject_db_size above.
-            and (max_evalue is None or hit.metrics.evalue <= max_evalue)
-        ]
+        results[query_id].extend(hits)
+    for hits in results.values():
         # Rank by bit score (desc), embedding score breaking ties. When
         # significance is disabled there is no bit score, so fall back to the raw
         # alignment score — the same ordering, since the bit score is monotonic
         # in the raw score under the run-wide shared lambda/K.
-        kept.sort(
+        hits.sort(
             key=lambda h: (
                 h.metrics.bit_score if h.metrics.bit_score is not None else h.metrics.score,
                 h.emb_score,
             ),
             reverse=True,
         )
-        results[query_id] = kept
     logger.info(f"Pairwise alignments completed in {time.perf_counter() - start_time:.2f}s")
     return results

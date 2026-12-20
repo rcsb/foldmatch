@@ -18,38 +18,32 @@ number of build ranks), :func:`align_candidates_esm_codes` runs::
 
 **Tasks.** A round-1 task is ``(task id, source, query memmap offset, query length, [(offset, length), ...])``: the
 rows of its targets in the panel codes or in the code store; a round-2 task also carries the query and target
-sequences and which strings the output needs. Workers hold everything else (:func:`_init_worker`: the kernel,
+sequences and which strings the output needs. The workers share everything else (:class:`_WorkerState`: the kernel,
 the scoring npz through :meth:`~foldmatch.search.scoring_system.WorkerSpec.load_panel`, the code-store memmap, the
-query memmap and a :class:`~foldmatch.search.swkern.Workspace`) and return numpy arrays. The task size adapts to the
-batch: at most ``task_cells`` similarity cells, and small enough for at least 4 tasks per worker (but not below
-2^20 cells), so that one interactive query still uses every core. Workers import neither torch nor biotite.
+query memmap; each has a :class:`~foldmatch.search.swkern.Workspace` of its own) and return numpy arrays. The task
+size adapts to the batch: at most ``task_cells`` similarity cells, and small enough for at least 4 tasks per worker (but
+not below 2^20 cells), so that one interactive query still uses every core. The tasks need neither torch nor biotite.
 
 **Dataflow** (:class:`_Dataflow`). A batch's round-1 tasks are queued longest first (LPT, by ``n x sum(m)``); each
 query moves on as soon as its own tasks are back: statistics and survivors when its round 1 is complete (its round-2
 tasks are queued ahead of round 1), hits when its round 2 is complete (its paths are then released). The next batch is
 looked up and queued while the workers still have this one's tasks (at most two batches open). Tasks are submitted one
 at a time, at most twice the pool's workers in flight (:class:`_Session`), and their results consumed in completion
-order: the parent holds the round-2 payload of the queries in flight only, and builds hits while the workers compute.
+order: the calling thread holds the round-2 payload of the queries in flight only, and builds hits while the workers
+compute.
 
 **Reproducibility (S16).** Every pair's similarity is the kernel's fixed-order table sum (S6, n16: the query's table
 is built once per task and shared by its calls) into a 64-byte-aligned buffer, so a pair's bits depend only on the
-pair: the output is bit-identical for any ``task_cells``, ``block_floats``, ``query_batch``, worker count (in-process
-or pool), candidate order, BLAS library or thread count. The kernel outputs (S_f, S_r, ends, paths) are also the same
+pair: the output is bit-identical for any ``task_cells``, ``block_floats``, ``query_batch``, worker count, candidate
+order, BLAS library or thread count. The kernel outputs (S_f, S_r, ends, paths) are also the same
 for every kernel ISA and machine; ln E and the bits computed from them go through numpy's float64 log, so they are
 bit-identical for the same numpy and CPU SIMD features, and the E-value is libm's ``math.exp`` of ln E, the function
-behind the printed E-value. The pool's workers are started with
-``OMP/OPENBLAS/MKL/VECLIB_*_NUM_THREADS=1`` (and limited with threadpoolctl when it is installed); in-process tasks run
-under a threadpoolctl limit of 1 thread, so without threadpoolctl a pool that was asked for workers never runs tasks
-in-process (each worker is meant to use one core).
+behind the printed E-value. No task uses BLAS.
 
-**Pool.** :class:`CodeAlignmentPool` is the persistent ``spawn`` pool of one run (a
-:class:`concurrent.futures.ProcessPoolExecutor`), started lazily at the first batch that needs it and reused for both
-rounds and every batch; without a worker count it starts only as many workers as the batch's work justifies (one per
-:data:`MIN_WORKER_CELLS` similarity cells, up to one per physical core); ``None``, ``0`` or ``1`` as the aligner's ``pool`` runs
-the same task functions in-process. A worker that ends without returning its task (killed, e.g. by the out-of-memory killer, or unable to start) stops the run
-with :class:`WorkerPoolError` instead of leaving it waiting. Spawn workers re-import the main module, so a script
-that runs this Stage 2 with a pool must guard its entry point with ``if __name__ == "__main__":`` (the ``fm-search``
-command does); without the guard the workers cannot start and the run fails with :class:`WorkerPoolError`.
+**Workers.** The workers are threads of this process (a ``concurrent.futures.ThreadPoolExecutor`` per call): the time of
+a task is almost all in the native kernel, which runs without Python's global lock. :class:`CodeAlignmentPool` says how
+many, and keeps their buffers and the open files from one call to the next; ``None``, ``0`` or ``1`` as the aligner's
+``pool`` runs the same task functions in the calling thread.
 
 **In memory** (provisional in 0.14). :func:`align_query_codes` runs the same Stage 2 for one query against any number
 of targets given as arrays (:class:`CodeQuery`: the S5 encoding; :class:`CodeTarget`: the S4 codes), in this process,
@@ -61,22 +55,21 @@ system from a database.
 """
 from __future__ import annotations
 
+import copy
 import dataclasses
 import functools
 import hashlib
 import logging
 import math
-import multiprocessing as mp
 import os
 import queue
 import threading
 import time
 from collections import OrderedDict, deque
-from concurrent.futures import ProcessPoolExecutor, as_completed
-from concurrent.futures.process import BrokenProcessPool
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import KW_ONLY, dataclass, field
-from typing import Any, Dict, Hashable, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Sequence, Tuple
+from typing import Any, Dict, Hashable, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -88,7 +81,7 @@ from foldmatch.search import scoring_system as ss
 from foldmatch.search import stage2_profile
 from foldmatch.search import swkern
 from foldmatch.search.alignment import (
-    _BIOTITE_ALPHABET, AlignmentMetrics, Hit, _expand_cpu_affinity,
+    _BIOTITE_ALPHABET, AlignmentMetrics, Hit, _expand_cpu_affinity, submit,
 )
 from foldmatch.utils.sequence import STANDARD_AMINO_ACIDS, normalize_sequence, seq_sha1
 from foldmatch.utils import threadpools
@@ -100,7 +93,7 @@ __all__ = [
     "CodeQuery", "CodeTarget", "Provenance", "PanelQ90", "AlignedResidues", "QueryCodeAlignment",
     "CodeDatabaseTargets", "align_query_codes", "panel_q90", "load_code_targets",
     # fm-search's Stage 2
-    "align_candidates_esm_codes", "CodeAlignmentPool", "OutputNeeds", "plan_chunks", "WorkerPoolError",
+    "align_candidates_esm_codes", "CodeAlignmentPool", "OutputNeeds", "plan_chunks",
 ]
 
 PANEL_POLICIES = ("auto", "always", "never")
@@ -110,35 +103,24 @@ PANEL_FIELDS = frozenset({"evalue", "bits", "q90", "rawadj"})
 DEFAULT_TASK_CELLS = 1 << 24
 TASK_CELLS_FLOOR = 1 << 20
 TASKS_PER_WORKER = 4
-#: A pool sized by default (``num_workers=None``) starts at most one worker per this many similarity cells of a batch
-#: (about 40 ms of one EPYC core, against about 0.3 s to start a spawn worker), so a small query does not start a
-#: worker on every CPU; a later batch with more work grows it (by restart, at least doubling). 2^23 gives a 300-aa
-#: query with 100 candidates and the panel 14 workers.
-MIN_WORKER_CELLS = 1 << 23
 DEFAULT_QUERY_BATCH = 256
 #: A worker keeps its kernel buffers (:class:`~foldmatch.search.swkern.Workspace`) between tasks up to this size:
 #: after a task whose pairs needed more (a long pair: up to ``max_pair_cells`` float32 cells of similarity, about
 #: 1 GiB, plus its traceback flags) they are released, so only the workers on such a pair at the time hold that
 #: memory. 128 MiB covers the pairs of the calibrated domain (966 x 3,000 aa: 11 MiB of similarity) many times over.
 WORKSPACE_KEEP_BYTES = 128 << 20
-_BLAS_THREAD_VARS = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS",
-                     "BLIS_NUM_THREADS")
 _PANEL, _CODES = 0, 1
 _EXAMPLES = 10
 
 
-class WorkerPoolError(RuntimeError):
-    """A Stage-2 worker process ended without returning its task's result: it was killed (for example by the
-    out-of-memory killer) or could not start (a script without an ``if __name__ == "__main__":`` guard). The pool
-    is stopped; a persistent :class:`CodeAlignmentPool` starts a new one at its next batch."""
-
-
-#: swkern's once-per-process warning about pairs above ``max_pair_cells``. Stage 2 drops it (in a pool worker it
-#: would bypass the parent's logging setup, once per worker) and the parent logs the run's count once instead.
+#: swkern's once-per-process warning about pairs above ``max_pair_cells``. Stage 2 drops it and logs the run's
+#: count once instead.
 _SWKERN_SKIP_WARNING = "esm-codes Stage 2: skipping pairs whose similarity exceeds max_pair_cells"
 
 
 class _DropSwkernSkipWarning(logging.Filter):
+    users: list = []                # one entry per running call
+
     def filter(self, record: logging.LogRecord) -> bool:
         return not str(record.msg).startswith(_SWKERN_SKIP_WARNING)
 
@@ -209,12 +191,12 @@ def _lpt(tasks: list, costs: list) -> list:
 
 
 # =====================================================================================================================
-# worker state and task functions (also run in-process by the serial path)
+# worker state and task functions
 # =====================================================================================================================
 @dataclass(frozen=True)
 class _WorkerInit:
-    """Picklable worker setup: the kernel ISA, the scoring system's worker view, the code store and query memmaps as
-    ``(path, rows, width)``, and the kernel blocking limits."""
+    """What the workers of a run load: the kernel ISA, the scoring system's worker view, the code store and query
+    memmaps as ``(path, rows, width)``, and the kernel blocking limits."""
     isa: str
     spec: Any                         # scoring_system.WorkerSpec
     codes: Tuple[str, int, int]       # code store .bin, N_res, code_bytes
@@ -225,18 +207,23 @@ class _WorkerInit:
 
 
 class _WorkerState:
-    __slots__ = ("init", "kernel", "params", "panel_codes", "codes", "queries", "workspace", "blas_limit", "error",
-                 "init_record")
+    """What a worker needs for its tasks. The workers of a run share all of it but the ``workspace``, the kernel's
+    buffers, which serve one task at a time."""
+    __slots__ = ("init", "kernel", "params", "panel_codes", "codes", "queries", "workspace")
 
-    def __init__(self, init: _WorkerInit, error: Optional[BaseException] = None):
+    def __init__(self, init: _WorkerInit):
         self.init = init
-        self.error = error
-        self.kernel = self.params = self.panel_codes = self.codes = self.queries = self.workspace = None
-        self.blas_limit = None
-        self.init_record = None       # profiling: this process's start-up, sent with its first task
+        self.kernel = swkern.load(init.isa)
+        self.params = init.spec.dp_params()
+        self.panel_codes, _ = init.spec.load_panel()
+        self.codes = _open_rows(*init.codes, dtype=np.uint8)
+        self.queries = _open_rows(*init.queries, dtype=np.float16)
+        self.workspace = swkern.Workspace()
 
-
-_STATE: Optional[_WorkerState] = None
+    def for_another_worker(self) -> "_WorkerState":
+        st = copy.copy(self)
+        st.workspace = swkern.Workspace()
+        return st
 
 
 def _open_rows(path: str, rows: int, width: int, dtype) -> np.ndarray:
@@ -244,15 +231,6 @@ def _open_rows(path: str, rows: int, width: int, dtype) -> np.ndarray:
     if rows == 0:
         return np.empty((0, width), dtype=dtype)
     return np.memmap(path, dtype=dtype, mode="r", shape=(int(rows), int(width)))
-
-
-def _blas_limit_available() -> bool:
-    """Whether this process can limit its BLAS to one thread at run time (threadpoolctl is installed)."""
-    try:
-        import threadpoolctl  # noqa: F401
-    except ImportError:
-        return False
-    return True
 
 
 def _limit_blas_threads():
@@ -267,64 +245,12 @@ def _blas_controllable() -> bool:
     return any(info.get("user_api") == "blas" for info in threadpools.info())
 
 
-def _init_worker(init: _WorkerInit, raise_errors: bool = False) -> None:
-    """Load what every task needs, once per process. In a pool worker an error is kept and raised by every task
-    instead (a failing initializer would only report a broken pool)."""
-    global _STATE
-    _STATE = None
-    if init.profile:
-        t_unix, t0 = time.time(), time.perf_counter()
-    try:
-        st = _WorkerState(init)
-        st.kernel = swkern.load(init.isa)
-        st.params = init.spec.dp_params()
-        st.panel_codes, _ = init.spec.load_panel()
-        st.codes = _open_rows(*init.codes, dtype=np.uint8)
-        st.queries = _open_rows(*init.queries, dtype=np.float16)
-        st.workspace = swkern.Workspace()
-        if not raise_errors:
-            st.blas_limit = _limit_blas_threads()
-        if init.profile:
-            st.init_record = stage2_profile.init_record(t_unix, time.perf_counter() - t0)
-        _STATE = st
-    except BaseException as e:  # noqa: BLE001  (re-raised by every task of this worker)
-        if raise_errors:
-            raise
-        _STATE = _WorkerState(init, error=e)
-
-
-def _init_pool_worker(init: _WorkerInit) -> None:
-    """The pool's initializer: swkern's oversize-pair warning dropped for the life of the worker process (the parent
-    reports the run's count), then :func:`_init_worker` with its errors kept for the tasks."""
-    logging.getLogger(swkern.__name__).addFilter(_DROP_SKIP_WARNING)
-    _init_worker(init)
-
-
-def _reset_worker_state() -> None:
-    global _STATE
-    _STATE = None
-
-
-def _state() -> _WorkerState:
-    st = _STATE
-    if st is None:
-        raise InternalError("esm-codes Stage-2 task run in a process whose worker state was not initialised")
-    if st.error is not None:
-        raise st.error
-    return st
-
-
 def _query_prep(st: _WorkerState, q_off: int, n: int) -> np.ndarray:
     return swkern.query_prep(np.asarray(st.queries[q_off:q_off + n]), st.kernel)
 
 
 def _task_timer(st: _WorkerState) -> Optional[stage2_profile.TaskTimer]:
     return stage2_profile.TaskTimer() if st.init.profile else None
-
-
-def _task_record(st: _WorkerState, timer: stage2_profile.TaskTimer, kind: str, n: int, pairs, result: tuple) -> dict:
-    init, st.init_record = st.init_record, None
-    return timer.record(kind, n, pairs, result, init)
 
 
 def _score_rows(qp: np.ndarray, codes: np.ndarray, pairs: np.ndarray, *, params, block_floats: int,
@@ -340,11 +266,10 @@ def _score_rows(qp: np.ndarray, codes: np.ndarray, pairs: np.ndarray, *, params,
     return r
 
 
-def _round1_task(task):
+def _round1_task(task, st: _WorkerState):
     """Round 1: ``(task id, S_f float32 [k], S_r float32 [k], skipped bool [k])`` of one query against a chunk of
-    panel members or candidates (profiling mode: plus the task's timing record)."""
+    panel members or candidates (profiling mode: plus the task's timing record). ``st``: the worker's state."""
     tid, source, q_off, n, pairs = task
-    st = _state()
     timer = _task_timer(st)
     table = swkern.query_table(_query_prep(st, q_off, n), st.kernel)   # S6 table: once per task
     qp = table.qp                                        # its read-only copy: each call's table check is an identity
@@ -358,7 +283,7 @@ def _round1_task(task):
         return tid, r.s_fwd, r.s_rev, r.skipped
     timer.lap("swkern")
     out = (tid, r.s_fwd, r.s_rev, r.skipped)
-    return out + (_task_record(st, timer, "panel" if source == _PANEL else "candidates", n, pairs, out),)
+    return out + (timer.record("panel" if source == _PANEL else "candidates", n, pairs),)
 
 
 def _distinct_codes(codes: np.ndarray, cap: int) -> int:
@@ -380,16 +305,15 @@ _COLUMNS = ("aln_len", "n_ident", "mismatch", "gap_open", "q_aligned", "t_aligne
             "t_end")
 
 
-def _round2_task(task):
+def _round2_task(task, st: _WorkerState):
     """Round 2: the forward traceback of survivors, and what the output needs from their paths, so the parent only
     builds the hits: ``(task id, S_f float32 [k], ends int32 [k, 2], columns int64 [k, len(_COLUMNS)] (S12 tallies),
     end_ok bool [k] (a nonempty path ends at the best cell), non-standard residues int64 [k], distinct codes int64 [k]
     (counted up to ``target_min_distinct_codes``), skipped bool [k], strings)``; ``strings`` holds the CIGAR, qaln,
     taln and tseq strings asked for by ``want`` (else None each). The task is ``(task id, query memmap offset,
     query length, [(offset, length), ...], query sequence, [target sequences], want (cigar, qaln, taln, tseq))``
-    (profiling mode: plus the task's timing record)."""
+    (profiling mode: plus the task's timing record). ``st``: as for :func:`_round1_task`."""
     tid, q_off, n, pairs, qseq, t_seqs, want = task
-    st = _state()
     timer = _task_timer(st)
     table = swkern.query_table(_query_prep(st, q_off, n), st.kernel)   # S6 table: once per task
     qp = table.qp                                        # its read-only copy: each call's table check is an identity
@@ -403,7 +327,7 @@ def _round2_task(task):
     if timer is None:
         return out
     timer.lap("metrics")
-    return out + (_task_record(st, timer, "round2", n, pairs, out),)
+    return out + (timer.record("round2", n, pairs),)
 
 
 def _trace_rows(qp: np.ndarray, codes: np.ndarray, pairs: np.ndarray, qseq: str, t_seqs: Sequence[str], want, *,
@@ -470,21 +394,6 @@ def _path_outputs(a: "swkern.AlignResult", qseq: str, t_seqs: Sequence[str], len
 # =====================================================================================================================
 # the pool
 # =====================================================================================================================
-@contextmanager
-def _single_threaded_blas_env():
-    """``*_NUM_THREADS=1`` in this process's environment while the pool's workers are spawned (they inherit it)."""
-    saved = {k: os.environ.get(k) for k in _BLAS_THREAD_VARS}
-    os.environ.update(dict.fromkeys(_BLAS_THREAD_VARS, "1"))
-    try:
-        yield
-    finally:
-        for k, v in saved.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
-
-
 def _openmp_thread_counts() -> list:
     """``(controller, threads)`` for every OpenMP runtime threadpoolctl finds in this process; empty without
     threadpoolctl, or when it cannot list them."""
@@ -499,7 +408,7 @@ def _openmp_thread_counts() -> list:
 
 @contextmanager
 def _blas_one_thread_here():
-    """BLAS at one thread for the block, as in a pool worker (threadpoolctl); every thread count as before after it.
+    """BLAS at one thread for the block (threadpoolctl); every thread count as before after it.
 
     An OpenMP BLAS keeps no thread count of its own (OpenBLAS 0.3.15's OpenMP build, the faiss-cpu wheel's BLAS on
     Linux): the limit sets the OpenMP count of its runtime, the one FAISS runs (and torch, which shares it when torch
@@ -521,20 +430,33 @@ def _blas_one_thread_here():
 
 @contextmanager
 def _swkern_skip_warning_dropped():
-    """In-process tasks: swkern's oversize-pair warning dropped, as in a pool worker (the parent logs the count)."""
-    log = logging.getLogger(swkern.__name__)
-    added = _DROP_SKIP_WARNING not in log.filters
+    """swkern's oversize-pair warning dropped while any call is in here (the caller logs the run's count)."""
+    log, users = logging.getLogger(swkern.__name__), _DROP_SKIP_WARNING.users
+    users.append(None)
     log.addFilter(_DROP_SKIP_WARNING)
     try:
         yield
     finally:
-        if added:
+        users.pop()
+        if not users:
             log.removeFilter(_DROP_SKIP_WARNING)
 
 
 _REGIME_LOCK = threading.Lock()
 _REGIME_USERS = 0
 _REGIME_STACK: Optional[ExitStack] = None
+
+
+def _fresh_locks() -> None:
+    """In a forked child: another thread of the parent can have held a lock at the fork, and the child's copy would
+    stay locked for good (every in-process alignment of the child then waits for it). What the locks guard is whole at
+    any fork. A child forked during another thread's regime keeps that regime: nobody is left to leave it."""
+    global _REGIME_LOCK, _API_LOCK
+    _REGIME_LOCK, _API_LOCK = threading.Lock(), threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_fresh_locks)
 
 
 @contextmanager
@@ -566,283 +488,133 @@ def _in_process_regime():
                 stack.close()
 
 
-def _stop_workers(executor: ProcessPoolExecutor) -> None:
-    """Terminate an executor's worker processes now, without waiting for their tasks (``terminate_workers`` from
-    Python 3.14; before it, through the executor's process table), then release the executor."""
-    terminate = getattr(executor, "terminate_workers", None)
-    if callable(terminate):
-        try:
-            terminate()
-        except Exception:  # noqa: BLE001  (an executor that is already broken or shut down)
-            pass
-    else:
-        for proc in list((getattr(executor, "_processes", None) or {}).values()):
-            if proc.is_alive():
-                proc.terminate()
-    executor.shutdown(wait=True, cancel_futures=True)
-
-
-_LOST_WORKER = ("esm-codes Stage 2: a worker process ended without returning its task. It was killed (for example "
-                "by the out-of-memory killer: a worker holds the similarity matrix of its largest pair, up to "
-                "max_pair_cells float32 cells, so fewer --align-workers need less memory) or it could not start (a "
-                "script that runs this Stage 2 with a worker pool must guard its entry point with 'if __name__ == "
-                "\"__main__\":', because spawn workers re-import the main module). The worker pool was stopped.")
-
-
 class CodeAlignmentPool:
-    """The persistent Stage-2 worker pool of one run (plan P7 design): ``spawn`` workers of a
-    :class:`concurrent.futures.ProcessPoolExecutor`, created lazily at the first batch with more than one task (after
-    ESM3 and the aggregator are freed) and started as its tasks are submitted, reused for both rounds and every
-    batch, restarted only when the worker setup (database, query memmap, limits) changes.
+    """The workers of one or more :func:`align_candidates_esm_codes` calls: how many threads align, and what they
+    load, kept for the next call (the open files, and each worker's kernel buffers) until :meth:`close`.
 
-    ``num_workers``: ``None`` uses up to one worker per physical core (the CPU affinity mask is widened first, as for
-    BLOSUM62; SMT siblings count once), but starts only as many workers as the work justifies (one per ``min_worker_cells`` similarity cells of the batch,
-    :data:`MIN_WORKER_CELLS`; a later, larger batch restarts the pool with more); ``0`` or ``1`` runs the task
-    functions in-process; ``N > 1`` uses N workers, started as tasks are submitted (a small first batch starts fewer,
-    and later batches start the rest). While no pool is running, a batch with a single task, or (``None``) with less
-    work than one worker's share, runs in-process, but only when BLAS can be limited to one thread here
-    (threadpoolctl); otherwise a pool of one worker is started, whose BLAS runs at one thread.
-
-    A worker that ends without returning its task (killed, or unable to start) raises :class:`WorkerPoolError` in
-    the parent instead of a wait that never ends; the pool is stopped and the next batch starts a new one. Spawn
-    workers re-import the main module: a script that uses a pool needs an ``if __name__ == "__main__":`` guard.
-    Use it as a context manager, or call :meth:`close`.
+    ``num_workers``: ``None`` uses one thread per physical core (the CPU affinity mask is widened first, as for
+    BLOSUM62; SMT siblings count once); ``0`` or ``1`` aligns in the calling thread; ``N > 1`` uses N threads. A call
+    starts its threads as it needs them and ends them when it returns. Several threads can use one pool at the same
+    time: each call has its own workers. Use it as a context manager, or call :meth:`close`.
     """
 
-    def __init__(self, num_workers: Optional[int] = None, *, start_method: str = "spawn",
-                 min_worker_cells: int = MIN_WORKER_CELLS):
+    def __init__(self, num_workers: Optional[int] = None):
         if num_workers is not None and (isinstance(num_workers, bool) or not isinstance(num_workers, int)
                                         or num_workers < 0):
             raise ValueError(f"num_workers must be None or an int >= 0, got {num_workers!r}")
-        if start_method not in mp.get_all_start_methods():
-            raise ValueError(f"start method {start_method!r} is not available here ({mp.get_all_start_methods()})")
         self.num_workers = num_workers
-        self.start_method = start_method
-        self.min_worker_cells = _positive_int("min_worker_cells", min_worker_cells)
-        self._pool: Optional[ProcessPoolExecutor] = None
-        self._init: Optional[_WorkerInit] = None
-        self._requested: Optional[int] = None
-        self._in_process: Optional[_WorkerInit] = None
-        self.workers = 0          # worker processes the running pool may start (0 = in-process or not started)
-        self.starts = 0           # process pools started so far
+        self._cores: Optional[int] = None
+        self._idle: List[_WorkerState] = []          # the states that no task uses now
 
     def __enter__(self) -> "CodeAlignmentPool":
         return self
 
     def __exit__(self, exc_type, exc, tb):
-        self.close(terminate=exc_type is not None)
+        self.close()
 
     def __repr__(self):
-        return (f"CodeAlignmentPool(num_workers={self.num_workers!r}, start_method={self.start_method!r}, "
-                f"workers={self.workers})")
+        return f"CodeAlignmentPool(num_workers={self.num_workers!r})"
 
     @property
     def serial(self) -> bool:
         return self.num_workers is not None and self.num_workers <= 1
 
-    def requested_workers(self) -> int:
-        """The worker budget: 1 when serial, else ``num_workers`` or one per physical core of the usable CPUs (after
-        widening affinity; SMT siblings count once: two workers on one core run slower than one, P7.2)."""
+    def workers(self) -> int:
+        """The threads a call uses: 1 when serial, else ``num_workers`` or one per physical core of the usable CPUs
+        (after widening affinity; SMT siblings count once: two workers on one core run slower than one, P7.2)."""
         if self.serial:
             return 1
-        if self._requested is None:
-            _expand_cpu_affinity()
-            self._requested = max(1, _physical_cpus() if self.num_workers is None else int(self.num_workers))
-        return self._requested
+        _expand_cpu_affinity()                       # of the calling thread: the threads it starts inherit the mask
+        if self.num_workers is not None:
+            return self.num_workers
+        if self._cores is None:
+            self._cores = max(1, _physical_cpus())
+        return self._cores
 
-    def plan_workers(self, cells: int) -> int:
-        """The workers a batch of ``cells`` similarity cells is planned for (task sizes) and runs on: 1 when serial,
-        ``num_workers`` when given, else (``None``) one per ``min_worker_cells`` cells, at least the running pool's
-        workers and at most the budget (:meth:`requested_workers`)."""
-        budget = self.requested_workers()
-        if self.serial or self.num_workers is not None:
-            return budget
-        work = max(1, -(-max(int(cells), 0) // self.min_worker_cells))
-        return min(budget, max(work, self.workers))
+    def close(self) -> None:
+        """Release the files and buffers kept for the next call. A call still running is not affected."""
+        self._idle = []
 
-    @property
-    def processes(self) -> int:
-        """Worker processes the running pool has started so far (the executor starts them as tasks are
-        submitted)."""
-        return len(getattr(self._pool, "_processes", None) or {}) if self._pool is not None else 0
 
-    def run(self, fn, tasks: list, init: _WorkerInit, profile: Optional[stage2_profile.Stage2Profile] = None,
-            workers: Optional[int] = None) -> Iterator:
-        """The results of ``fn`` over ``tasks``, in completion order, on ``workers`` workers (default: the budget;
-        the aligner passes :meth:`plan_workers`). ``profile`` (profiling mode) receives the executor start-up and
-        each task's submit time."""
-        if not tasks:
-            return
-        if self._pool is not None and self._init != init:
-            logger.info("esm-codes Stage 2: the worker setup changed; restarting the worker pool")
-            self.close()
-        want = self.requested_workers() if workers is None else max(1, min(int(workers), self.requested_workers()))
-        if self._pool is None:
-            if self.serial or (min(want, len(tasks)) <= 1 and _blas_limit_available()):
-                yield from self._run_here(fn, tasks, init)
-                return
-            self._start(init, want, profile)
-        elif want > self.workers:
-            logger.info(f"esm-codes Stage 2: this batch needs {want} workers; restarting the pool of {self.workers}")
-            self.close()
-            self._start(init, want, profile)
-        yield from self._run_in_pool(fn, tasks, profile)
-
-    def _run_here(self, fn, tasks, init):
-        if _STATE is None or _STATE.init != init or _STATE.error is not None:
-            _init_worker(init, raise_errors=True)
-        self._in_process = init
-        with _in_process_regime():
-            for task in tasks:
-                yield fn(task)
-
-    def _run_in_pool(self, fn, tasks, profile=None):
-        """Submit every task (longest first: the caller's order), then yield the results as they complete. Tasks not
-        started yet are cancelled when the caller stops early (an error); a lost worker raises
-        :class:`WorkerPoolError`."""
-        futures = []
+def _take_state(idle: List[_WorkerState], init: _WorkerInit, like: Optional[_WorkerState] = None) -> _WorkerState:
+    """A state for ``init`` that nobody else uses: one of ``idle``, else a new one (``like`` another worker's of the
+    run). States of another setup are dropped."""
+    while True:
         try:
-            try:
-                # The executor spawns its workers as tasks are submitted: they inherit *_NUM_THREADS=1 from here.
-                with _single_threaded_blas_env():
-                    for task in tasks:
-                        if profile is not None:
-                            profile.submitted(task)
-                        futures.append(self._pool.submit(fn, task))
-                for future in as_completed(futures):
-                    yield future.result()
-            except BrokenProcessPool as exc:
-                self.close(terminate=True)
-                raise WorkerPoolError(_LOST_WORKER) from exc
-        finally:
-            for future in futures:
-                future.cancel()
-
-    def session(self, init: _WorkerInit, cells: int, tasks: int,
-                profile: Optional[stage2_profile.Stage2Profile] = None) -> "_Session":
-        """A :class:`_Session` for one aligner call whose first batch has ``cells`` similarity cells in ``tasks``
-        round-1 tasks: in-process (serial, or no pool running and the batch qualifies, as in :meth:`run`), else on
-        this pool, started or grown to :meth:`plan_workers` (a pool with another worker setup is restarted)."""
-        if self._pool is not None and self._init != init:
-            logger.info("esm-codes Stage 2: the worker setup changed; restarting the worker pool")
-            self.close()
-        want = self.plan_workers(cells)
-        if self._pool is None:
-            if self.serial or (min(want, tasks) <= 1 and _blas_limit_available()):
-                return _Session(self, init, True, profile)
-            self._start(init, want, profile)
-        elif want > self.workers:
-            logger.info(f"esm-codes Stage 2: this batch needs {want} workers; restarting the pool of {self.workers}")
-            self.close()
-            self._start(init, want, profile)
-        return _Session(self, init, False, profile)
-
-    def _start(self, init: _WorkerInit, workers: int, profile=None):
-        t0 = time.perf_counter()
-        ctx = mp.get_context(self.start_method)
-        # max_workers is the pool's size for the rest of the run: the executor starts the workers as tasks are
-        # submitted, so a small first batch starts fewer and a larger batch later starts the rest
-        self._pool = ProcessPoolExecutor(max_workers=workers, mp_context=ctx, initializer=_init_pool_worker,
-                                         initargs=(init,))
-        self._init, self.workers = init, workers
-        self.starts += 1
-        if profile is not None:
-            profile.executor_created(time.perf_counter() - t0, workers)
-        logger.info(f"esm-codes Stage 2: a pool of up to {workers} {self.start_method} workers")
-
-    def close(self, terminate: bool = False) -> None:
-        """Stop the workers (``terminate``: at once, without waiting for queued or running tasks) and release the
-        in-process state."""
-        pool, self._pool = self._pool, None
-        if pool is not None:
-            self._init, self.workers = None, 0
-            if terminate:
-                _stop_workers(pool)
-            else:
-                pool.shutdown(wait=True)
-        if self._in_process is not None and _STATE is not None and _STATE.init == self._in_process:
-            _reset_worker_state()
-        self._in_process = None
+            st = idle.pop()
+        except IndexError:
+            return _WorkerState(init) if like is None else like.for_another_worker()
+        if st.init == init:
+            return st
 
 
 class _Session:
-    """The tasks of one aligner call: submitted one at a time and their results taken in completion order, on the
-    pool's executor (at most :attr:`window` in flight: twice the pool's workers, so every worker has its next task
-    queued while the parent bounds what it holds) or in-process (each task runs when it is submitted, one in flight).
-    ``with`` it: leaving cancels the tasks not started yet. A worker that ends without returning its task raises
-    :class:`WorkerPoolError` (the pool is stopped)."""
+    """The tasks of one aligner call: submitted one at a time and their results taken in completion order, on threads
+    of its own (at most :attr:`window` in flight: twice the workers, so every worker has its next task queued while the
+    caller bounds what it holds) or, with one worker, in the calling thread (each task runs when it is submitted).
+    ``with`` it: leaving drops the tasks not started yet and waits for those running. Every task runs with a
+    :class:`_WorkerState` that no other task uses meanwhile, from the pool."""
 
-    def __init__(self, pool: CodeAlignmentPool, init: _WorkerInit, in_process: bool,
-                 profile: Optional[stage2_profile.Stage2Profile]):
-        self.pool, self.init, self.in_process, self.profile = pool, init, in_process, profile
-        self.done: "queue.SimpleQueue" = queue.SimpleQueue()
-        self.pending: set = set()
-        self.local: deque = deque()
+    def __init__(self, pool: CodeAlignmentPool, init: _WorkerInit,
+                 profile: Optional[stage2_profile.Stage2Profile] = None):
+        self.pool, self.init, self.profile = pool, init, profile
+        self.workers = pool.workers()
+        self.in_process = self.workers == 1
+        self.window = 1 if self.in_process else 2 * self.workers
+        self.done: "queue.SimpleQueue" = queue.SimpleQueue()          # (tag, result, error) of the threads' tasks
+        self.local: deque = deque()                                   # (tag, result) of the calling thread's tasks
         self.inflight = 0
-        self._exit = None
-        if in_process:
-            if _STATE is None or _STATE.init != init or _STATE.error is not None:
-                _init_worker(init, raise_errors=True)
-            pool._in_process = init
-            self.workers, self.window = 1, 1
-        else:
-            self.workers = pool.workers
-            self.window = max(2 * pool.workers, 2)
+        self._idle = pool._idle                                       # the same list after a close() of the pool
+        self._state = _take_state(self._idle, init)                # its errors are raised here
+        self._executor: Optional[ThreadPoolExecutor] = None
+        self._exit = ExitStack()
 
     def __enter__(self) -> "_Session":
-        if self.in_process:
-            regime = _in_process_regime()
-            regime.__enter__()
-            self._exit = (regime,)
+        with ExitStack() as stack:
+            stack.callback(self._idle.append, self._state)
+            if self.in_process:
+                stack.enter_context(_in_process_regime())
+            else:
+                stack.enter_context(_swkern_skip_warning_dropped())
+                self._executor = ThreadPoolExecutor(self.workers, thread_name_prefix="foldmatch-align")
+                stack.callback(self._executor.shutdown, cancel_futures=True)
+            self._exit = stack.pop_all()
         return self
 
     def __exit__(self, exc_type, exc, tb):
-        for future in self.pending:
-            future.cancel()
-        self.pending.clear()
-        if self._exit is not None:
-            for cm in self._exit:
-                cm.__exit__(None, None, None)
-            self._exit = None
+        self._exit.close()
 
     @property
     def full(self) -> bool:
         return (len(self.local) if self.in_process else self.inflight) >= self.window
 
     def submit(self, fn, task, tag, rnd: Optional[int] = None) -> None:
-        """Run ``fn(task)``; its result comes back from :meth:`next` with ``tag`` (``rnd``: the profile's round)."""
+        """Run ``fn(task, state)``; its result comes back from :meth:`next` with ``tag`` (``rnd``: the profile's
+        round)."""
         if self.in_process:
-            self.local.append((tag, fn(task)))
+            self.local.append((tag, fn(task, self._state)))
             return
-        prof, executor = self.profile, self.pool._pool
-        if prof is not None:
-            prof.submitted(task, rnd)
-        try:
-            if self.pool.processes < self.pool.workers:
-                # the executor may spawn a worker for this task: it inherits *_NUM_THREADS=1 from here
-                with _single_threaded_blas_env():
-                    future = executor.submit(fn, task)
-            else:
-                future = executor.submit(fn, task)
-        except BrokenProcessPool as exc:
-            self.pool.close(terminate=True)
-            raise WorkerPoolError(_LOST_WORKER) from exc
-        self.pending.add(future)
+        if self.profile is not None:
+            self.profile.submitted(task, rnd)
+        submit(self._executor, self.done, tag, self._run, fn, task)
         self.inflight += 1
-        future.add_done_callback(lambda f, tag=tag: self.done.put((tag, f)))
+
+    def _run(self, fn, task):
+        st = _take_state(self._idle, self.init, self._state)
+        try:
+            return fn(task, st)
+        finally:
+            self._idle.append(st)
 
     def next(self):
-        """``(tag, result)`` of a finished task (the oldest in-process one, else the next to complete)."""
+        """``(tag, result)`` of a finished task (the oldest of the calling thread's, else the next to complete)."""
         if self.local:
             return self.local.popleft()
-        tag, future = self.done.get()
-        self.pending.discard(future)
+        tag, result, error = self.done.get()
         self.inflight -= 1
-        try:
-            return tag, future.result()
-        except BrokenProcessPool as exc:
-            self.pool.close(terminate=True)
-            raise WorkerPoolError(_LOST_WORKER) from exc
+        if error is not None:
+            raise error
+        return tag, result
 
     @property
     def idle(self) -> bool:
@@ -1102,9 +874,7 @@ def align_candidates_esm_codes(
         prepared: the :class:`~foldmatch.search.scoring_system.PreparedSystem` of the database's system.
         db_residues: N, the database's residue count (manifest ``total_residues``); E-values need N > 0.
         pool: a :class:`CodeAlignmentPool` (reused, not closed), a worker count (a pool for this call only) or
-            ``None`` (in-process). Its spawn workers re-import the main module: a script that calls this function
-            with a pool must guard its entry point with ``if __name__ == "__main__":``. A worker that ends without
-            returning its task (killed, or unable to start) raises :class:`WorkerPoolError`.
+            ``None`` (the calling thread aligns). The workers are threads of this process.
         query_sequences: ``{query_id: sequence}`` (normalised here, S15), for identity, the strings and S13.
         min_seq_identity / min_coverage: keep a hit only if ``fident >= min_seq_identity`` and
             ``min(qcov, tcov) >= min_coverage`` (D8: both 0 under esm-codes).
@@ -1176,16 +946,9 @@ def align_candidates_esm_codes(
                 _codes, panel_offsets = spec.load_panel()
                 run.set_panel(panel_offsets)
             _Dataflow(queries, run, pool, init, code_store, fetch_subject_sequences, results, query_batch).execute()
-    except BaseException:
+    finally:
         if owned:
-            pool.close(terminate=True)
-        raise
-    if owned:
-        if prof is not None:
-            t_phase = time.perf_counter()
-        pool.close()
-        if prof is not None:
-            prof.add("pool_close", time.perf_counter() - t_phase)
+            pool.close()
     if prof is not None:
         t_phase = time.perf_counter()
     run.finish(results, time.perf_counter() - t_start, max_pair_cells, stats)
@@ -1249,7 +1012,9 @@ class _Run:
             f"esm-codes Stage 2 done in {seconds:.2f}s: {self.candidate_pairs} candidate pairs"
             f"{f' and {self.panel_pair_count} panel pairs' if self.need_panel else ''} scored in "
             f"{self.round1_tasks} round-1 tasks, {self.survivors} survivors traced back in {self.round2_tasks} "
-            f"round-2 tasks ({self.batches} batches, {self.workers or 'no'} worker processes); {hd['hits']} hits, "
+            f"round-2 tasks ({self.batches} batches, "
+            f"{f'up to {self.workers}' if self.workers else 'no'} worker threads); "
+            f"{hd['hits']} hits, "
             f"{hd['hits'] - hd['ecal0']} inside the calibrated domain (S13); queries: {qd['aligned']} aligned, "
             f"{self.no_candidates} without candidates, {len(self.degenerate)} fully degenerate (S13b, no hits); "
             f"{self.skipped_pairs} pairs skipped above max_pair_cells={max_pair_cells}")
@@ -1373,11 +1138,7 @@ class _Dataflow:
       sequences, and its round-2 tasks, queued ahead of any round-1 task;
     * a query whose round-2 tasks are all back gets its hits at once (``_hits``), and its paths are released: the
       parent holds the round-2 payload of the queries in flight only (at most the session's window of tasks), not of
-      a whole batch, and builds hits while the workers compute;
-    * a batch that needs more workers than the session has (the pool sized by default: more work than any batch
-      before; or an in-process session and a batch with more than one worker's share) is opened once the workers are
-      idle, on a session of the grown pool (at least twice the workers, up to the budget; :meth:`_grow`), so a
-      small first batch does not keep the whole call in-process or on a few workers.
+      a whole batch, and builds hits while the workers compute.
 
     Scheduling only: every pair is the same task function on the same worker setup, so the output is the same, bit for
     bit, as with any other order, task size or worker count (S16)."""
@@ -1401,18 +1162,13 @@ class _Dataflow:
 
     def execute(self):
         run, prof = self.run, self.run.prof
-        first = self._lookup(self.pending.pop())
-        cells = self._cells(first)
-        self._enter_session(cells, self._round1_tasks_estimate(first, cells))
-        staged = None            # (batch, cells) of a batch waiting for the workers to be idle, to grow the pool
-        try:
-            self._open(first, cells)
+        with _Session(self.pool, self.init, prof) as session:
+            self.session = session
+            run.workers = 0 if session.in_process else session.workers
             while True:
-                session = self.session
-                if (staged is None and self.pending and len(self.open_batches) < 2
-                        and len(self.round1) < 4 * session.window):
-                    q = self._lookup(self.pending.pop())
-                    staged = self._open_or_stage(q, self._cells(q))
+                if self.pending and len(self.open_batches) < 2 and len(self.round1) < 4 * session.window:
+                    batch = self._lookup(self.pending.pop())
+                    self._open(batch, self._cells(batch))
                 while not session.full and (self.round2 or self.round1):
                     fn, task, tag, rnd = (self.round2 or self.round1).popleft()
                     if prof is not None:
@@ -1422,15 +1178,8 @@ class _Dataflow:
                     if self.open_batches:                   # every open query has a task in flight or queued
                         raise InternalError(f"esm-codes Stage 2: {sum(b.open for b in self.open_batches)} queries "
                                             "left unfinished with no task in flight")
-                    if staged is None:
-                        if not self.pending:
-                            break
-                        q = self._lookup(self.pending.pop())
-                        staged = self._open_or_stage(q, self._cells(q))
-                    if staged is not None:
-                        self._grow(*staged)
-                        self._open(*staged)
-                        staged = None
+                    if not self.pending:
+                        break
                     continue
                 tag, res = session.next()
                 if prof is not None:
@@ -1439,50 +1188,6 @@ class _Dataflow:
                     self._round1_result(tag, res)
                 else:
                     self._round2_result(tag, res)
-        except BaseException as exc:
-            self._exit_session(exc)
-            raise
-        self._exit_session(None)
-
-    # ---------------------------------------------------------------------------------------------------- sessions
-    def _enter_session(self, cells: int, tasks: int) -> None:
-        session = self.pool.session(self.init, cells, tasks, self.run.prof)
-        session.__enter__()
-        self.session = session
-
-    def _exit_session(self, exc: Optional[BaseException]) -> None:
-        session, self.session = self.session, None
-        if session is not None:
-            self.run.workers = max(self.run.workers, self.pool.processes)
-            session.__exit__(None if exc is None else type(exc), exc, None)
-
-    def _open_or_stage(self, batch: List[_Query], cells: int):
-        """Open ``batch`` on the current session, or return it as ``(batch, cells)`` when it needs a larger pool
-        (:meth:`_needs_growth`): it is then opened by :meth:`_grow` once the session's tasks are done."""
-        if self._needs_growth(batch, cells):
-            return batch, cells
-        self._open(batch, cells)
-        return None
-
-    def _needs_growth(self, batch: List[_Query], cells: int) -> bool:
-        """Whether ``batch`` needs more workers than the session has: an in-process session whose pool would start
-        workers for this batch (as :meth:`CodeAlignmentPool.session` decides at the first batch), or a pool sized by
-        default that plans more workers for this batch than it has."""
-        pool, session = self.pool, self.session
-        if pool.serial:
-            return False
-        want = pool.plan_workers(cells)
-        if session.in_process:
-            return min(want, self._round1_tasks_estimate(batch, cells)) > 1
-        return want > session.workers
-
-    def _grow(self, batch: List[_Query], cells: int) -> None:
-        """A new session for ``batch`` once the current one is idle, on a pool grown to at least twice the
-        session's workers (at most the budget; geometric, so a call restarts its pool only a few times)."""
-        workers = self.session.workers
-        self._exit_session(None)
-        self._enter_session(max(int(cells), 2 * workers * self.pool.min_worker_cells),
-                            max(2, self._round1_tasks_estimate(batch, cells)))
 
     # ---------------------------------------------------------------------------------------------------- batches
     def _lookup(self, batch: List[_Query]) -> List[_Query]:
@@ -1500,20 +1205,13 @@ class _Dataflow:
             prof.add("lookup", time.perf_counter() - t0)
         return batch
 
-    def _round1_tasks_estimate(self, batch: List[_Query], cells: int) -> int:
-        """How many round-1 tasks the first batch will have (for the in-process decision of a one-task batch)."""
-        if len(batch) > 1 or self.run.need_panel:
-            return 2
-        target = target_task_cells(cells, self.pool.plan_workers(cells), self.run.task_cells)
-        return len(plan_chunks(batch[0].n, batch[0].cand_len.tolist(), target))
-
     def _open(self, batch_queries: List[_Query], cells: int):
         run, prof, session = self.run, self.run.prof, self.session
         if prof is not None:
             t0 = time.perf_counter()
         b = _Batch(run.batches, batch_queries)
         run.batches += 1
-        workers = session.workers if session.in_process else min(self.pool.plan_workers(cells), session.workers)
+        workers = session.workers
         b.target = target = target_task_cells(cells, workers, run.task_cells)
         tasks, costs = [], []
         panel_chunks: Dict[int, List[Tuple[int, int]]] = {}
@@ -1567,7 +1265,7 @@ class _Dataflow:
                 prof.add("round2", prof.end_round(None, self._round_workers(), b.r2_round))
 
     def _round_workers(self) -> int:
-        return 1 if self.session.in_process else self.session.workers
+        return self.session.workers
 
     # ---------------------------------------------------------------------------------------------------- round 1
     def _round1_result(self, tag, res):
@@ -2417,9 +2115,10 @@ def align_query_codes(
 
     Threads: for the length of a call BLAS and OpenMP run at one thread process-wide (other threads, torch or
     FAISS, too); calls are serialised by a module lock, and they share that one-thread regime with an in-process
-    fm-search Stage 2 in another thread (the last of them to finish restores the thread counts). There is no pool: for throughput run calls in a spawn
-    ``ProcessPoolExecutor`` whose initializer sets ``OMP/OPENBLAS/MKL/VECLIB_MAXIMUM/BLIS_NUM_THREADS=1`` before
-    importing foldmatch, with one ``PreparedSystem`` per worker and ``panel_q90`` once per query.
+    fm-search Stage 2 (0 or 1 workers) in another thread (the last of them to finish restores the thread counts).
+    There is no pool: for throughput run calls in a spawn ``ProcessPoolExecutor`` whose initializer sets
+    ``OMP/OPENBLAS/MKL/VECLIB_MAXIMUM/BLIS_NUM_THREADS=1`` before importing foldmatch, with one
+    ``PreparedSystem`` per worker and ``panel_q90`` once per query.
 
     Raises:
         TypeError / ValueError: the call is wrong (types, values, combinations of parameters), before the system

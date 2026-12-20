@@ -1,4 +1,4 @@
-"""ctypes wrapper of the native Smith-Waterman kernel ``fmsw`` (ABI 2, DP id ``fmsw/1``) for esm-codes Stage 2.
+"""ctypes wrapper of the native Smith-Waterman kernel ``fmsw`` (ABI 3, DP id ``fmsw/1``) for esm-codes Stage 2.
 
 numpy + ctypes only: this module never imports torch (the similarity is computed in the kernel library on the CPU,
 never torch, never a GPU). Method: ``docs/esm-codes-method.md`` (S5-S9, S16).
@@ -22,10 +22,12 @@ same bits; the DP golden hash checked by :func:`selftest` and the tests runs thr
 
 Dispatch (:func:`load`): x86_64 loads ``_fmsw_sse2`` and switches to ``_fmsw_avx2`` when ``fmsw_cpu_has_avx2()``;
 arm64 loads ``_fmsw_neon``; anything else ``_fmsw_generic``. ``FOLDMATCH_SW_ISA`` overrides the choice and is
-validated (``avx2`` on a CPU without AVX2 is refused rather than left to SIGILL). The library must report ABI 2 and
+validated (``avx2`` on a CPU without AVX2 is refused rather than left to SIGILL). The library must report ABI 3 and
 the source sha256 of the installed kernel source (a stale developer build is refused).
 
-Threads: multi-core speed comes from the Stage-2 worker pool; each kernel call runs on one thread.
+Threads: each kernel call runs on the thread that makes it, without Python's lock; Stage 2 makes calls on several
+threads. :func:`score_fwd_rev` and :func:`align` make one call for all their candidates (``fmsw_score_blocks``,
+``fmsw_align_blocks``), so a thread seldom waits for the lock.
 """
 from __future__ import annotations
 
@@ -47,7 +49,7 @@ from foldmatch import _native
 
 logger = logging.getLogger(__name__)
 
-ABI_VERSION = 2
+ABI_VERSION = 3
 DP_ID = "fmsw/1"
 ISA_ENV = "FOLDMATCH_SW_ISA"
 DEFAULT_BLOCK_FLOATS = 1 << 17          # 512 KB of similarity per block (P0.4 sweep; tuned in P7)
@@ -137,6 +139,13 @@ class Kernel:
         lib.fmsw_align.restype = C.c_int
         lib.fmsw_align.argtypes = [_vp, C.c_int, _vp, _vp, C.c_int, C.c_float, C.c_float, C.c_float, C.c_int,
                                    _vp, _vp, _vp, C.c_size_t, _vp, _vp, C.c_size_t, _vp, C.c_size_t]
+        lib.fmsw_score_blocks.restype = C.c_int
+        lib.fmsw_score_blocks.argtypes = [_vp, C.c_int, _vp, C.c_int64, _vp, _vp, _vp, _vp, C.c_int, C.c_float,
+                                          C.c_float, C.c_float, _vp, _vp, C.c_size_t, _vp, C.c_size_t, _vp, _vp]
+        lib.fmsw_align_blocks.restype = C.c_int
+        lib.fmsw_align_blocks.argtypes = [_vp, C.c_int, _vp, C.c_int64, _vp, _vp, _vp, _vp, C.c_int, C.c_float,
+                                          C.c_float, C.c_float, C.c_int, _vp, _vp, C.c_size_t, _vp, C.c_size_t, _vp,
+                                          C.c_size_t, _vp, _vp, _vp, C.c_size_t, _vp, _vp]
         lib.fmsw_ws_floats.restype = C.c_size_t
         lib.fmsw_ws_floats.argtypes = [C.c_int, C.c_int64]
         lib.fmsw_flag_bytes.restype = C.c_size_t
@@ -506,6 +515,17 @@ _SKIPPED = {"pairs": 0, "warned": False}
 _SKIP_LOCK = threading.Lock()
 
 
+def _fresh_locks() -> None:
+    """In a forked child: another thread of the parent can have held a lock at the fork, and the child's copy would
+    stay locked for good (a forked Stage-2 worker then never starts)."""
+    global _LOAD_LOCK, _SKIP_LOCK
+    _LOAD_LOCK, _SKIP_LOCK = threading.Lock(), threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_fresh_locks)
+
+
 def skipped_pair_count() -> int:
     """Pairs skipped by ``max_pair_cells`` in this process so far."""
     return _SKIPPED["pairs"]
@@ -731,21 +751,27 @@ def score_fwd_rev(qp: np.ndarray, codes: np.ndarray, offsets, params: DPParams, 
     sf_p, sr_p, kw_p, kw_n = s_f.ctypes.data, s_r.ctypes.data, kw.ctypes.data, kw.size
     if sim_p % ALIGN_BYTES:                                             # by construction; S6 layout guard
         raise KernelError("similarity block buffer is not 64-byte aligned")
-    fn, off, go, ge = k.lib.fmsw_score_fwd_rev, params.offset, params.gap_open, params.gap_extend
+    off, go, ge = params.offset, params.gap_open, params.gap_extend
+    if timings is None:
+        # every block in one call: a thread waits for Python's lock after each call, so hundreds of short calls per
+        # task would keep the threads of a Stage 2 waiting for each other
+        blocks = np.array(lay.blocks, np.int64)
+        _check_status(k.lib.fmsw_score_blocks(t.tab.ctypes.data, n, codes.ctypes.data, len(codes),
+                                              lay.starts.ctypes.data, m_p, po_p, blocks.ctypes.data, len(blocks), off,
+                                              go, ge, sim_p, ows.ctypes.data, ows.size, kw_p, kw_n, sf_p, sr_p),
+                      "fmsw_score_blocks")
+        return ScoreResult(s_f, s_r, skipped)
+    fn = k.lib.fmsw_score_fwd_rev
     for b, (k0, k1) in enumerate(lay.blocks):
-        if timings is not None:
-            t0 = time.perf_counter()
+        t0 = time.perf_counter()
         _fill(k, lay, b, t, n, codes, sim, ows)
-        if timings is not None:
-            t1 = time.perf_counter()
-            _add_time(timings, "sim", t1 - t0)
+        t1 = time.perf_counter()
+        _add_time(timings, "sim", t1 - t0)
         st = fn(sim_p, n, po_p + 8 * k0, m_p + 4 * k0, k1 - k0, off, go, ge, sf_p + 4 * k0, sr_p + 4 * k0, kw_p,
                 kw_n)
-        if timings is not None:
-            _add_time(timings, "kernel", time.perf_counter() - t1)
-            _add_time(timings, "blocks", 1)
-        if st:
-            _check_status(st, "fmsw_score_fwd_rev")
+        _add_time(timings, "kernel", time.perf_counter() - t1)
+        _add_time(timings, "blocks", 1)
+        _check_status(st, "fmsw_score_fwd_rev")
     return ScoreResult(s_f, s_r, skipped)
 
 
@@ -795,21 +821,23 @@ def align(qp: np.ndarray, codes: np.ndarray, offsets, params: DPParams, *, lengt
         else:
             cap, fl_p, fl_n, pb_p, pf_p = 0, None, 0, None, None
         fn, off, go, ge, tb = k.lib.fmsw_align, params.offset, params.gap_open, params.gap_extend, int(bool(traceback))
-        used = 0                                                         # path entries written so far
-        for b, (k0, k1) in enumerate(lay.blocks):
-            if timings is not None:
-                t0 = time.perf_counter()
+        if timings is None:                                              # every block in one call: see score_fwd_rev
+            blocks = np.array(lay.blocks, np.int64)
+            _check_status(k.lib.fmsw_align_blocks(
+                t.tab.ctypes.data, n, codes.ctypes.data, len(codes), lay.starts.ctypes.data, m_p, po_p,
+                blocks.ctypes.data, len(blocks), off, go, ge, tb, sim_p, ows.ctypes.data, ows.size, kw_p, kw_n, fl_p,
+                fl_n, sc_p, en_p, pb_p, cap, pf_p, counts.ctypes.data), "fmsw_align_blocks")
+        used = int(counts.sum())                                         # path entries written so far
+        for b, (k0, k1) in enumerate(lay.blocks if timings is not None else ()):
+            t0 = time.perf_counter()
             _fill(k, lay, b, t, n, codes, sim, ows)
-            if timings is not None:
-                t2 = time.perf_counter()
-                _add_time(timings, "sim", t2 - t0)
+            t2 = time.perf_counter()
+            _add_time(timings, "sim", t2 - t0)
             st = fn(sim_p, n, po_p + 8 * k0, m_p + 4 * k0, k1 - k0, off, go, ge, tb, sc_p + 4 * k0, en_p + 8 * k0,
                     None if pb_p is None else pb_p + 8 * used, cap - used, pf_p, kw_p, kw_n, fl_p, fl_n)
-            if timings is not None:
-                _add_time(timings, "kernel", time.perf_counter() - t2)
-                _add_time(timings, "blocks", 1)
-            if st:
-                _check_status(st, "fmsw_align")
+            _add_time(timings, "kernel", time.perf_counter() - t2)
+            _add_time(timings, "blocks", 1)
+            _check_status(st, "fmsw_align")
             if traceback:
                 pb = poff[:k1 - k0 + 1]
                 counts[k0:k1] = np.diff(pb)

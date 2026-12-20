@@ -40,7 +40,7 @@ Modes (each writes ``--out`` JSON and prints a summary):
                 for bit the same).
   profile       the profiling gate: ``--nq`` x K with FOLDMATCH_STAGE2_PROFILE=1 for each ``--workers`` (0/1 =
                 serial), plus profile-off runs (overhead, identical output) and the output writing time.
-  rss           worker RSS at Lq = 1000, K = 1000, default block, ``--workers`` workers (profiled).
+  rss           peak RSS at Lq = 1000, K = 1000, default block, ``--workers`` workers (profiled).
   replay        the real pipeline's Stage 2, as captured by ``benchmarks/stage2_capture.py`` around ``fm-search
                 query sequences --scoring esm-codes`` (real Stage-1 candidates, so the real E-filter survivor
                 fraction): cold / warm profiled calls and profile-off calls per ``--workers``, BLOSUM62 on the same
@@ -375,8 +375,8 @@ def signature(results, fields=None) -> str:
 
 
 def _pool_size(W: int):
-    """--workers value -> CodeAlignmentPool num_workers: -1 is the default pool (None: sized by the work, up to every
-    CPU), 0 / 1 serial, N > 1 N workers."""
+    """--workers value -> CodeAlignmentPool num_workers: -1 is the default pool (None: one thread per physical
+    core), 0 / 1 serial, N > 1 N threads."""
     return None if W < 0 else max(W, 1)
 
 
@@ -871,7 +871,7 @@ def panel_mode(a) -> dict:
                                                workers=st0.get("workers"), profile=prof)
             print(f"panel wall, one {len(seq)}-aa query: serial {m1:.4f}s; {_pool_label(W)} workers warm {mW:.4f}s "
                   f"({m1 / mW:.2f}x), cold first call {cold:.4f}s ({m1 / cold:.2f}x); {st0.get('round1_tasks')} "
-                  f"round-1 tasks, {st0.get('workers')} worker processes", flush=True)
+                  f"round-1 tasks, {st0.get('workers')} worker threads", flush=True)
     finally:
         serial.close()
         world.close()
@@ -945,11 +945,10 @@ def node_mode(a) -> dict:
         for W in a.workers:
             out = res["results"][str(W)] = {}
             with ca.CodeAlignmentPool(W) as pool:
-                # the first call starts the persistent pool (cold): the whole workload
+                # the first call opens the files and allocates the buffers (cold): the whole workload
                 _r, _s, cold = world.align(pf, pool, max_evalue=1e-3)
                 out["pool_start_call_s"] = cold
-                out["pool_workers"] = pool.workers
-                out["pool_processes"] = getattr(pool, "processes", None)
+                out["pool_workers"] = pool.workers()
                 for name, kw in configs:
                     walls, st, sig = [], None, None
                     for _ in range(a.rounds):
@@ -1003,11 +1002,11 @@ def sweep_mode(a) -> dict:
         for W in a.workers:
             pool = ca.CodeAlignmentPool(max(W, 1))
             try:
-                world.align(pf, pool)          # starts the persistent pool with the whole workload
-                res.setdefault("pool_workers", {})[str(W)] = pool.workers
+                world.align(pf, pool)          # opens the files and allocates the buffers: the whole workload
+                res.setdefault("pool_workers", {})[str(W)] = pool.workers()
                 for e in a.block_exps:
                     walls, sig = [], None
-                    # a block size is part of the worker setup: the pool restarts at this first, untimed call
+                    # a block size is part of the worker setup: this first, untimed call opens the files anew
                     world.align(pf, pool, max_evalue=1e-3, block_floats=1 << e)
                     for _ in range(a.rounds):
                         r_, st, w = world.align(pf, pool, max_evalue=1e-3, block_floats=1 << e)
@@ -1045,9 +1044,9 @@ def sweep_mode(a) -> dict:
 
 
 def profile_mode(a) -> dict:
-    """For each worker count (0/1 = serial in-process): a profiled call on a fresh pool (cold: with the worker
-    start-up), a profiled call on the warm pool, then ``--rounds`` profile-off and profile-on calls (each set after
-    one untimed call, since switching the mode restarts the workers) for the overhead and the identical output, and
+    """For each worker count (0/1 = serial in-process): a profiled call on a fresh pool (cold: opens the
+    files), a profiled call on the warm pool, then ``--rounds`` profile-off and profile-on calls (each set after
+    one untimed call) for the overhead and the identical output, and
     the time ``output.write_aligned_results`` takes for these hits (default fields and every field)."""
     from foldmatch.search import code_alignment as ca
     from foldmatch.search import output
@@ -1116,14 +1115,8 @@ def rss_mode(a) -> dict:
                 for name, kw in (("e1e-3", dict(max_evalue=1e-3)), ("inf", dict(max_evalue=None))):
                     _r, pst, w = world.align(pf, pool, profile=True, **kw)
                     mem = pst["profile"]["memory"]
-                    first = {}
-                    for t in pst["profile"]["tasks"]:
-                        first.setdefault(t["pid"], t)
-                    res["results"][f"{W}:{name}"] = dict(wall=w, memory=mem, counts=_counts(pst),
-                                                         worker_rss_first_task_bytes=sorted(
-                                                             v.get("rss_max_bytes", 0) for v in first.values()))
-                    print(f"rss W={W} {name}: worker RSS max {mem['worker_rss_max_bytes'] / 2**20:.1f} MiB, parent "
-                          f"{mem['parent_rss_max_bytes'] / 2**20:.1f} MiB", flush=True)
+                    res["results"][f"{W}:{name}"] = dict(wall=w, memory=mem, counts=_counts(pst))
+                    print(f"rss W={W} {name}: peak RSS {mem['rss_max_bytes'] / 2**20:.1f} MiB", flush=True)
     finally:
         world.close()
     return res

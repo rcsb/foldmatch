@@ -1,4 +1,4 @@
-"""Native Smith-Waterman kernel (fmsw, ABI 2) and its ctypes wrapper (PLAN section 7, P3.5 tests 1-9).
+"""Native Smith-Waterman kernel (fmsw, ABI 3) and its ctypes wrapper (PLAN section 7, P3.5 tests 1-9).
 
 The libraries come from the session fixture ``fmsw_libs`` (conftest.py: developer build in place when missing or
 stale). Tolerances against the research fixtures are the S16 contract: S_f / S_r within 5e-5 max(|ref|, 1); paths
@@ -1033,9 +1033,10 @@ class AbiDispatchTest(unittest.TestCase):
     def test_abi_mismatch_refused(self):
         def edit(src):
             h = src / "fmsw.h"
-            h.write_text(h.read_text().replace("#define FMSW_ABI_VERSION 2", "#define FMSW_ABI_VERSION 3"))
+            h.write_text(h.read_text().replace(f"#define FMSW_ABI_VERSION {swkern.ABI_VERSION}",
+                                               "#define FMSW_ABI_VERSION 99"))
         lib = self._build_variant(edit)
-        with self.assertRaisesRegex(swkern.KernelError, "ABI 3"):
+        with self.assertRaisesRegex(swkern.KernelError, "ABI 99"):
             swkern.load(self.isa, search_dirs=[lib], check_source=False)
 
     def test_stale_library_refused(self):
@@ -1216,6 +1217,84 @@ class WorkspaceStatusTest(unittest.TestCase):
         t.join()
         self.assertIsNot(seen[0], swkern.default_workspace())
         self.assertIs(swkern.default_workspace(), swkern.default_workspace())
+
+
+@pytest.mark.usefixtures("fmsw_libs")
+class BlocksTest(unittest.TestCase):
+    """``fmsw_score_blocks`` / ``fmsw_align_blocks``: every block of a call in one kernel call."""
+
+    @classmethod
+    def setUpClass(cls):
+        rng = np.random.default_rng(8)
+        cls.qp = swkern.query_prep(rng.standard_normal((70, 64)).astype(np.float16))
+        cls.lens = np.array([40, 0, 90, 300, 17, 1, 130, 64, 0, 55])
+        cls.offsets = np.concatenate([[0], np.cumsum(cls.lens)])
+        cls.codes = rng.integers(0, 256, (int(cls.lens.sum()), 8), dtype=np.uint8)
+        cls.params = swkern.DPParams(offset=-0.25, gap_open=3.0, gap_extend=0.5)
+
+    def _call(self, fn, **kw):
+        # the pair of 300 residues is above max_pair_cells, so a skipped pair lies between two blocks
+        return fn(self.qp, self.codes, self.offsets, self.params, max_pair_cells=70 * 200, **kw)
+
+    def test_one_call_equals_the_calls_block_by_block_and_the_reference(self):
+        """With ``timings`` each block has its own calls, to time them."""
+        for block_floats in (1, 70 * 100, 70 * 250, 1 << 22):
+            with self.subTest(block_floats=block_floats):
+                score = [self._call(swkern.score_fwd_rev, block_floats=block_floats, **kw)
+                         for kw in ({}, dict(timings={}), dict(reference_sim=True))]
+                self.assertEqual(int(np.isnan(score[0].s_fwd).sum()), 1)
+                self.assertGreater(np.nanmax(score[0].s_fwd), 0)
+                for other in score[1:]:
+                    self.assertEqual((score[0].s_fwd.tobytes(), score[0].s_rev.tobytes()),
+                                     (other.s_fwd.tobytes(), other.s_rev.tobytes()))
+                for traceback in (True, False):
+                    one, blocks, ref = (self._call(swkern.align, block_floats=block_floats, traceback=traceback, **kw)
+                                        for kw in ({}, dict(timings={}), dict(reference_sim=True)))
+                    self.assertEqual(len(one.path) > 0, traceback)
+                    self.assertEqual(one.scores.tobytes(), score[0].s_fwd.tobytes())
+                    for other in (blocks, ref):
+                        for name in ("scores", "ends", "path", "path_off"):
+                            self.assertEqual(getattr(one, name).tobytes(), getattr(other, name).tobytes(), name)
+
+    def test_the_blocks_are_not_called_one_by_one(self):
+        """A thread waits for Python's lock after every call."""
+        with mock.patch.object(swkern, "_fill", side_effect=AssertionError("a call for one block")):
+            self._call(swkern.score_fwd_rev, block_floats=1)
+            self._call(swkern.align, block_floats=1)
+
+    def test_statuses(self):
+        """Bad blocks and the statuses of the functions that the blocks go through are returned."""
+        lib, n, m = swkern.load().lib, 70, np.array([40, 30], np.int32)
+        tab = swkern.query_table(self.qp).tab
+        starts, off = np.array([0, 40], np.int64), np.array([0, 0], np.int64)
+        sim, ws = swkern.aligned_empty(n * 48), np.empty(lib.fmsw_ws_floats(n, 40), np.float32)
+        ows, out = np.empty(lib.fmsw_sim_fill_ints(40), np.int32), np.full((2, 2), 7, np.float32)
+        ends, path, poff = np.zeros((2, 2), np.int32), np.empty(2 * 4 * n, np.int32), np.empty(2, np.int64)
+        flags, counts = np.empty(lib.fmsw_flag_bytes(n, 40), np.uint8), np.zeros(2, np.int64)
+
+        def score(blocks=((0, 1), (1, 2)), rows=len(self.codes), ws_len=ws.size, s_rev=out[1].ctypes.data):
+            blocks = np.array(blocks, np.int64)
+            return lib.fmsw_score_blocks(
+                tab.ctypes.data, n, self.codes.ctypes.data, rows, starts.ctypes.data, m.ctypes.data, off.ctypes.data,
+                blocks.ctypes.data, len(blocks), -0.25, 3.0, 0.5, sim.ctypes.data, ows.ctypes.data, ows.size,
+                ws.ctypes.data, ws_len, out[0].ctypes.data, s_rev)
+
+        def align(blocks=((0, 1), (1, 2)), cap=4 * n, flags_len=flags.size, counts_p=counts.ctypes.data, tb=1):
+            blocks = np.array(blocks, np.int64)
+            return lib.fmsw_align_blocks(
+                tab.ctypes.data, n, self.codes.ctypes.data, len(self.codes), starts.ctypes.data, m.ctypes.data,
+                off.ctypes.data, blocks.ctypes.data, len(blocks), -0.25, 3.0, 0.5, tb, sim.ctypes.data,
+                ows.ctypes.data, ows.size, ws.ctypes.data, ws.size, flags.ctypes.data, flags_len, out[0].ctypes.data,
+                ends.ctypes.data, path.ctypes.data, cap, poff.ctypes.data, counts_p)
+        self.assertEqual((score(), align(), align(tb=0, counts_p=None)), (0, 0, 0))
+        self.assertGreater(int(counts.sum()), 0)
+        for bad in (((-1, 1),), ((1, 0),), ((0, 1 << 40),)):
+            self.assertEqual((score(bad), align(bad)), (2, 2), bad)
+        self.assertEqual((score(rows=60), score(s_rev=None), align(counts_p=None)), (2, 2, 2))
+        self.assertEqual((score(ws_len=3), align(flags_len=3), align(cap=n)), (1, 1, 1))
+        out[:] = 7
+        self.assertEqual(score(((1, 2),)), 0)                           # only the block's pair is written
+        self.assertEqual(out[:, 0].tolist(), [7, 7])
 
 
 # =====================================================================================================================

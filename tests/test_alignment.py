@@ -1,16 +1,17 @@
-import contextlib
 import csv
 import math
-import multiprocessing
-import multiprocessing.pool
+import os
+import queue
 import random
 import re
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 import unittest
+import warnings
 from pathlib import Path
 from unittest import mock
 
@@ -182,68 +183,6 @@ class TestAlignCandidatesParallelism(unittest.TestCase):
         self.assertIn("q2", res)
         self.assertEqual(res["q2"], [])
         self.assertEqual(len(res["q1"]), 2)
-
-
-class StartMethodTest(unittest.TestCase):
-    """The Stage-2 pool's start method is pinned to the pre-3.14 platform default (G12).
-
-    ``mp.Pool`` follows the interpreter's global default, which Python 3.14 changes
-    to 'forkserver' on Linux and which an embedding application can change with
-    ``set_start_method``. The pool goes through ``mp.get_context`` with the method
-    that was the default before ('fork' on Linux, 'spawn' on macOS), so neither
-    changes how the workers start.
-    """
-
-    def _run(self, num_workers):
-        return alignment.align_candidates(
-            query_sequences={"q1": _STORE["s1"], "q2": _STORE["s5"]},
-            prefilter_results={
-                "q1": (["s1", "s2", "s3", "s6", "s8"], [0.9, 0.8, 0.7, 0.6, 0.5]),
-                "q2": (["s5", "s7", "s4"], [0.95, 0.55, 0.2]),
-            },
-            fetch_subject_sequences=_fetch,
-            min_seq_identity=0.0,
-            min_coverage=0.0,
-            max_evalue=None,
-            num_workers=num_workers,
-            compute_significance=False,
-        )
-
-    def test_platform_defaults(self):
-        for platform, method in (("linux", "fork"), ("darwin", "spawn"),
-                                 ("win32", "spawn"), ("freebsd14", "fork")):
-            with self.subTest(platform=platform), mock.patch.object(alignment.sys, "platform", platform):
-                self.assertEqual(alignment._pool_start_method(), method)
-
-    @unittest.skipIf(sys.version_info >= (3, 14), "Python 3.14 changed the POSIX default")
-    def test_is_the_interpreter_default_before_3_14(self):
-        # A fresh interpreter, so nothing in this process can have set the method.
-        default = subprocess.run(
-            [sys.executable, "-c", "import multiprocessing; print(multiprocessing.get_start_method())"],
-            check=True, capture_output=True, text=True,
-        ).stdout.strip()
-        self.assertEqual(alignment._pool_start_method(), default)
-
-    @unittest.skipIf(sys.platform == "win32", "no forkserver on Windows")
-    @pytest.mark.usefixtures("fmsw_libs")
-    def test_pool_ignores_the_global_default(self):
-        recorded = []
-
-        class SpyPool(multiprocessing.pool.Pool):
-            def __init__(self, *args, context=None, **kwargs):
-                recorded.append(context.get_start_method())
-                super().__init__(*args, context=context, **kwargs)
-
-        saved = multiprocessing.get_start_method(allow_none=True)
-        # Python 3.14's POSIX default, and never the pinned method.
-        multiprocessing.set_start_method("forkserver", force=True)
-        try:
-            with mock.patch("multiprocessing.pool.Pool", SpyPool):
-                pooled = self._run(num_workers=2)
-        finally:
-            multiprocessing.set_start_method(saved, force=True)
-        self.assertEqual(recorded, [alignment._pool_start_method()])
-        self.assertEqual(_signature(pooled), _signature(self._run(num_workers=1)))
 
 
 class TestParseFormatOutput(unittest.TestCase):
@@ -811,9 +750,6 @@ class IdentityVectorisedTest(unittest.TestCase):
 
     ALL_NEEDS = alignment._FieldNeeds(True, True, True, True, True)
 
-    def tearDown(self):
-        alignment._worker_init(11, 1, None, None, None)
-
     @staticmethod
     def _naive_identity(trace, query, subject):
         matches = 0
@@ -828,9 +764,8 @@ class IdentityVectorisedTest(unittest.TestCase):
         Returns the metrics, or ``None`` for an empty alignment.
         """
         import biotite.sequence.align as align
-        alignment._worker_init(11, 1, None, None, None, needs=self.ALL_NEEDS,
-                               comp_bias_scale=comp_bias_scale)
-        _, hits = alignment._align_query(("q", query, [("s", subject, 0.5)]))
+        state = alignment._run_state(11, 1, None, None, None, needs=self.ALL_NEEDS, comp_bias_scale=comp_bias_scale)
+        _, hits = alignment._align_query(("q", query, [("s", subject, 0.5)]), state)
         metrics = hits[0].metrics
         q_clean, s_clean = alignment.sanitize_sequence(query), alignment.sanitize_sequence(subject)
 
@@ -914,9 +849,6 @@ class NativeKernelOnlyTest(unittest.TestCase):
         max_evalue=None,
     )
 
-    def tearDown(self):
-        alignment._worker_init(11, 1, None, None, None)
-
     def test_biotite_aligns_nothing(self):
         import biotite.sequence.align as align
         with mock.patch.object(align, "align_optimal", side_effect=AssertionError("biotite align_optimal")), \
@@ -939,45 +871,258 @@ class NativeKernelOnlyTest(unittest.TestCase):
                     alignment.align_candidates(**{**self.COMMON, "fetch_subject_sequences": fetch, **kw})
                 self.assertIs(ctx.exception, missing)
 
-    def test_initializer_errors_are_raised_by_tasks(self):
-        task = ("q", "MKTAYIAKQRQ", [("s", "MKTAYIAKQRQ", 0.5)])
-        alignment._pool_worker_init(11, 1, None, None, None, None, None, None, "bogus")
-        with self.assertRaisesRegex(swkern.KernelError, "bogus"):
-            alignment._align_query(task)
-        with self.assertRaisesRegex(swkern.KernelError, "bogus"):
-            alignment._align_indexed((0, task))
-        alignment._worker_init(11, 1, None, None, None)              # a good initialisation clears it
-        self.assertEqual(len(alignment._align_query(task)[1]), 1)
-        with self.assertRaisesRegex(swkern.KernelError, "bogus"):  # in-process: raised at once
-            alignment._worker_init(11, 1, None, None, None, None, None, None, "bogus")
+
+
+@pytest.mark.usefixtures("fmsw_libs")
+class ConcurrentCallsTest(unittest.TestCase):
+    """In-process calls of several threads at once, each with its own options."""
+
+    OPTIONS = {
+        "defaults": dict(subject_db_size=1000, max_evalue=1e9),
+        "other gaps": dict(gap_open=5, gap_extend=2, compute_significance=False, max_evalue=None),
+        "bias and strings": dict(comp_bias_corr=True, max_evalue=None, subject_db_size=10**6,
+                                 output_fields=list(output.SUPPORTED_OUTPUT_FIELDS)),
+    }
+
+    @staticmethod
+    def _call(options):
+        ids = sorted(_STORE)
+        return alignment.align_candidates(
+            {"q1": _STORE["s1"], "q2": _STORE["s7"]}, {q: (ids, [0.5] * len(ids)) for q in ("q1", "q2")}, _fetch,
+            min_seq_identity=0.0, min_coverage=0.0, num_workers=1, **options)
+
+    def test_a_call_in_the_middle_of_another_changes_neither(self):
+        """A second thread's whole call runs while the first one's first task does. The options were module globals,
+        so the rest of the first call ran with the second one's: wrong scores, or a TypeError."""
+        want = {name: self._call(options) for name, options in self.OPTIONS.items()}
+        align_batch = swint.align_batch
+        for first in self.OPTIONS:
+            for second in self.OPTIONS:
+                if first == second:
+                    continue
+                got = {}
+                other = threading.Thread(target=lambda: got.update({second: self._call(self.OPTIONS[second])}))
+
+                def interrupted(*args, **kwargs):
+                    if other.ident is None:
+                        other.start()
+                        other.join()
+                    return align_batch(*args, **kwargs)
+                with self.subTest(first=first, second=second), mock.patch.object(swint, "align_batch", interrupted):
+                    got[first] = self._call(self.OPTIONS[first])
+                    self.assertEqual(got, {name: want[name] for name in (first, second)})
+
+
+# argv: the first call (1: one pair, in the calling thread; 8: eight pairs, sampled significance) and how much later the
+# second starts (s). Prints the hits of each.
+_FIRST_CALLS_SCRIPT = """
+import sys, threading, time
+from foldmatch.search import alignment
+
+seq = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ" * 10
+
+def call(n, workers, delay, **options):
+    time.sleep(delay)
+    ids = [f"s{i}" for i in range(n)]
+    hits = alignment.align_candidates({"q": seq}, {"q": (ids, [0.5] * n)}, lambda ids: {i: seq for i in ids},
+                                      max_evalue=None, num_workers=workers, **options)
+    print(f"{len(hits['q'])}\\n", end="", flush=True)
+
+options = dict(significance_mode="sampled") if sys.argv[1] == "8" else {}
+threads = [threading.Thread(target=call, args=(int(sys.argv[1]), None, 0), kwargs=options),
+           threading.Thread(target=call, args=(3000, 4, float(sys.argv[2])))]
+for thread in threads:
+    thread.start()
+for thread in threads:
+    thread.join()
+"""
+
+
+@pytest.mark.usefixtures("fmsw_libs")
+class WorkerThreadsTest(unittest.TestCase):
+    """Stage 2 on several threads of this process (``num_workers`` > 1)."""
+
+    SEQ, IDS = _STORE["s1"], [f"s{i}" for i in range(64)]
+
+    def _align(self, workers, ids=None, **options):
+        ids = self.IDS if ids is None else ids
+        with mock.patch.object(alignment, "_TASK_CELLS_FLOOR", 1):
+            return alignment.align_candidates(
+                {"q": self.SEQ}, {"q": (ids, [0.5] * len(ids))}, lambda ids: {i: self.SEQ for i in ids},
+                **{"max_evalue": None, "num_workers": workers, **options})
+
+    def test_the_targets_of_one_query_are_aligned_on_several_threads(self):
+        """Four tasks of one query run at the same time: each waits for the other three."""
+        align_query, barrier, used = alignment._align_query, threading.Barrier(4), set()
+
+        def together(task, state):
+            if len(used) < 4:
+                used.add(threading.get_ident())
+                barrier.wait(60)
+            return align_query(task, state)
+        ids = self.IDS[:4]
+        with mock.patch.object(alignment, "_align_query", together):
+            hits = self._align(4, ids)
+        self.assertEqual(len(used), 4)
+        self.assertNotIn(threading.get_ident(), used)
+        self.assertEqual(hits, self._align(1, ids))
+
+    def test_an_error_in_a_task_ends_the_run(self):
+        """The caller gets the task's error; the tasks not started yet are dropped and no thread is left."""
+        before, started = threading.active_count(), []
+
+        def fails(task, state):
+            started.append(task)
+            raise MemoryError("no room")
+        with mock.patch.object(alignment, "_align_query", fails), self.assertRaisesRegex(MemoryError, "no room"):
+            self._align(2)
+        self.assertLess(len(started), 8)                                # of 8 tasks
+        self.assertEqual(threading.active_count(), before)
 
     @unittest.skipIf(sys.platform == "win32", "no SIGALRM")
-    def test_a_worker_that_cannot_start_fails_stage2(self):
-        """The workers load the ISA the parent loaded; here they are told one that does not exist, so their
-        initializer fails. multiprocessing.Pool would start new workers for ever; the tasks raise the error."""
-        real_load = swint.load
+    def test_an_exception_of_the_callers_signal_handler_ends_the_run(self):
+        def expired(*_):
+            raise TimeoutError("the caller's")
+        before, started, release = threading.active_count(), [], threading.Event()
 
-        def load(isa=None, **kw):
-            # the parent's call (no ISA) gets a kernel the workers cannot load; theirs (fork) go to the real one
-            return types.SimpleNamespace(isa="bogus") if isa is None else real_load(isa, **kw)
+        def slow(task, state):
+            started.append(task)
+            release.wait(0.2)
+            return task[0], []
+        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, expired))
+        self.addCleanup(signal.setitimer, signal.ITIMER_REAL, 0)
+        with mock.patch.object(alignment, "_align_query", slow), self.assertRaisesRegex(TimeoutError, "the caller's"):
+            signal.setitimer(signal.ITIMER_REAL, 0.05)
+            self._align(2)
+        self.assertLess(len(started), 8)
+        self.assertEqual(threading.active_count(), before)
 
-        with mock.patch.object(swint, "load", load), _deadline(120):
-            with self.assertRaisesRegex(swkern.KernelError, "bogus"):
-                alignment.align_candidates(num_workers=2, **self.COMMON)
+    def test_a_task_is_never_larger_than_the_cap(self):
+        """An error waits for the tasks that run, so a large run has more tasks and not longer ones."""
+        seq = "A" * 100
+        tasks = [("q", seq, [(f"s{i}", seq, 0.5) for i in range(1000)])]
+        with mock.patch.object(alignment, "_TASK_CELLS_FLOOR", 1), \
+                mock.patch.object(alignment, "_TASK_CELLS_CAP", 50_000):
+            chunks, cells = alignment._chunk_candidate_tasks(tasks, 2)
+        self.assertEqual((len(chunks), max(cells)), (200, 50_000))
+        self.assertEqual([c for _, _, part in chunks for c in part], tasks[0][2])
 
+    def test_the_thresholds_keep_the_same_hits_before_and_after_the_hits_are_built(self):
+        """A task drops the candidates below the thresholds before it builds their hits. The kept ones are those that
+        the thresholds keep among all hits, also when a threshold is exactly the value of a hit."""
+        r = random.Random(5)
+        base = "".join(r.choices("ACDEFGHIKLMNPQRSTVWY", k=120))
+        store = {"none": "P" * 3, "empty": ""}
+        for i in range(60):
+            share, start = r.choice((0.3, 0.6, 0.9)), r.randrange(60)
+            store[f"t{i}"] = "".join(c if r.random() < share else r.choice("ACDEFGHIKLMNPQRSTVWY")
+                                     for c in base[start:start + r.randint(20, 120)])
+        query, ids = "W" * 5 + base, list(store)
 
-@contextlib.contextmanager
-def _deadline(seconds: float):
-    """TimeoutError in this (the main) thread after ``seconds``: a wait that must end fails instead."""
-    def expired(*_):
-        raise TimeoutError(f"still waiting after {seconds} s")
-    previous = signal.signal(signal.SIGALRM, expired)
-    signal.setitimer(signal.ITIMER_REAL, seconds)
-    try:
-        yield
-    finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
+        def run(**options):
+            return alignment.align_candidates({"q": query}, {"q": (ids, [0.5] * len(ids))}, lambda ids: store,
+                                              **{"num_workers": 1, "subject_db_size": 10 ** 6, **options})["q"]
+        for mode in (dict(), dict(significance_mode="sampled", significance_sample_size=50)):
+            everything = run(min_seq_identity=0, min_coverage=0, max_evalue=None,
+                             output_fields=list(SUPPORTED_OUTPUT_FIELDS), **mode)
+            self.assertGreater(len(everything), 50)
+            self.assertNotIn("empty", {h.subject_id for h in everything})
+            middle = [h.metrics for h in everything[::7]]
+            for m in middle:
+                coverage = min(m.query_coverage, m.subject_coverage)
+                for identity, cover, evalue in ((m.identity_aln, 0, None), (0, coverage, None), (0, 0, m.evalue),
+                                                (m.identity_aln, coverage, m.evalue)):
+                    with self.subTest(mode=mode, identity=identity, coverage=cover, evalue=evalue):
+                        want = [h for h in everything if h.metrics.identity_aln >= identity
+                                and min(h.metrics.query_coverage, h.metrics.subject_coverage) >= cover
+                                and (evalue is None or h.metrics.evalue <= evalue)]
+                        self.assertIn(m, [h.metrics for h in want])
+                        self.assertEqual(run(min_seq_identity=identity, min_coverage=cover, max_evalue=evalue,
+                                             output_fields=list(SUPPORTED_OUTPUT_FIELDS), **mode), want)
+
+    def test_at_most_two_tasks_per_thread_are_handed_over(self):
+        """Python waits at exit for every task an executor has, also when a daemon thread submitted them."""
+        real, handed, most = alignment.submit, [], []
+
+        class Done(queue.SimpleQueue):
+            def get(self):
+                most.append(len(handed))
+                got = super().get()
+                handed.pop()
+                return got
+
+        def submit(*args):
+            handed.append(args)
+            return real(*args)
+        with mock.patch.object(alignment, "submit", submit), \
+                mock.patch.object(alignment, "queue", types.SimpleNamespace(SimpleQueue=Done)):
+            hits = self._align(2)
+        self.assertEqual(hits, self._align(1))
+        self.assertGreater(len(most), 4)
+        self.assertEqual(max(most), 4)
+
+    def test_small_queries_are_handed_over_in_groups(self):
+        queries = {f"q{i}": self.SEQ for i in range(200)}
+        pre = {q: (self.IDS[i % 50:i % 50 + 3], [0.5] * 3) for i, q in enumerate(queries)}
+
+        def align(workers):
+            return alignment.align_candidates(queries, pre, lambda ids: {i: self.SEQ for i in ids}, max_evalue=None,
+                                              num_workers=workers)
+        with mock.patch.object(alignment, "submit", side_effect=alignment.submit) as submit:
+            hits = align(2)
+        self.assertLessEqual(submit.call_count, 9)
+        self.assertEqual(hits, align(1))
+        self.assertEqual(list(hits), list(queries))
+
+    def test_only_a_refusal_of_the_executor_makes_the_caller_align(self):
+        """Another RuntimeError, as of the caller's signal handler, is the caller's."""
+        with mock.patch.object(alignment.ThreadPoolExecutor, "submit", side_effect=RuntimeError("out of time")), \
+                self.assertRaisesRegex(RuntimeError, "out of time"):
+            self._align(2)
+
+    def test_limits_in_float32_are_compared_in_float32(self):
+        """As when the limits were applied to the hits: 3 / 10 is not below np.float32(0.3)."""
+        store = {"t": "WWWAAAAAAA"}
+        hits = alignment.align_candidates({"q": "WWWCCCCCCC"}, {"q": (["t"], [0.5])}, lambda ids: store,
+                                          min_seq_identity=0, min_coverage=np.float32(0.3), max_evalue=None,
+                                          num_workers=1)["q"]
+        self.assertEqual([h.metrics.query_coverage for h in hits], [0.3])
+
+    def test_a_thread_can_align_after_the_main_thread_has_ended(self):
+        """Executors refuse new work from then on; the calling thread then aligns."""
+        script = ("import threading, time\n"
+                  "from foldmatch.search import alignment\n"
+                  "def late():\n"
+                  "    while threading.main_thread().is_alive():\n"
+                  "        time.sleep(0.01)\n"
+                  "    time.sleep(0.2)\n"
+                  "    seq, ids = 'MKTAYIAKQRQISFVKSHFSRQLEERLG' * 10, [f's{i}' for i in range(3000)]\n"
+                  "    hits = alignment.align_candidates({'q': seq}, {'q': (ids, [0.5] * 3000)},\n"
+                  "                                      lambda ids: {i: seq for i in ids}, max_evalue=None,\n"
+                  "                                      num_workers=4)\n"
+                  "    print(len(hits['q']), flush=True)\n"
+                  "threading.Thread(target=late).start()\n")
+        proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual((proc.stdout, proc.returncode), ("3000\n", 0), proc.stderr)
+
+    @unittest.skipUnless(hasattr(os, "register_at_fork"), "needs fork")
+    def test_a_forked_child_gets_the_kernels_locks_free(self):
+        for name in ("_LOAD_LOCK", "_SKIP_LOCK"):
+            with self.subTest(lock=name), getattr(swkern, name), warnings.catch_warnings():
+                warnings.filterwarnings("ignore", r"This process \(pid=\d+\) is multi-threaded", DeprecationWarning)
+                pid = os.fork()
+                if pid == 0:
+                    os._exit(0 if getattr(swkern, name).acquire(blocking=False) else 1)
+                self.assertEqual(os.waitpid(pid, 0)[1], 0)
+
+    def test_the_first_two_calls_of_a_threaded_service(self):
+        """Both import biotite. One estimates its own significance, for which it imports biotite.sequence first:
+        importlib raised a deadlock error."""
+        for first, delay in (("1", "0.02"), ("1", "0.1"), ("8", "0"), ("8", "0.005"), ("8", "0.01"), ("8", "0.02")):
+            with self.subTest(first=first, delay=delay):
+                proc = subprocess.run([sys.executable, "-c", _FIRST_CALLS_SCRIPT, first, delay], capture_output=True,
+                                      text=True, timeout=60)
+                self.assertEqual(sorted(proc.stdout.split()), sorted([first, "3000"]), proc.stderr)
 
 
 class GapCostsTest(unittest.TestCase):
@@ -1052,7 +1197,7 @@ class GapCostsTest(unittest.TestCase):
                             mock.patch.object(swint, "load", side_effect=AssertionError("kernel loaded")), \
                             mock.patch.object(alignment, "_expand_cpu_affinity",
                                               side_effect=AssertionError("worker pool set up")), \
-                            mock.patch.object(multiprocessing, "get_context",
+                            mock.patch.object(alignment, "ThreadPoolExecutor",
                                               side_effect=AssertionError("worker pool started")):
                         with self.assertRaisesRegex(exception, message):
                             alignment.align_candidates(**{**common, "prefilter_results": prefilter, **options,

@@ -6,6 +6,60 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While the major version is `0`, breaking changes are released in a minor bump.
 
+## [Unreleased]
+
+### Changed
+
+- **Stage 2 aligns on threads instead of worker processes** (BLOSUM62 and
+  esm-codes; `align_candidates`, `align_candidates_esm_codes`, and so
+  `fm-search query`). The native kernels run without Python's global lock, so
+  the threads align in parallel. Hits, values and their order are the same.
+  Small searches no longer wait for processes to start, and a script that
+  aligns no longer needs an `if __name__ == "__main__":` guard.
+  `--align-workers` and `num_workers` are now numbers of threads.
+  - `CodeAlignmentPool` no longer takes `start_method` and `min_worker_cells`,
+    its `workers` is now a method (`workers()`, the number of threads a call
+    uses), and `WorkerPoolError` is gone: there is no worker process to lose.
+    If the process runs out of memory, the system now ends the whole process
+    instead of one worker.
+  - The BLOSUM62 Stage 2 applies the identity, coverage and E-value limits
+    before it builds the hits, so a search in which most candidates fail them
+    does less work.
+  - The esm-codes kernel aligns all pairs of a task in one call (kernel ABI 3).
+    In a source checkout, rebuild it: `python -m foldmatch._native.build`.
+  - After an error or Ctrl-C the alignments that are running finish first
+    (normally well under a second); the others are dropped.
+  - `stats["profile"]` (`FOLDMATCH_STAGE2_PROFILE=1`) has `schedule` in place
+    of `ipc` and `pool`, and no sizes of pickled tasks and results.
+
+### Fixed
+
+- **Stage 2 no longer waits for ever for a killed worker.** When a worker
+  process was killed, for lack of memory for example, the BLOSUM62 Stage 2
+  never returned, and the esm-codes Stage 2 did not if the worker was sending
+  its answer. The workers of a killed process could also stay behind. There
+  are no worker processes any more.
+- **Several threads can align at once, each with its own options and
+  database** (`align_candidates`, `align_candidates_esm_codes`). What a call
+  needs was kept in module globals, so a call in another thread could replace
+  it in the middle: wrong scores without an error, or a `TypeError`,
+  `ValueError` or `InternalError`. Calls from one thread were not affected.
+  `align_query_codes` was not affected.
+- **A process forked while another thread aligns can align too**
+  (`align_query_codes`, `panel_q90` and the in-process esm-codes Stage 2 of
+  `foldmatch.search.code_alignment`, and the structural scoring). It inherited
+  the locks that the other thread held, or the one held while the structural
+  kernel library is loaded, and waited for them for ever.
+- **An empty `.pt` embedding file, or one that is not a `torch.save` file, is
+  refused with the right cause on every torch version** (`fm-search build
+  embeddings` and `query embedding`). torch 2.16 refuses any such file with
+  an error that the refusal read as a file of pickled objects other than
+  tensors; torch 2.15 gave `EOFError` or `KeyError: 101`. The refusal now says
+  that the file is empty, or that it is not in the zip format that
+  `torch.save` writes. A file in `torch.save`'s legacy format
+  (`_use_new_zipfile_serialization=False`) still loads with torch 2.15; torch
+  2.16 refuses it with that cause.
+
 ## [0.19.1] - 2026-12-16
 
 An entry with many chains is kept in memory by far fewer DataLoader workers,
