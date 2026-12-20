@@ -14,7 +14,9 @@ import ctypes as C
 import logging
 import math
 from contextlib import ExitStack
+import pickle
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
@@ -186,7 +188,11 @@ class ChainPathTest(unittest.TestCase):
         side = ChainSide.from_records([rec("A", [0, -1, 1], 2), rec("B", [0, 1], 2)])
         np.testing.assert_array_equal(side.row_ca, [0, -1, 1, 2, 3])
         self.assertEqual(side.n_ca, 4)
-        self.assertEqual(side.keys, (("A", 1, ""), ("A", 2, ""), ("A", 3, ""), ("B", 1, ""), ("B", 2, "")))
+        keys = (("A", 1, ""), ("A", 2, ""), ("A", 3, ""), ("B", 1, ""), ("B", 2, ""))
+        self.assertEqual(pickle.loads(pickle.dumps(side)).keys, keys)      # before and after they are first read
+        self.assertEqual(side.keys, keys)
+        self.assertIs(side.keys, side.keys)
+        self.assertEqual(pickle.loads(pickle.dumps(side)).keys, keys)
 
 
 class _BlasSpy:
@@ -265,6 +271,8 @@ class RerankTest(unittest.TestCase):
         zero, _, _ = self._rerank(hits, min_tm=0.0)
         store.get.assert_called_once_with(["b", "a", "c", "d", "e"])        # one store read per query
         self.assertEqual(sc.call_args.kwargs["on_error"], "warn")
+        self.assertEqual(sc.call_args.kwargs["num_workers"], 1)
+        self.assertEqual(self._rerank(hits, num_workers=3)[1].call_args.kwargs["num_workers"], 3)
         # tm desc (c and b tie at 0.6: embscore desc), then d, the error row at tm 0, the skipped pair last
         self.assertEqual([h.target for h in ranked["q"]], ["c", "b", "d", "e", "a"])
         self.assertEqual([h.status for h in ranked["q"]], ["ok", "ok", "ok", "error", "skipped"])
@@ -473,6 +481,158 @@ class ChainFailureTest(unittest.TestCase):
         self.assertEqual((a.status, a.tm, a.n_aligned, a.transform, len(a.path)), ("error", 0.0, 0, None, 0))
         self.assertTrue(all("in TM-score" in line for line in logs.output))
 
+    def test_threads_give_the_same_bits(self):
+        """Any number of threads: every output of the serial call, skipped and failed pairs included, the pairs the
+        native stage leaves to the per-pair code too."""
+        targets = [self.targets[i % len(self.targets)] for i in range(40)]
+        want = score_chains(self.query, targets, SYSTEM)
+        starts = np.cumsum([0] + [len(t.codes) for t in targets])[:-1].tolist()
+        real = swkern.align
+
+        def align(qp, codes, st, params, **kw):
+            st = np.asarray(st).tolist()
+            if starts[7] in st:
+                raise RuntimeError("kernel failure")
+            return real(qp, codes, np.array(st), params, **(
+                {**kw, "max_pair_cells": 1} if st == [starts[9]] else kw))
+        side = targets[3].side
+        for workers in (2, 8, 100, None):
+            with self.subTest(workers=workers), patch.object(code_alignment, "TASK_CELLS_FLOOR", 1):
+                seen = []
+                real_pairs = chain_module._score_pairs
+
+                def score_pairs(*args):
+                    seen.append(threading.current_thread().name)
+                    return real_pairs(*args)
+                with patch.object(chain_module, "_score_pairs", score_pairs):
+                    got = score_chains(self.query, targets, SYSTEM, num_workers=workers)
+                if workers is not None:
+                    self.assertGreaterEqual(len(seen), min(workers, len(targets)))
+                    self.assertTrue(all(name.startswith("foldmatch-chain") for name in seen))
+                self._assert_equal(got, want)
+                self.assertFalse([t for t in threading.enumerate() if t.name.startswith("foldmatch-chain")])
+                with _per_pair(lambda s: s is side):
+                    self._assert_equal(score_chains(self.query, targets, SYSTEM, num_workers=workers), want)
+        out = {}
+        for workers in (1, 8):
+            with patch.object(code_alignment, "TASK_CELLS_FLOOR", 1), \
+                    patch("foldmatch.search.swkern.align", side_effect=align), \
+                    self.assertLogs("foldmatch.structural", logging.WARNING) as logs:
+                out[workers] = score_chains(self.query, targets, SYSTEM, chunk=1, on_error="warn",
+                                            num_workers=workers)
+            self.assertEqual(len(logs.output), 1)
+        self.assertEqual([out[1].status[k] for k in (7, 9)], ["error", "skipped"])
+        self._assert_equal(out[8], out[1])
+
+    def _assert_equal(self, got, want):
+        for field in ("qtm", "ttm", "n_aligned", "sw_score"):
+            self.assertEqual(getattr(got, field).tobytes(), getattr(want, field).tobytes(), field)
+        self.assertEqual(got.status.tolist(), want.status.tolist())
+        self.assertEqual(got.reason, want.reason)
+
+    def test_threads_run_at_the_same_time(self):
+        """Two slices inside the kernel call together (each waits for the other)."""
+        both, real = threading.Barrier(2, timeout=30), swkern.align
+
+        def align(*args, **kw):
+            both.wait()
+            return real(*args, **kw)
+        with patch.object(code_alignment, "TASK_CELLS_FLOOR", 1), \
+                patch("foldmatch.search.swkern.align", side_effect=align):
+            s = score_chains(self.query, self.targets[:2], SYSTEM, num_workers=2)
+        self.assertEqual(s.status.tolist(), ["ok", "ok"])
+
+    def test_threads_raise_the_first_failing_pair(self):
+        """Two pairs fail, the later one first: the error is the earlier pair's, as serially; an error that is no
+        pair's and an interrupt propagate; no thread stays behind."""
+        real, later_failed = swkern.align, threading.Event()
+        starts = np.cumsum([0] + [len(t.codes) for t in self.three])[:-1].tolist()
+
+        def align(qp, codes, st, params, **kw):
+            if starts[2] in np.asarray(st).tolist():
+                later_failed.set()
+                raise RuntimeError("later")
+            if starts[1] in np.asarray(st).tolist():
+                self.assertTrue(later_failed.wait(30))
+                raise RuntimeError("earlier")
+            return real(qp, codes, st, params, **kw)
+        with patch.object(code_alignment, "TASK_CELLS_FLOOR", 1):
+            with patch("foldmatch.search.swkern.align", side_effect=align), \
+                    self.assertRaises(PairScoringError) as cm:
+                score_chains(self.query, self.three, SYSTEM, num_workers=3)
+            self.assertEqual((cm.exception.target, str(cm.exception.__cause__)), (self.three[1].id, "earlier"))
+            for error in (native.FmstructError("status 3"), KeyboardInterrupt(), SystemExit(2)):
+                with self.subTest(error=error), patch.object(chain_module, "_score_pairs", side_effect=error), \
+                        self.assertRaises(type(error)):
+                    score_chains(self.query, self.three, SYSTEM, on_error="warn", num_workers=3)
+        self.assertFalse([t for t in threading.enumerate() if t.name.startswith("foldmatch-chain")])
+        self.assertEqual(code_alignment._REGIME_USERS, 0)
+
+    def test_an_error_drops_the_waiting_slices(self):
+        """Slice 1 fails while slice 0 runs: slice 0 ends, slice 2 (its thread's next) may have started, no other."""
+        for error in (RuntimeError("no pair's"), KeyboardInterrupt()):
+            with self.subTest(error=error):
+                failed, ran = threading.Event(), []
+
+                def fn(c0, c1):
+                    ran.append(c0)
+                    if c0 == 1:
+                        failed.set()
+                        raise error
+                    failed.wait(30)
+                    threading.Event().wait(0.2)               # the calling thread takes the error meanwhile
+                with self.assertRaises(type(error)):
+                    chain_module._on_threads(fn, [(k, k + 1) for k in range(60)], 2)
+                self.assertLessEqual(set(ran), {0, 1, 2})
+                self.assertFalse([t for t in threading.enumerate() if t.name.startswith("foldmatch-chain")])
+
+    def test_an_interrupt_is_raised_before_a_failure(self):
+        interrupted = threading.Event()
+
+        def fn(c0, c1):
+            if c0 == 1:
+                interrupted.set()
+                raise KeyboardInterrupt
+            interrupted.wait(30)
+            raise RuntimeError("no pair's")
+        with self.assertRaises(KeyboardInterrupt):
+            chain_module._on_threads(fn, [(0, 1), (1, 2)], 2)
+
+    def test_keys_read_by_two_threads_first(self):
+        """A second thread reads the keys, and makes them, just after the first has seen that they are not made."""
+        keys, other = (("A", 1, ""),), []
+
+        class Side(ChainSide):
+            @property
+            def _keys(self):
+                value = self.value
+                if not other:
+                    other.append(None)
+                    thread = threading.Thread(target=lambda: other.append(self.keys))
+                    thread.start()
+                    thread.join()
+                return value
+
+            @_keys.setter
+            def _keys(self, value):
+                self.value = value
+        side = Side(np.zeros(1, np.int64), np.zeros((1, 3)), lambda: keys)
+        self.assertEqual((side.keys, other[1]), (keys, keys))
+
+    def test_the_number_of_threads(self):
+        with patch.object(code_alignment, "_physical_cpus", return_value=64):
+            self.assertEqual([chain_module.worker_threads(n) for n in (None, 0, 1, 2, 64)], [8, 1, 1, 2, 64])
+        with patch.object(code_alignment, "_physical_cpus", return_value=4):
+            self.assertEqual(chain_module.worker_threads(None), 4)
+        for bad in (-1, True, 2.0, "2"):
+            with self.subTest(num_workers=bad):
+                with self.assertRaisesRegex(ValueError, "num_workers"):
+                    score_chains(self.query, self.three, SYSTEM, num_workers=bad)
+                store = Mock()
+                with self.assertRaisesRegex(ValueError, "num_workers"):
+                    rerank_chains({"q": None}, {"q": (["x"], [0.5])}, store, SYSTEM, num_workers=bad)
+                store.get.assert_not_called()
+
     def test_keyboard_interrupt_propagates(self):
         with patch.object(chain_module, "_score_pairs", side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):
@@ -608,6 +768,24 @@ class CliTest(unittest.TestCase):
                 qtm, ttm, n = want[row[1]]
                 self.assertEqual(row[3:], [f"{max(qtm, ttm):.4f}", f"{qtm:.4f}", f"{ttm:.4f}", str(n), "ok"])
 
+    def test_align_workers_change_no_row(self):
+        real, seen = chain_module.score_chains, []
+
+        def score(*args, **kw):
+            seen.append(kw["num_workers"])
+            return real(*args, **kw)
+        with patch.object(code_alignment, "TASK_CELLS_FLOOR", 1), \
+                patch("foldmatch.structural.search.score_chains", side_effect=score):
+            for command in ("structure", "structures"):
+                out = {}
+                for args in ((), ("--align-workers", "0"), ("--align-workers", "3")):
+                    del seen[:]
+                    r, path = self._query(command, "--scoring", "structure", *args)
+                    self.assertEqual(r.exit_code, 0, r.output)
+                    self.assertEqual(set(seen), {int(args[1]) or 1 if args else chain_module.worker_threads(None)})
+                    out[args] = path.read_bytes()
+                self.assertEqual(len(set(out.values())), 1, command)
+
     def test_chain_id_and_min_tm(self):
         want = self._direct("1acb.B")
         cut = float(np.median([max(q, t) for q, t, _ in want.values()]))       # fake rows: low TM-scores
@@ -641,7 +819,11 @@ class CliTest(unittest.TestCase):
                     (["--scoring", "structure", "--threshold", "0.5"], 2, "--min-tm"),
                     (["--min-tm", "0.5"], 2, "--scoring"),
                     (["--scoring", "structure", "--min-tm", "1.5"], 2, "between 0 and 1"),
-                    (["--scoring", "structure", "--top-k", "0"], 2, "at least 1")):
+                    (["--scoring", "structure", "--top-k", "0"], 2, "at least 1"),
+                    (["--align-workers", "2"], 2, "--align-workers applies to the structural Stage 2"),
+                    (["--scoring", "structure", "--align-workers", "-1"], 2, "must be >= 0"),
+                    (["--scoring", "structure", "--granularity", "assembly", "--align-workers", "2"], 2,
+                     "needs --granularity chain")):
                 with self.subTest(args=args):
                     r, _ = self._query("structure", *args)
                     self.assertEqual(r.exit_code, code, r.output)

@@ -33,7 +33,8 @@ from typing import TYPE_CHECKING, Dict, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
 
 from foldmatch.structural import system as _system
-from foldmatch.structural.chain import ChainQuery, ChainTarget, query_encodings, query_from_rows, score_chains
+from foldmatch.structural.chain import (ChainQuery, ChainTarget, query_encodings, query_from_rows, score_chains,
+                                        worker_threads)
 
 if TYPE_CHECKING:  # imported lazily where used
     from foldmatch.structural.assembly import AssemblyRecord
@@ -113,19 +114,22 @@ def _filtered(hits: list, min_tm: Optional[float], *, skipped: bool = False) -> 
 
 
 def rerank_chains(queries: Mapping[str, ChainQuery], results: Mapping[str, Tuple[Sequence[str], Sequence[float]]],
-                  store, system, *, min_tm: Optional[float] = None,
-                  on_error: str = "raise") -> Dict[str, List[StructureHit]]:
+                  store, system, *, min_tm: Optional[float] = None, on_error: str = "raise",
+                  num_workers: Optional[int] = 1) -> Dict[str, List[StructureHit]]:
     """Each query's Stage-1 hits (``results``: ``{query id: (target ids, embedding scores)}``) scored by the chain
     path and sorted (module docstring). ``min_tm``: keep only hits with ``tm >= min_tm`` (skipped pairs dropped; a
     failed pair, scored 0, too when ``min_tm > 0``). ``on_error``: ``"raise"`` or ``"warn"`` (module docstring); per
     query, one ``store.get`` of its targets (a store fault raises), then each target's record (a record the scorer
     refuses: stage ``"target record"``), then :func:`~foldmatch.structural.chain.score_chains`.
+    ``num_workers``: the threads that score a query's targets, as there (0 or 1: the calling thread; ``None``: one per
+    physical core, at most :data:`~foldmatch.structural.chain.MAX_DEFAULT_WORKERS`). The hits are the same.
 
     Runs with BLAS at one thread for the whole call (process-wide while it is active)."""
     from foldmatch.search import code_alignment, swkern
     from foldmatch.structural import native
     from foldmatch.structural.failures import check_on_error, pair_failed
     mode = check_on_error(on_error)
+    workers = worker_threads(num_workers)
     kern, lib = swkern.load(), native.load()
     out: Dict[str, List[StructureHit]] = {}
     n_skipped = total = 0
@@ -143,7 +147,8 @@ def rerank_chains(queries: Mapping[str, ChainQuery], results: Mapping[str, Tuple
                 except Exception as e:  # noqa: BLE001 -- the pair's failure; not BaseException
                     rows[k] = (0.0, 0.0, 0, "error", pair_failed(e, mode, query=qid, target=t,
                                                                   stage="target record"))
-            s = score_chains(queries[qid], [b for _, b in built], system, kernel=kern, library=lib, on_error=mode)
+            s = score_chains(queries[qid], [b for _, b in built], system, kernel=kern, library=lib, on_error=mode,
+                             num_workers=workers)
             for i, (k, _) in enumerate(built):
                 rows[k] = (float(s.qtm[i]), float(s.ttm[i]), int(s.n_aligned[i]), str(s.status[i]), s.reason[i])
             hits = [StructureHit(t, float(e), *row) for t, e, row in zip(tids, scores, rows)]
