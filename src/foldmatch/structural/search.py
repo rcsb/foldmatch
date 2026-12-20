@@ -169,11 +169,12 @@ def rerank_assemblies(queries: Mapping[str, "AssemblyRecord"],
                       min_tm: Optional[float] = None, on_error: str = "raise",
                       time_limit: Optional[float] = None) -> Dict[str, List[AssemblyStructureHit]]:
     """Each query assembly's Stage-1 hits (``results``: ``{query id: (target ids, embedding scores)}``) scored by the
-    assembly path (:func:`~foldmatch.structural.assembly.score_assemblies`, its default gate) and sorted (module
+    assembly path (:func:`~foldmatch.structural.assembly.score_stored`, its default gate) and sorted (module
     docstring). ``queries``: ``{query id: AssemblyRecord}`` with query encodings
     (:meth:`StructureQueryComputer.assembly_queries`); ``store``: an assembly structure store. Per query, one
-    ``store.get`` of its targets (a store fault raises), each target's record built from it (its Stage A; a record
-    the engine refuses: stage ``"target record"``), then one ``score_assemblies`` call with every target.
+    ``store.get`` of its targets (a store fault raises), then one
+    :func:`~foldmatch.structural.assembly.score_stored` call with them (a record the engine refuses: stage
+    ``"target record"``).
 
     ``min_tm``: keep only hits with ``tm >= min_tm`` (every status; a pair scored 0 is dropped when ``min_tm > 0``);
     ``on_error``: ``"raise"`` or ``"warn"`` (module docstring); ``time_limit``: seconds per pair (``None``: 600 s up
@@ -183,8 +184,8 @@ def rerank_assemblies(queries: Mapping[str, "AssemblyRecord"],
     Runs with BLAS at one thread for the whole call (process-wide while it is active)."""
     from foldmatch.search import code_alignment, swkern
     from foldmatch.structural import native
-    from foldmatch.structural.assembly import AssemblyRecord, score_assemblies
-    from foldmatch.structural.failures import check_on_error, pair_failed
+    from foldmatch.structural.assembly import score_stored
+    from foldmatch.structural.failures import check_on_error
     from foldmatch.structural.outcome import check_time_limit
     mode = check_on_error(on_error)
     time_limit = check_time_limit(time_limit)               # a ValueError before any store read or pair
@@ -197,19 +198,11 @@ def rerank_assemblies(queries: Mapping[str, "AssemblyRecord"],
             query = queries[qid]
             tids = list(tids)
             records = store.get(tids)                       # a store fault: the database's, never a pair's
-            rows: List[Optional[tuple]] = [None] * len(tids)
-            built: List[Tuple[int, AssemblyRecord]] = []
-            for k, t in enumerate(tids):
-                rec = records[t]                            # an id the store left out: a store fault, raised
-                try:
-                    built.append((k, AssemblyRecord.from_records(t, rec, library=lib)))
-                except Exception as e:  # noqa: BLE001 -- the pair's failure; not BaseException
-                    rows[k] = (0.0, 0.0, 0, 0, "error", pair_failed(e, mode, query=qid, target=t,
-                                                                     stage="target record"))
-            scored = score_assemblies(query, [b for _, b in built], system, time_limit=time_limit, on_error=mode,
-                                      kernel=kern, library=lib)
-            for (k, _), r in zip(built, scored):
-                rows[k] = (float(r.qtm), float(r.ttm), int(r.n_aligned), int(r.n_chain_pairs), r.status, r.reason)
+            entries = [(t, records[t]) for t in tids]       # an id the store left out: a store fault, raised
+            rows = []
+            for r in score_stored(query, entries, system, time_limit=time_limit, on_error=mode, kernel=kern,
+                                  library=lib):
+                rows.append((float(r.qtm), float(r.ttm), int(r.n_aligned), int(r.n_chain_pairs), r.status, r.reason))
                 if r.counts.n_sw_skipped:
                     n_sw_skipped += int(r.counts.n_sw_skipped)
                     n_sw_skipped_pairs += 1

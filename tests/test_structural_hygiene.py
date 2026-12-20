@@ -230,7 +230,8 @@ def chain_pairs(fmsw_libs, cases):
 def assembly_scored(assembly_records, system):
     from foldmatch.structural import assembly, stepone
     q, t = assembly_records["G2"], [assembly_records["G1"], assembly_records["G2"]]
-    return _scored(stepone, "step_one", lambda: assembly.score_assemblies(q, t, system))
+    with C.python_stages():
+        return _scored(stepone, "step_one", lambda: assembly.score_assemblies(q, t, system))
 
 
 @pytest.fixture(scope="module")

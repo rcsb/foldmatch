@@ -26,16 +26,19 @@ Modules and their public entry points:
   ``score_chains`` -> ``ChainScores`` with per-target ``status`` ``"ok"`` | ``"skipped"`` | ``"error"``,
   ``align_chains`` -> ``ChainAlignment``, ``query_from_rows``, ``targets_from_store``).
 * :mod:`.assembly`: the assembly path (``AssemblyChain``, ``AssemblyRecord`` (Stage A built by the constructor),
-  ``score_assemblies`` -> ``AssemblyPairScore`` per target with ``status`` ``"ok"`` | ``"empty"`` | ``"timeout"`` |
-  ``"error"``, ``align_assemblies`` -> ``AssemblyAlignment``, ``KAPPA``, ``StageCounts``, ``StageTimes``).
+  ``score_assemblies`` and, for entries of a store, ``score_stored`` -> ``AssemblyPairScore`` per target with ``status``
+  ``"ok"`` | ``"empty"`` | ``"timeout"`` | ``"error"``, ``align_assemblies`` -> ``AssemblyAlignment``, ``KAPPA``,
+  ``StageCounts``, ``StageTimes``).
 * :mod:`.search`: Stage 2 of a structure query (``rerank_chains`` -> ``StructureHit``, ``rerank_assemblies`` ->
   ``AssemblyStructureHit``, ``StructureQueryComputer`` with ``chain_queries`` and ``assembly_queries``).
-* Stages of the assembly path (internal; their names are fixed so tests can patch them): :mod:`.outcome` (the
-  per-pair time limit: ``pair_time_limit``, ``Deadline``, ``PairTimeout``, ``Where``), :mod:`.stepone` (step 1:
-  ``step_one``, ``sw_many``, ``entity_tiers``, ``chain_pair_codes``), :mod:`.cells` (the correspondences:
-  ``identity_map``, ``mapper_input``, ``correspondences``), :mod:`.mapper` (Stage A and the chain mapper:
-  ``MapperSide.build``, ``map_chains``), :mod:`.polish` (K3 polish and the final score: ``chain_bounds``,
-  ``refine_and_score``).
+* :mod:`.assembly_kernel`: an assembly pair in one call of the C library, which is how the assembly path scores
+  (``AssemblyKernel``).
+* Stages of the assembly path in Python, the reference of that call and what scores a pair it leaves (internal; their
+  names are fixed so tests can patch them): :mod:`.outcome` (the per-pair time limit: ``pair_time_limit``, ``Deadline``,
+  ``PairTimeout``, ``Where``), :mod:`.stepone` (step 1: ``step_one``, ``sw_many``, ``entity_tiers``,
+  ``chain_pair_codes``), :mod:`.cells` (the correspondences: ``identity_map``, ``mapper_input``, ``correspondences``),
+  :mod:`.mapper` (Stage A and the chain mapper: ``MapperSide.build``, ``map_chains``), :mod:`.polish` (K3 polish and the
+  final score: ``chain_bounds``, ``refine_and_score``).
 * :mod:`.tmscore`: the TM-score kernels' wrappers (``tm_score_bounded``, ``apply_min_pairs_rule``,
   ``bounded_search``, ``params_final``, ``params_search``, ``tmc_short``).
 * :mod:`.native`: the structural kernel library ``_fmstruct`` (``load``, ``open_library``, ``Library``,

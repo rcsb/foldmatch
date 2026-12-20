@@ -46,6 +46,22 @@ While the major version is `0`, breaking changes are released in a minor bump.
   - `stats["profile"]` (`FOLDMATCH_STAGE2_PROFILE=1`) has `schedule` in place
     of `ipc` and `pool`, and no sizes of pickled tasks and results.
 
+- **Assembly pairs are scored in C** (`fm-search query structure` and
+  `structures` with assemblies; `rerank_assemblies`, `score_assemblies`,
+  `align_assemblies`). One call of the structural kernel library does the
+  whole pair, where Python called a kernel for each step of it. Reading and
+  scoring a query's 500 candidates takes 1.5 s at the median instead of 3.2 s
+  (one core). Scores, alignments, statuses, counters and their order are the
+  same, bit for bit.
+  - The Python stages are still there: the tests compare the kernel with them,
+    and they score a pair that fails, so error messages name the same stage
+    and chains as before.
+  - Ctrl-C stops the pair that is running at its next kernel call.
+  - The structural kernel library has a new version (ABI 3). In a source
+    checkout, rebuild it: `python -m foldmatch._native.build`.
+  - `foldmatch.structural.assembly.score_stored` scores entries of an assembly
+    structure store without building an `AssemblyRecord` of each.
+
 ### Fixed
 
 - **Stage 2 no longer waits for ever for a killed worker.** When a worker

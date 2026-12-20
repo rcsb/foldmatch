@@ -30,6 +30,7 @@ from foldmatch.structural import system as structure_system
 from foldmatch.structural.assembly import (KAPPA, AssemblyAlignment, AssemblyChain, AssemblyPairScore,
                                            AssemblyRecord, StageCounts, align_assemblies, score_assemblies)
 from foldmatch.structural.records import ChainGeometry, ChainRecord
+from structure_assembly_cases import python_stages
 
 _SRC = Path(__file__).resolve().parents[1] / "src"
 N = 40
@@ -361,7 +362,7 @@ def test_on_error_raise_and_warn_with_a_failing_tmc_kernel(libs, system, caplog)
 
 def test_memory_error_is_a_pair_failure(libs, system):
     q, t = two_chain(), two_chain("T")
-    with mock.patch.object(stepone, "step_one", side_effect=MemoryError("too big")):
+    with python_stages(), mock.patch.object(stepone, "step_one", side_effect=MemoryError("too big")):
         row = score_assemblies(q, [t], system, on_error="warn")[0]
         assert row.status == "error" and row.reason == "MemoryError: too big" and row.stage == "step 1"
         with pytest.raises(PairScoringError) as e:
@@ -372,21 +373,21 @@ def test_memory_error_is_a_pair_failure(libs, system):
 @pytest.mark.parametrize("on_error", ["raise", "warn"])
 def test_keyboard_interrupt_propagates(libs, system, on_error):
     q, t = two_chain(), two_chain("T")
-    with mock.patch.object(mapper, "map_chains", side_effect=KeyboardInterrupt):
+    with python_stages(), mock.patch.object(mapper, "map_chains", side_effect=KeyboardInterrupt):
         with pytest.raises(KeyboardInterrupt):
             score_assemblies(q, [t], system, on_error=on_error)
 
 
 def test_where_names_stage_and_chains(libs, system):
     q, t = two_chain(), two_chain("T")
-    with mock.patch.object(mapper, "map_chains", side_effect=RuntimeError("boom")):
+    with python_stages(), mock.patch.object(mapper, "map_chains", side_effect=RuntimeError("boom")):
         r = score_assemblies(q, [t], system, on_error="warn")[0]
     assert (r.status, r.stage, r.chains, r.reason) == ("error", "mapper", "A vs A; B vs B", "RuntimeError: boom")
     assert r.counts.n_ident == 2 and r.times.t_corr > 0.0 and r.times.t_map == 0.0
-    with mock.patch.object(polish, "_score_final", side_effect=RuntimeError("late")):
+    with python_stages(), mock.patch.object(polish, "_score_final", side_effect=RuntimeError("late")):
         r = score_assemblies(q, [t], system, on_error="warn")[0]
     assert (r.stage, r.chains) == ("final score", "A vs A; B vs B")
-    with mock.patch.object(cells, "identity_map", side_effect=RuntimeError("corr")):
+    with python_stages(), mock.patch.object(cells, "identity_map", side_effect=RuntimeError("corr")):
         r = score_assemblies(q, [t], system, on_error="warn")[0]
     assert (r.stage, r.chains) == ("correspondences", None)
     # copies are labelled name:copy
@@ -399,7 +400,8 @@ def test_where_names_stage_and_chains(libs, system):
 def test_sw_skips_are_counted(libs, system):
     q, t = _tmc_pair()
     failed = stepone.SwHit(stepone.FAILED, None, None, float("nan"))
-    with mock.patch.object(stepone, "sw_many", side_effect=lambda pq, i, tg, js, *a, **k: [failed] * len(js)):
+    with python_stages(), mock.patch.object(stepone, "sw_many",
+                                            side_effect=lambda pq, i, tg, js, *a, **k: [failed] * len(js)):
         r = score_assemblies(q, [t], system)[0]
     # step 1 (s14) skipped -> unrelated orphan -> the remote fallback aligns the pair at D, skipped again
     assert r.counts.n_sw_skipped == 2 and r.counts.n_sw_tiers == 1 and r.counts.n_sw_corr == 1
@@ -453,7 +455,7 @@ def test_kernel_calls_pass_the_tables_own_qp(libs, system):
     def align(qp, *a, **kw):
         seen.append(qp is kw["table"].qp)
         return real(qp, *a, **kw)
-    with mock.patch.object(swkern, "align", align):
+    with python_stages(), mock.patch.object(swkern, "align", align):
         score_assemblies(q, [t, t, t], system)
     assert seen and all(seen)
 

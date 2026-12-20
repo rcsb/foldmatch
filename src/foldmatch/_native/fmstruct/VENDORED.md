@@ -1,9 +1,10 @@
 # fmstruct: vendored research kernels
 
-Every `.c` file here except `fmstruct.c` is a byte copy of a research kernel of FoldMatch's structural Stage 2
-(algorithm C and the chain path). They are not edited: a change is a new copy with a new kernel version, re-verified
-against the research pipeline. The research libraries were built with gcc 14.3.0 and
-`-O2 -fPIC -std=c99 -ffp-contract=off -fno-fast-math`; `foldmatch._native.build` uses the same flags.
+`fmstruct.c` and `assembly.c` (the assembly path's whole pair in one call) are FoldMatch's own. Every other `.c` file
+here is a byte copy of a research kernel of FoldMatch's structural Stage 2 (algorithm C and the chain path). They are
+not edited: a change is a new copy with a new kernel version, re-verified against the research pipeline. The research
+libraries were built with gcc 14.3.0 and `-O2 -fPIC -std=c99 -ffp-contract=off -fno-fast-math`;
+`foldmatch._native.build` uses the same flags.
 
 | file | research source | sha256 | kernel version |
 |---|---|---|---|

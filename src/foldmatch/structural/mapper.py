@@ -313,6 +313,12 @@ def _rt(T: Transform) -> Tuple[np.ndarray, np.ndarray]:
     return R, t
 
 
+def nearest_chains(side: MapperSide, a: int) -> np.ndarray:
+    """The :data:`K_NB` chains nearest to chain ``a`` by centroid, int64 (equal distances in numpy's order)."""
+    dd = np.linalg.norm(side.cen - side.cen[a], axis=1)
+    return np.array([i for i in np.argsort(dd) if i != a][:int(K_NB)], dtype=np.int64)
+
+
 def _check(deadline: Optional["Deadline"], where: Optional["Where"]) -> None:
     if deadline is not None:
         deadline.check(where)
@@ -510,8 +516,7 @@ def _search(cand: _Candidate, q_orbit: Sequence[int], t_orbit: Sequence[int], ub
         evaluated.append((a, j))
         nb = cand.nb.get(a)
         if nb is None:
-            dd = np.linalg.norm(Q.cen - Q.cen[a], axis=1)
-            nb = cand.nb[a] = np.array([i for i in np.argsort(dd) if i != a][:int(K_NB)], dtype=np.int64)
+            nb = cand.nb[a] = nearest_chains(Q, a)
         R, t = _rt(Ts)
         cand.evals[0] = 0
         pre = cand.lib.d1x_prescore(C.byref(cand.c), R.ctypes.data_as(_DP), t.ctypes.data_as(_DP), float(s0),

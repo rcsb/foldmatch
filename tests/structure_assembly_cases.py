@@ -72,6 +72,15 @@ _MUTANT_EID = "s" + hashlib.sha1(b"structure_assembly_cases G9 mutant of 1acb A"
 # =====================================================================================================================
 # the parse block
 # =====================================================================================================================
+def python_stages():
+    """A patch under which the assembly path scores every pair with its Python stages (stepone, cells, mapper, polish),
+    the reference of the C kernel (assembly_kernel)."""
+    from unittest import mock
+
+    from foldmatch.structural import assembly_kernel
+    return mock.patch.object(assembly_kernel, "supported", return_value=False)
+
+
 def parse_to_arrays(parse):
     """The parse block as flat npz arrays: ``parse_index`` (uint8 JSON: file -> chain names in order) and
     ``parse__<file>__<chain>__<field>`` for :data:`PARSE_FIELDS` (strings as 0-d unicode arrays: no pickles)."""

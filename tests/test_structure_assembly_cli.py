@@ -38,6 +38,7 @@ from foldmatch.search.scoring_system import BundleUnavailableError
 from foldmatch.structural import system as S
 from foldmatch.utils.esm.chain_parser import ChainParseError
 from chain_parser_cases import FAR_REASON, far_file
+from structure_assembly_cases import python_stages
 from structure_fakes import fake_models
 from test_assembly_structures import _asymmetric_unit, _no_assemblies, _two_copies
 
@@ -434,7 +435,10 @@ class OnPairErrorCliTest(_Databases):
                 if target.id == self.BAD["assembly"]:
                     raise exc
                 return step_one(pq, target, *args, **kwargs)
-            return patch.object(stepone, "step_one", failing)
+            stack = ExitStack()
+            stack.enter_context(python_stages())
+            stack.enter_context(patch.object(stepone, "step_one", failing))
+            return stack
         from foldmatch.structural import chain
         score, score_pairs = chain._score, chain._score_pairs
 
@@ -530,7 +534,8 @@ class OnPairErrorCliTest(_Databases):
                     raise ValueError("injected record")
                 return _build(klass, id, records, *args, **kwargs)
             for mode in ("raise", "warn"):
-                with self.subTest(path=path, mode=mode), patch.object(cls, "from_records", classmethod(failing)):
+                with self.subTest(path=path, mode=mode), python_stages(), \
+                        patch.object(cls, "from_records", classmethod(failing)):
                     r, out = self._run(path, "structure", "--on-pair-error", mode)
                     if mode == "raise":
                         self.assertEqual(r.exit_code, 1, r.output)
