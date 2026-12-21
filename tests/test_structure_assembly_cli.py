@@ -291,6 +291,24 @@ class AssemblyQueryCliTest(_Databases):
                 self.assertEqual(r1.exit_code, 0, r1.output)
                 self.assertEqual([row for row in rows[1:] if row[0] == f"{name}-0"], _read(out1)[1:])
 
+    def test_align_workers_change_no_row(self):
+        from foldmatch.structural import assembly, chain
+        real, seen = assembly.score_stored, []
+
+        def score(*args, **kw):
+            seen.append(kw["num_workers"])
+            return real(*args, **kw)
+        with patch("foldmatch.structural.assembly.score_stored", side_effect=score):
+            for command in ("structure", "structures"):
+                out = {}
+                for args in ((), ("--align-workers", "0"), ("--align-workers", "3")):
+                    del seen[:]
+                    r, path = self._asm(command, *args)
+                    self.assertEqual(r.exit_code, 0, r.output)
+                    self.assertEqual(set(seen), {int(args[1]) or 1 if args else chain.worker_threads(None, assembly.MAX_DEFAULT_WORKERS)})
+                    out[args] = path.read_bytes()
+                self.assertEqual(len(set(out.values())), 1, command)
+
     def test_embedding_scoring_of_assemblies_is_unchanged(self):
         r, out = self._query("structure", self.asm_db, "assembly", "--threshold", "-1")
         self.assertEqual(r.exit_code, 0, r.output)

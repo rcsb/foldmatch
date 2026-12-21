@@ -10,13 +10,25 @@ While the major version is `0`, breaking changes are released in a minor bump.
 
 ### Added
 
-- **Structure searches of chains score on several threads** (`query structure`
-  and `query structures` with `--scoring structure --granularity chain`).
-  `--align-workers` sets how many (default: one per physical core, at most 8,
-  widening any scheduler `--cpu-bind` pinning; 0 or 1: the main thread, with
-  the pinning kept), and so does `num_workers` in `rerank_chains` and
-  `score_chains` (default 1). Hits, values and their order are the same.
-  Assemblies are still scored on one thread.
+- **Structure searches score a query's candidates on several threads**, chains
+  and assemblies (`query structure` and `query structures` with
+  `--scoring structure`). `--align-workers` sets how many (default: one per
+  physical core, at most 8 for chains and 16 for assemblies, widening any
+  scheduler `--cpu-bind` pinning; 0 or 1: one thread, with the pinning kept),
+  and so does `num_workers` in `rerank_chains`, `score_chains`,
+  `rerank_assemblies`, `score_assemblies` and `score_stored` (default 1).
+  Hits, values and their order are the same. Reading and scoring a query's
+  500 assembly candidates takes 0.18 s at the median and 0.46 s at the 99th
+  percentile on 16 threads and 0.25 s and 0.8 s on 8, against 1.3 s and 5.2 s
+  on one (64 PDB queries, AMD EPYC 7763 cores).
+  - Assembly targets start largest first, so that one large pair does not
+    finish alone at the end. A pair's time limit is wall-clock time: with more
+    threads than cores it comes sooner.
+  - Ctrl-C ends every running assembly pair at its next kernel call and
+    drops the others. A thread that scores after the main thread has ended
+    scores alone (Python's thread pools take no new work then).
+  - `StageTimes.cpu_total` of a pair scored in Python is now the CPU time of
+    its thread, as for a pair scored in C, not that of the whole process.
 
 ### Changed
 
@@ -56,7 +68,7 @@ While the major version is `0`, breaking changes are released in a minor bump.
   - The Python stages are still there: the tests compare the kernel with them,
     and they score a pair that fails, so error messages name the same stage
     and chains as before.
-  - Ctrl-C stops the pair that is running at its next kernel call.
+  - Ctrl-C stops the pairs that are running at their next kernel call.
   - The structural kernel library has a new version (ABI 3). In a source
     checkout, rebuild it: `python -m foldmatch._native.build`.
   - `foldmatch.structural.assembly.score_stored` scores entries of an assembly

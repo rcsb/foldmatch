@@ -17,7 +17,8 @@ is such a failure (stage ``"target record"``); a store fault (a missing id, a co
 always raises. After a rerank, one summary per kind (failed pairs: WARNING; timeouts: WARNING; empty pairs: INFO;
 skipped pairs: WARNING; assembly chain pairs the kernel skipped: INFO), counted before ``min_tm``.
 
-Both reranks run with BLAS at one thread for the whole call (``code_alignment._in_process_regime``): the limit is
+Both reranks score a query's targets on ``num_workers`` threads (the hits are the same for any number) and run with
+BLAS at one thread for the whole call (``code_alignment._in_process_regime``): the limit is
 process-wide, so other threads of the process run BLAS at one thread while a rerank is active.
 
 :class:`StructureQueryComputer` makes the queries: one ESM3 pass with coordinates per chain gives the vectors (the
@@ -166,8 +167,8 @@ def rerank_chains(queries: Mapping[str, ChainQuery], results: Mapping[str, Tuple
 
 def rerank_assemblies(queries: Mapping[str, "AssemblyRecord"],
                       results: Mapping[str, Tuple[Sequence[str], Sequence[float]]], store, system, *,
-                      min_tm: Optional[float] = None, on_error: str = "raise",
-                      time_limit: Optional[float] = None) -> Dict[str, List[AssemblyStructureHit]]:
+                      min_tm: Optional[float] = None, on_error: str = "raise", time_limit: Optional[float] = None,
+                      num_workers: Optional[int] = 1) -> Dict[str, List[AssemblyStructureHit]]:
     """Each query assembly's Stage-1 hits (``results``: ``{query id: (target ids, embedding scores)}``) scored by the
     assembly path (:func:`~foldmatch.structural.assembly.score_stored`, its default gate) and sorted (module
     docstring). ``queries``: ``{query id: AssemblyRecord}`` with query encodings
@@ -178,17 +179,20 @@ def rerank_assemblies(queries: Mapping[str, "AssemblyRecord"],
 
     ``min_tm``: keep only hits with ``tm >= min_tm`` (every status; a pair scored 0 is dropped when ``min_tm > 0``);
     ``on_error``: ``"raise"`` or ``"warn"`` (module docstring); ``time_limit``: seconds per pair (``None``: 600 s up
-    to 24 kept chains on both sides, else 3,600 s; ``math.inf`` disables it). The summaries count every pair, before
-    ``min_tm``.
+    to 24 kept chains on both sides, else 3,600 s; ``math.inf`` disables it); ``num_workers``: the threads that score
+    a query's targets, as in :func:`rerank_chains` but ``None`` uses at most
+    :data:`~foldmatch.structural.assembly.MAX_DEFAULT_WORKERS` (16). The hits are the same. The summaries count every
+    pair, before ``min_tm``.
 
     Runs with BLAS at one thread for the whole call (process-wide while it is active)."""
     from foldmatch.search import code_alignment, swkern
     from foldmatch.structural import native
-    from foldmatch.structural.assembly import score_stored
+    from foldmatch.structural.assembly import MAX_DEFAULT_WORKERS, score_stored
     from foldmatch.structural.failures import check_on_error
     from foldmatch.structural.outcome import check_time_limit
     mode = check_on_error(on_error)
     time_limit = check_time_limit(time_limit)               # a ValueError before any store read or pair
+    workers = worker_threads(num_workers, MAX_DEFAULT_WORKERS)
     kern, lib = swkern.load(), native.load()
     out: Dict[str, List[AssemblyStructureHit]] = {}
     total = n_timeout = n_empty = n_sw_skipped = n_sw_skipped_pairs = 0
@@ -201,7 +205,7 @@ def rerank_assemblies(queries: Mapping[str, "AssemblyRecord"],
             entries = [(t, records[t]) for t in tids]       # an id the store left out: a store fault, raised
             rows = []
             for r in score_stored(query, entries, system, time_limit=time_limit, on_error=mode, kernel=kern,
-                                  library=lib):
+                                  library=lib, num_workers=workers):
                 rows.append((float(r.qtm), float(r.ttm), int(r.n_aligned), int(r.n_chain_pairs), r.status, r.reason))
                 if r.counts.n_sw_skipped:
                     n_sw_skipped += int(r.counts.n_sw_skipped)

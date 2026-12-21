@@ -202,11 +202,11 @@ _ON_PAIR_ERROR_HELP = (
     "counting the failed pairs. A query that cannot be prepared is refused either way."
 )
 _STRUCTURE_ALIGN_WORKERS_HELP = (
-    "Under --scoring structure with --granularity chain: number of threads that score a query's candidates; 0 or 1 "
-    "scores them in the main thread. Default: one per physical core, at most 8 (widening any scheduler --cpu-bind "
+    "Under --scoring structure: number of threads that score a query's candidates (chains or assemblies); 0 or 1 "
+    "scores them in one thread. Default: one per physical core, at most 8 for chains and 16 for assemblies (widening any scheduler --cpu-bind "
     "pinning; 0 or 1 keeps it). The hits are the same for any number. "
-    "Each thread needs about 5 bytes per residue pair of the pair it aligns (up to 1.3 GiB for the longest pairs "
-    "aligned, 2^28 residue pairs)."
+    "Each thread needs about 5 bytes per residue pair of the chain pair it aligns (up to 1.3 GiB for the longest "
+    "pairs aligned, 2^28 residue pairs)."
 )
 _STRUCTURE_MIN_RES_HELP = (
     "Minimum residue length for chains. With --granularity assembly --scoring structure every protein chain takes "
@@ -1283,8 +1283,8 @@ def _resolve_structure_scoring(scoring: StructureScoring, *, granularity, top_k:
                                align_workers: Optional[int] = None) -> Tuple[int, Optional[float], Optional[str]]:
     """``(top_k, threshold, on_error)`` of a structure query under ``scoring`` (P11 D6; ``on_error`` the structural
     Stage 2's ``"raise"`` or ``"warn"``, None under embedding scoring), refusing (exit status 2) before anything is
-    read: under --scoring structure, --threshold, --chain-id and --align-workers with assembly granularity and
-    --assembly-id with chain granularity; --min-tm, --on-pair-error and --align-workers without it."""
+    read: under --scoring structure, --threshold, --chain-id with assembly granularity and --assembly-id with chain
+    granularity; --min-tm, --on-pair-error and --align-workers without it."""
     scoring = StructureScoring(scoring)
     granularity = Granularity(granularity)
     if scoring is StructureScoring.structure:
@@ -1299,9 +1299,6 @@ def _resolve_structure_scoring(scoring: StructureScoring, *, granularity, top_k:
         if assembly_id is not None and granularity is Granularity.chain:
             raise typer.BadParameter("--assembly-id selects an assembly query: it needs --granularity assembly",
                                      param_hint="--assembly-id")
-        if align_workers is not None and granularity is Granularity.assembly:
-            raise typer.BadParameter("assemblies are scored on one thread: --align-workers needs --granularity chain",
-                                     param_hint="--align-workers")
         top_k = STRUCTURE_SCORING_TOP_K if top_k is None else top_k
         on_error = OnPairError(on_pair_error or OnPairError.raise_).value
     else:
@@ -1436,7 +1433,8 @@ def _structural_search(store, db_path: str, embedding_batches, queries, *, granu
     if Granularity(granularity) is Granularity.assembly:
         from foldmatch.search.output import write_assembly_structure_results
         from foldmatch.structural.search import rerank_assemblies
-        hits = rerank_assemblies(queries, results, store, system, min_tm=min_tm, on_error=on_error)
+        hits = rerank_assemblies(queries, results, store, system, min_tm=min_tm, on_error=on_error,
+                                 num_workers=align_workers)
         write_assembly_structure_results(hits, output_file, format_mode)
     else:
         from foldmatch.search.output import write_structure_results
