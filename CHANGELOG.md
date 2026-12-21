@@ -6,73 +6,112 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While the major version is `0`, breaking changes are released in a minor bump.
 
-## [Unreleased]
+## [0.20.0] - 2026-12-21
+
+Searches use the CPU's cores better: the alignments of sequence searches run
+on threads instead of worker processes, structure searches score a query's
+candidates on several threads, and assembly pairs are scored in C. Hits,
+values and their order are the same. Databases, structure stores and embedding
+files of 0.19.1 stay valid: nothing needs to be built again. The commands need
+no change, but `--scoring structure` now uses up to 8 cores for chains and 16
+for assemblies; `--align-workers 1` keeps it on one, as in 0.19.1. Some Python
+names changed (*Changed*, marked breaking). A source checkout must rebuild the
+native libraries: `python -m foldmatch._native.build`.
 
 ### Added
 
 - **Structure searches score a query's candidates on several threads**, chains
   and assemblies (`query structure` and `query structures` with
-  `--scoring structure`). `--align-workers` sets how many (default: one per
-  physical core, at most 8 for chains and 16 for assemblies, widening any
-  scheduler `--cpu-bind` pinning; 0 or 1: one thread, with the pinning kept),
-  and so does `num_workers` in `rerank_chains`, `score_chains`,
-  `rerank_assemblies`, `score_assemblies` and `score_stored` (default 1).
+  `--scoring structure`). Their new option `--align-workers` sets how many
+  (default: one per physical core, at most 8 for chains and 16 for assemblies,
+  widening any scheduler `--cpu-bind` pinning; 0 or 1: one thread, with the
+  pinning kept). From Python, `num_workers` does in `rerank_chains`,
+  `score_chains`, `rerank_assemblies` and `score_assemblies` (default 1).
   Hits, values and their order are the same. Reading and scoring a query's
   500 assembly candidates takes 0.18 s at the median and 0.46 s at the 99th
   percentile on 16 threads and 0.25 s and 0.8 s on 8, against 1.3 s and 5.2 s
-  on one (64 PDB queries, AMD EPYC 7763 cores).
+  on one (64 PDB queries, AMD EPYC 7763 cores). A query's 500 chain candidates
+  take 43 ms at the median with the default threads, against 159 ms in 0.19.1
+  (100 queries).
+  - **Upgrading:** 0.19.1 scored these queries on one thread and kept the
+    pinning. Where several searches share a node, give each its number of
+    `--align-workers`. Each thread needs about 5 bytes per residue pair of the
+    chain pair it aligns: 20 MB for two chains of 2,000 residues, and up to
+    1.3 GiB for the longest pairs aligned (2^28 residue pairs).
   - Assembly targets start largest first, so that one large pair does not
     finish alone at the end. A pair's time limit is wall-clock time: with more
     threads than cores it comes sooner.
   - Ctrl-C ends every running assembly pair at its next kernel call and
     drops the others. A thread that scores after the main thread has ended
     scores alone (Python's thread pools take no new work then).
-  - `StageTimes.cpu_total` of a pair scored in Python is now the CPU time of
-    its thread, as for a pair scored in C, not that of the whole process.
+- `foldmatch.structural.assembly.score_stored` scores entries of an assembly
+  structure store without building an `AssemblyRecord` of each. It takes the
+  same options as `score_assemblies`, `num_workers` among them.
 
 ### Changed
 
-- The residue keys of a target chain (`ChainSide.keys` of
-  `ChainSide.from_records`) are made when they are first read: the scores do
-  not need them. `ChainSide` is no longer a dataclass; its constructor takes
-  the same arguments.
 - **Stage 2 aligns on threads instead of worker processes** (BLOSUM62 and
   esm-codes; `align_candidates`, `align_candidates_esm_codes`, and so
   `fm-search query`). The native kernels run without Python's global lock, so
   the threads align in parallel. Hits, values and their order are the same.
   Small searches no longer wait for processes to start, and a script that
   aligns no longer needs an `if __name__ == "__main__":` guard.
-  `--align-workers` and `num_workers` are now numbers of threads.
-  - `CodeAlignmentPool` no longer takes `start_method` and `min_worker_cells`,
-    its `workers` is now a method (`workers()`, the number of threads a call
-    uses), and `WorkerPoolError` is gone: there is no worker process to lose.
-    If the process runs out of memory, the system now ends the whole process
+  `--align-workers` and `num_workers` are now numbers of threads. With 8 of
+  them (AMD EPYC 7763), one query against 1,000 targets takes 0.10 s instead of
+  0.78 s under esm-codes, and against 10,000 targets 0.06 s instead of 0.14 s
+  under BLOSUM62.
+  - **Breaking (API):** `CodeAlignmentPool` takes only `num_workers`.
+    `start_method`, `min_worker_cells` (and the constant `MIN_WORKER_CELLS`),
+    `requested_workers()`, `plan_workers()`, `run()`, `session()`,
+    `processes`, `starts` and the `terminate` argument of `close()` are gone.
+    Its `workers` is now a method (`workers()`, the number of threads a call
+    uses). `WorkerPoolError` is gone too, and importing it fails: there is no
+    worker process to lose.
+  - If the process runs out of memory, the system now ends the whole process
     instead of one worker.
+  - Under esm-codes the default is up to one thread per physical core whatever
+    the size of the search; 0.19.1 started at most one worker per 2^23
+    similarity cells. `stats["workers"]` is the most threads the call could use
+    (0: the calling thread aligned), not the number of processes started.
   - The BLOSUM62 Stage 2 applies the identity, coverage and E-value limits
     before it builds the hits, so a search in which most candidates fail them
-    does less work.
-  - The esm-codes kernel aligns all pairs of a task in one call (kernel ABI 3).
-    In a source checkout, rebuild it: `python -m foldmatch._native.build`.
+    does less work. A search that keeps every hit of very many short pairs can
+    take longer than in 0.19.1.
+  - The esm-codes kernel aligns all pairs of a task in one call.
   - After an error or Ctrl-C the alignments that are running finish first
     (normally well under a second); the others are dropped.
   - `stats["profile"]` (`FOLDMATCH_STAGE2_PROFILE=1`) has `schedule` in place
-    of `ipc` and `pool`, and no sizes of pickled tasks and results.
-
+    of `ipc` and `pool`, and no sizes of pickled tasks and results. Its
+    `memory` has one `rss_max_bytes`, that of the process; a task has `worker`
+    (a thread id) instead of `pid`, and a round `threads` instead of
+    `processes`.
 - **Assembly pairs are scored in C** (`fm-search query structure` and
   `structures` with assemblies; `rerank_assemblies`, `score_assemblies`,
   `align_assemblies`). One call of the structural kernel library does the
   whole pair, where Python called a kernel for each step of it. Reading and
-  scoring a query's 500 candidates takes 1.5 s at the median instead of 3.2 s
-  (one core). Scores, alignments, statuses, counters and their order are the
-  same, bit for bit.
+  scoring a query's 500 candidates on one core takes 1.3 s at the median and
+  5.2 s at the 99th percentile, instead of 3.0 s and 9.8 s (0.19.1 timed again
+  on the same node). Scores, alignments, statuses, counters and their order are
+  the same, bit for bit; only a pair that reaches its time limit differs
+  (below).
   - The Python stages are still there: the tests compare the kernel with them,
     and they score a pair that fails, so error messages name the same stage
     and chains as before.
-  - Ctrl-C stops the pairs that are running at their next kernel call.
-  - The structural kernel library has a new version (ABI 3). In a source
-    checkout, rebuild it: `python -m foldmatch._native.build`.
-  - `foldmatch.structural.assembly.score_stored` scores entries of an assembly
-    structure store without building an `AssemblyRecord` of each.
+  - A pair that reaches its time limit while chains are aligned names the one
+    chain pair it was on, not all those of the batch, and its counters are
+    those reached by then. The limit is checked before every alignment.
+  - `StageTimes.cpu_total` is now the CPU time of the thread that scored the
+    pair, not that of the whole process.
+- **The native libraries must be rebuilt in a source checkout**: `python -m
+  foldmatch._native.build`. Both `_fmsw` (every Stage 2) and `_fmstruct`
+  (structural scoring) go from ABI 2 to 3, and a library built from older
+  source is refused, with that command. The platform wheels include both, and
+  an install from the sdist builds them.
+- The residue keys of a target chain (`ChainSide.keys` of
+  `ChainSide.from_records`) are made when they are first read: the scores do
+  not need them. **Breaking (API):** `ChainSide` is no longer a dataclass, so
+  `dataclasses.replace`, `fields` and `asdict` refuse it. Its constructor takes
+  the same arguments.
 
 ### Fixed
 
@@ -86,12 +125,16 @@ While the major version is `0`, breaking changes are released in a minor bump.
   needs was kept in module globals, so a call in another thread could replace
   it in the middle: wrong scores without an error, or a `TypeError`,
   `ValueError` or `InternalError`. Calls from one thread were not affected.
-  `align_query_codes` was not affected.
+  `align_query_codes` was not affected. One exception remains:
+  `significance_mode="sampled"` of `align_candidates` draws from numpy's global
+  random generator, so a call that overlaps another one, or other use of
+  `numpy.random`, can get other E-values and bit scores. The default mode and
+  esm-codes do not use it.
 - **A process forked while another thread aligns can align too**
-  (`align_query_codes`, `panel_q90` and the in-process esm-codes Stage 2 of
-  `foldmatch.search.code_alignment`, and the structural scoring). It inherited
-  the locks that the other thread held, or the one held while the structural
-  kernel library is loaded, and waited for them for ever.
+  (`align_candidates`, `align_query_codes`, `panel_q90` and the in-process
+  esm-codes Stage 2 of `foldmatch.search.code_alignment`, and the structural
+  scoring). It inherited the locks that the other thread held, or the one held
+  while a kernel library is loaded, and waited for them for ever.
 - **An empty `.pt` embedding file, or one that is not a `torch.save` file, is
   refused with the right cause on every torch version** (`fm-search build
   embeddings` and `query embedding`). torch 2.16 refuses any such file with
@@ -2883,6 +2926,7 @@ explicit `--format-output` to pin the column order you expect.
 
 Not tracked in this file; see the git history and release tags.
 
+[0.20.0]: https://github.com/rcsb/foldmatch/releases/tag/v0.20.0
 [0.19.1]: https://github.com/rcsb/foldmatch/releases/tag/v0.19.1
 [0.19.0]: https://github.com/rcsb/foldmatch/releases/tag/v0.19.0
 [0.18.0]: https://github.com/rcsb/foldmatch/releases/tag/v0.18.0
