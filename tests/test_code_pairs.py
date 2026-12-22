@@ -427,6 +427,35 @@ class NumWorkersTest(_WorldCase):
         self.assertLessEqual(len(names), 3)
         self.assertEqual(len({table for _, _, table in seen}), 1)
 
+    def test_num_workers_decides_the_threads(self):
+        """The bits are the same on any threads, so only this test sees a call that ignores ``num_workers``: which
+        threads make the kernel calls and, at the default task size, that a round is split for them."""
+        qid = _f1()[7]["qid"]
+        tids, emb = _f1_mixed([7], per_query=4)[qid]
+        calls = {"panel_q90": lambda **kw: panel_q90(_query(qid), scoring_system=_prepared(), **kw),
+                 "align_query_codes": lambda **kw: _api(qid, tids, emb, max_evalue=10.0, **kw)}
+        real, names = ca._score_rows, []
+
+        def score(*a, **kw):
+            names.append(threading.current_thread().name)
+            return real(*a, **kw)
+        for name, call in calls.items():
+            count = {}
+            for kw in ({}, {"num_workers": 0}, {"num_workers": 1}, {"num_workers": 3}, {"num_workers": None}):
+                names.clear()
+                with self.subTest(name, **kw), mock.patch.object(ca, "_score_rows", score), \
+                        mock.patch.object(ca, "_physical_cpus", return_value=3), \
+                        mock.patch.object(ca, "_expand_cpu_affinity"):
+                    call(**kw)
+                    threads = kw.get("num_workers", 1) in (3, None)
+                    self.assertEqual({n.startswith("foldmatch-align") for n in names}, {threads}, names)
+                    self.assertLessEqual(len(set(names)), 3)
+                    count[kw.get("num_workers", 1)] = len(names)
+            self.assertEqual(count[None], count[3], name)
+            self.assertEqual(count[0], count[1], name)
+            self.assertGreaterEqual(count[3], 3 * ca.TASKS_PER_WORKER, name)
+            self.assertLess(count[1], count[3], name)
+
     def test_oversize_targets_are_skipped_alike(self):
         qid = _f1()[4]["qid"]
         tids, emb = _f1_mixed([4], per_query=12)[qid]

@@ -2160,7 +2160,8 @@ def align_query_codes(
         num_workers: the threads that align, for the panel pass, the targets and the tracebacks alike: 1 (the
             default) or 0 aligns in the calling thread, N > 1 uses N threads, None one per physical core (see
             :class:`CodeAlignmentPool`, which also says when the CPU affinity mask is widened). The result does not
-            depend on it, bit for bit.
+            depend on it, bit for bit. Each thread needs about 5 bytes per residue pair of the longest pair it aligns,
+            up to 1.3 GiB (2^28 residue pairs).
 
     Returns:
         :class:`QueryCodeAlignment`: the hits, each hit's path (:class:`AlignedResidues`), the query's Q90, the
@@ -2200,10 +2201,10 @@ def align_query_codes(
     Threads: for the length of a call BLAS and OpenMP run at one thread process-wide (other threads, torch or
     FAISS, too); calls are serialised by a module lock, and they share that one-thread regime with an in-process
     fm-search Stage 2 (0 or 1 workers) in another thread (the last of them to finish restores the thread counts).
-    ``num_workers`` makes one call faster: its threads start with the kernel work and have ended when the call
-    returns or raises, each with its own kernel buffers. To run several calls at a time, use a spawn
-    ``ProcessPoolExecutor`` whose initializer sets ``OMP/OPENBLAS/MKL/VECLIB_MAXIMUM/BLIS_NUM_THREADS=1`` before
-    importing foldmatch, with one ``PreparedSystem`` per worker.
+    ``num_workers`` makes one call faster: its threads start with the kernel work and end with the call (after Ctrl-C
+    one can first finish the task it runs), each with its own kernel buffers. To run several calls at a time, use a
+    spawn ``ProcessPoolExecutor`` whose initializer sets ``OMP/OPENBLAS/MKL/VECLIB_MAXIMUM/BLIS_NUM_THREADS=1``
+    before importing foldmatch, with one ``PreparedSystem`` per worker.
 
     Raises:
         TypeError / ValueError: the call is wrong (types, values, combinations of parameters), before the system
@@ -2327,7 +2328,7 @@ def align_query_codes(
 
 
 def panel_q90(query: CodeQuery, *, scoring_system, num_workers: Optional[int] = 1) -> Optional[PanelQ90]:
-    """The panel pass of :func:`align_query_codes` alone (the same chunks and the same ``cs.q90`` call): the
+    """The panel pass of :func:`align_query_codes` alone (the same kernel and the same ``cs.q90`` call): the
     query's :class:`PanelQ90`, to pass as ``q90=`` to many calls with the same query (the pass costs n x 355,626
     similarity cells for esm-codes-v1, whatever the targets). None for a fully degenerate query (S13b), which never
     needs a Q90. ``scoring_system`` and ``num_workers`` (threads; the value does not depend on it, bit for bit) as
