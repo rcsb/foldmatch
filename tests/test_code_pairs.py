@@ -326,6 +326,180 @@ class InvarianceTest(_WorldCase):
 
 
 # =====================================================================================================================
+# num_workers: threads give the calling thread's result, bit for bit
+# =====================================================================================================================
+def _bits(r: QueryCodeAlignment):
+    """Everything a result holds, exactly: the hits (``_signature``: floats as hex, rendered rows), the paths' bytes in
+    order, the Q90's bits, the skipped targets, the flags and the provenance."""
+    return (_signature({"q": r.hits}), [(t, p.rows.dtype.str, p.rows.shape, p.rows.tobytes(), p.rows.flags.writeable)
+                                        for t, p in r.paths.items()],
+            None if r.q90 is None else (r.q90.value.hex(), r.q90.encoding_sha256, r.q90.provenance),
+            r.degenerate, r.skipped, r.db_residues, r.provenance)
+
+
+def _align_threads():
+    return [t for t in threading.enumerate() if t.name.startswith("foldmatch-align")]
+
+
+@pytest.mark.usefixtures("fmsw_libs")
+class NumWorkersTest(_WorldCase):
+
+    WORKERS = (0, 2, 3, 8, None)
+
+    def test_every_worker_count_gives_the_same_bits(self):
+        """Every F1 query shape of a panel run that filters, one that traces everything and one with no panel, each
+        with small tasks (many per thread) and the default ones; the reference aligns in the calling thread."""
+        cases = [(dict(max_evalue=10.0, output_needs=ALL_FIELDS), [4, 7, 9]),
+                 (dict(max_evalue=None, output_needs=ALL_FIELDS), [4, 48, 10]),
+                 (dict(max_evalue=None, output_needs=NO_PANEL_FIELDS), [9, 10]),
+                 (dict(max_evalue=1e-3, output_needs=None, min_seq_identity=0.2, min_coverage=0.5), [7])]
+        hits = 0
+        for kw, queries in cases:
+            for qid, (tids, emb) in _f1_mixed(queries, per_query=12).items():
+                ref = _api(qid, tids, emb, **kw)
+                hits += len(ref.hits)
+                self.assertEqual(_bits(_api(qid, tids, emb, num_workers=1, **kw)), _bits(ref))   # the default
+                for workers in self.WORKERS:
+                    for cells in (1 << 12, 1 << 24):
+                        with self.subTest(qid=qid, workers=workers, cells=cells, max_evalue=kw["max_evalue"]), \
+                                mock.patch.object(ca, "_API_TASK_CELLS", cells):
+                            self.assertEqual(_bits(_api(qid, tids, emb, num_workers=workers, **kw)), _bits(ref))
+        self.assertGreater(hits, 50)
+        self.assertEqual(_align_threads(), [])                     # a call leaves no thread behind
+
+    def test_threads_give_fm_searchs_hits(self):
+        pre = _f1_mixed([4, 7, 48], per_query=12)
+        ref = self.f1_world().align(pre, max_evalue=10.0)[0]
+        got, _ = _api_results(pre, max_evalue=10.0, output_needs=ALL_FIELDS, num_workers=4)
+        self.assertEqual(_signature(got), _signature(ref))
+
+    def test_panel_q90(self):
+        for k in (4, 7, 48):
+            query = _query(_f1()[k]["qid"])
+            ref = panel_q90(query, scoring_system=_prepared())
+            for workers in self.WORKERS:
+                with self.subTest(query=k, workers=workers):
+                    got = panel_q90(query, scoring_system=_prepared(), num_workers=workers)
+                    self.assertEqual((got.value.hex(), got), (ref.value.hex(), ref))
+        qid = _f1()[4]["qid"]
+        tids, emb = _f1_mixed([4], per_query=12)[qid]
+        kw = dict(max_evalue=10.0, output_needs=ALL_FIELDS)
+        pq = panel_q90(_query(qid), scoring_system=_prepared(), num_workers=3)
+        self.assertEqual(_bits(_api(qid, tids, emb, q90=pq, num_workers=3, **kw)), _bits(_api(qid, tids, emb, **kw)))
+
+    def test_the_panel_the_targets_and_the_tracebacks_run_on_the_threads(self):
+        """Every kernel call runs on the call's threads, at most ``num_workers`` of them, all with one S6 table and no
+        workspace in two calls at a time; the first two panel chunks wait for each other, so two do run at once."""
+        qid = _f1()[4]["qid"]
+        tids, emb = _f1_mixed([4], per_query=12)[qid]
+        panel_codes = ca._api_panel(_prepared(), _prepared().for_worker())[0]
+        lock, busy, seen = threading.Lock(), set(), []
+        together, panel_calls = threading.Barrier(2), []
+        real = {"_score_rows": ca._score_rows, "_trace_rows": ca._trace_rows}
+
+        def spy(name):
+            def run(qp, codes, *a, **kw):
+                what = "trace" if name == "_trace_rows" else "panel" if codes is panel_codes else "targets"
+                ws = id(kw["workspace"])
+                with lock:
+                    self.assertNotIn(ws, busy)
+                    busy.add(ws)
+                    seen.append((what, threading.current_thread().name, id(kw["table"])))
+                    if what == "panel":
+                        panel_calls.append(1)
+                    wait = what == "panel" and len(panel_calls) <= 2
+                try:
+                    if wait:
+                        together.wait(timeout=60)
+                    return real[name](qp, codes, *a, **kw)
+                finally:
+                    with lock:
+                        busy.discard(ws)
+            return run
+        with mock.patch.object(ca, "_API_TASK_CELLS", 1 << 12), \
+                mock.patch.object(ca, "_score_rows", spy("_score_rows")), \
+                mock.patch.object(ca, "_trace_rows", spy("_trace_rows")):
+            _api(qid, tids, emb, max_evalue=None, output_needs=ALL_FIELDS, num_workers=3)
+        self.assertEqual({what for what, _, _ in seen}, {"panel", "targets", "trace"})
+        names = {name for _, name, _ in seen}
+        self.assertTrue(all(name.startswith("foldmatch-align") for name in names), names)
+        self.assertLessEqual(2, len(names))
+        self.assertLessEqual(len(names), 3)
+        self.assertEqual(len({table for _, _, table in seen}), 1)
+
+    def test_num_workers_decides_the_threads(self):
+        """The bits are the same on any threads, so only this test sees a call that ignores ``num_workers``: which
+        threads make the kernel calls and, at the default task size, that a round is split for them."""
+        qid = _f1()[7]["qid"]
+        tids, emb = _f1_mixed([7], per_query=4)[qid]
+        calls = {"panel_q90": lambda **kw: panel_q90(_query(qid), scoring_system=_prepared(), **kw),
+                 "align_query_codes": lambda **kw: _api(qid, tids, emb, max_evalue=10.0, **kw)}
+        real, names = ca._score_rows, []
+
+        def score(*a, **kw):
+            names.append(threading.current_thread().name)
+            return real(*a, **kw)
+        for name, call in calls.items():
+            count = {}
+            for kw in ({}, {"num_workers": 0}, {"num_workers": 1}, {"num_workers": 3}, {"num_workers": None}):
+                names.clear()
+                with self.subTest(name, **kw), mock.patch.object(ca, "_score_rows", score), \
+                        mock.patch.object(ca, "_physical_cpus", return_value=3), \
+                        mock.patch.object(ca, "_expand_cpu_affinity"):
+                    call(**kw)
+                    threads = kw.get("num_workers", 1) in (3, None)
+                    self.assertEqual({n.startswith("foldmatch-align") for n in names}, {threads}, names)
+                    self.assertLessEqual(len(set(names)), 3)
+                    count[kw.get("num_workers", 1)] = len(names)
+            self.assertEqual(count[None], count[3], name)
+            self.assertEqual(count[0], count[1], name)
+            self.assertGreaterEqual(count[3], 3 * ca.TASKS_PER_WORKER, name)
+            self.assertLess(count[1], count[3], name)
+
+    def test_oversize_targets_are_skipped_alike(self):
+        qid = _f1()[4]["qid"]
+        tids, emb = _f1_mixed([4], per_query=12)[qid]
+        lengths = sorted(len(_by_id()[1][t]["codes"]) for t in tids)
+        limit = len(_query(qid)) * lengths[len(lengths) // 2]
+        kw = dict(max_evalue=None, output_needs=NO_PANEL_FIELDS)
+        with mock.patch.object(ca, "_API_MAX_PAIR_CELLS", limit), mock.patch.object(ca, "_API_TASK_CELLS", 1 << 12):
+            ref = _api(qid, tids, emb, **kw)
+            self.assertTrue(ref.skipped)
+            self.assertTrue(ref.hits)
+            self.assertEqual(_bits(_api(qid, tids, emb, num_workers=3, **kw)), _bits(ref))
+
+    def test_an_error_on_a_thread_is_raised_and_ends_the_threads(self):
+        qid = _f1()[4]["qid"]
+        tids, emb = _f1_mixed([4], per_query=8)[qid]
+        kw = dict(max_evalue=None, output_needs=ALL_FIELDS, num_workers=3)
+        ref = _bits(_api(qid, tids, emb, **kw))
+        for name in ("_score_rows", "_trace_rows"):
+            with self.subTest(name), mock.patch.object(ca, "_API_TASK_CELLS", 1 << 12), \
+                    mock.patch.object(ca, name, side_effect=MemoryError("from a thread")), \
+                    self.assertRaisesRegex(MemoryError, "from a thread"):
+                _api(qid, tids, emb, **kw)
+            self.assertEqual(_align_threads(), [])
+            self.assertEqual(ca._REGIME_USERS, 0)
+            self.assertEqual(_bits(_api(qid, tids, emb, **kw)), ref)       # the next call works
+
+    def test_threaded_calls_from_several_threads(self):
+        work = [(qid, tids, emb) for qid, (tids, emb) in _f1_mixed([4, 7, 9, 48], per_query=8).items()]
+        kw = dict(max_evalue=10.0, output_needs=ALL_FIELDS)
+        serial = [_bits(_api(*w, **kw)) for w in work]
+        with ThreadPoolExecutor(4) as ex:
+            self.assertEqual(list(ex.map(lambda w: _bits(_api(*w, num_workers=2, **kw)), work)), serial)
+
+    def test_refusals_come_before_the_system_is_prepared(self):
+        qid = _f1()[4]["qid"]
+        with mock.patch.object(ss, "resolve", side_effect=AssertionError("prepared")):
+            for bad in (-1, 1.5, True, "2"):
+                with self.subTest(bad), self.assertRaisesRegex(ValueError, "num_workers must be None or an int >= 0"):
+                    _api(qid, _f1_mixed([4], per_query=2)[qid][0], num_workers=bad)
+                with self.subTest(bad), self.assertRaisesRegex(ValueError, "num_workers must be None or an int >= 0"):
+                    panel_q90(_query(qid), scoring_system=SYSTEM, num_workers=bad)
+
+
+# =====================================================================================================================
 # T4: Q90 reuse
 # =====================================================================================================================
 @pytest.mark.usefixtures("fmsw_libs")

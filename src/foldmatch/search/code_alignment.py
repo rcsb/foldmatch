@@ -46,10 +46,10 @@ many, and keeps their buffers and the open files from one call to the next; ``No
 ``pool`` runs the same task functions in the calling thread.
 
 **In memory** (provisional in 0.14). :func:`align_query_codes` runs the same Stage 2 for one query against any number
-of targets given as arrays (:class:`CodeQuery`: the S5 encoding; :class:`CodeTarget`: the S4 codes), in this process,
-with no database, query memmap or code store: the same leaf helpers as the task functions (``_score_rows``,
-``_trace_rows``), the same statistics and hits (``_statistics``, ``_hits``), so the hits are fm-search's bit for bit,
-and each hit's path comes back as explicit row pairs (:class:`AlignedResidues`).
+of targets given as arrays (:class:`CodeQuery`: the S5 encoding; :class:`CodeTarget`: the S4 codes), in this process
+(on ``num_workers`` threads), with no database, query memmap or code store: the same leaf helpers as the task functions
+(``_score_rows``, ``_trace_rows``), the same statistics and hits (``_statistics``, ``_hits``), so the hits are
+fm-search's bit for bit, and each hit's path comes back as explicit row pairs (:class:`AlignedResidues`).
 :func:`panel_q90` computes a query's Q90 once for many calls; :func:`load_code_targets` reads targets, N and the
 system from a database.
 """
@@ -2004,28 +2004,107 @@ def _check_panel_fits(n: int, longest: int, max_pair_cells: int) -> None:
                            f"cells (fm-search refuses it too, after its panel pass)")
 
 
-def _api_score(qp, codes, pairs, lengths: List[int], *, params, kernel, workspace, table, task_cells: int,
-               max_pair_cells: int):
-    """Round 1 (or the panel) in chunks of at most ``task_cells`` cells, each chunk's results at its offset (one S6
-    ``table`` for every chunk)."""
-    k = len(lengths)
-    s_f, s_r = np.full(k, np.nan, np.float32), np.full(k, np.nan, np.float32)
-    skipped = np.zeros(k, bool)
-    for k0, k1 in plan_chunks(qp.shape[0], lengths, task_cells):
-        r = _score_rows(qp, codes, pairs[k0:k1], params=params, block_floats=swkern.DEFAULT_BLOCK_FLOATS,
-                        max_pair_cells=max_pair_cells, kernel=kernel, workspace=workspace, table=table)
+class _ApiWorkers:
+    """The workers of one in-memory API call: ``workers`` threads, or the calling thread for 1. ``with`` it: leaving
+    drops the tasks not started yet and waits for those running. Every task has a :class:`swkern.Workspace` that no
+    other task uses meanwhile; the workspaces are kept from round to round and freed with this object."""
+
+    def __init__(self, workers: int):
+        self.workers = workers
+        self._executor: Optional[ThreadPoolExecutor] = None
+        self._idle: List[swkern.Workspace] = []
+
+    def __enter__(self) -> "_ApiWorkers":
+        if self.workers > 1:
+            self._executor = ThreadPoolExecutor(self.workers, thread_name_prefix="foldmatch-align")
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if self._executor is not None:
+            self._executor.shutdown(cancel_futures=True)
+        self._idle = []
+
+    def task_cells(self, total_cells: int, task_cells: int) -> int:
+        """The cells per task of a round of ``total_cells``: fm-search's rule on threads, else ``task_cells``."""
+        return task_cells if self.workers == 1 else target_task_cells(total_cells, self.workers, task_cells)
+
+    def map(self, fn, tasks: Sequence[tuple], costs: Sequence[int]) -> list:
+        """``[fn(*task, workspace), ...]`` in ``tasks`` order. On threads the costliest tasks start first; the first
+        error to arrive is raised."""
+        if self._executor is None or len(tasks) < 2:
+            return [self._run(fn, task) for task in tasks]
+        out = [None] * len(tasks)
+        done: "queue.SimpleQueue" = queue.SimpleQueue()
+        waiting = sorted(range(len(tasks)), key=costs.__getitem__)       # pop() gives the costliest
+        running = 0
+        while waiting or running:
+            while waiting and running < 2 * self.workers:               # each thread has its next task queued
+                k = waiting.pop()
+                submit(self._executor, done, k, self._run, fn, tasks[k])
+                running += 1
+            k, result, error = done.get()
+            running -= 1
+            if error is not None:
+                raise error
+            out[k] = result
+        return out
+
+    def _run(self, fn, task):
+        try:
+            workspace = self._idle.pop()
+        except IndexError:
+            workspace = swkern.Workspace()
+        try:
+            return fn(*task, workspace)
+        finally:
+            self._idle.append(workspace)
+
+
+def _api_score(qp, sources, *, params, kernel, workers: _ApiWorkers, table, task_cells: int, max_pair_cells: int):
+    """Round 1: ``(S_f, S_r, skipped)`` for each ``(codes, pairs, lengths)`` of ``sources`` (the panel, the
+    candidates), in chunks of at most ``task_cells`` cells that share the workers and one S6 ``table`` (threads only
+    read it), each chunk's results at its offset. A pair's bits do not depend on its chunk or thread (S16)."""
+    n = qp.shape[0]
+    target = workers.task_cells(n * sum(sum(lengths) for _, _, lengths in sources), task_cells)
+
+    def score(i, k0, k1, workspace):
+        codes, pairs, _ = sources[i]
+        return _score_rows(qp, codes, pairs[k0:k1], params=params, block_floats=swkern.DEFAULT_BLOCK_FLOATS,
+                           max_pair_cells=max_pair_cells, kernel=kernel, workspace=workspace, table=table)
+    tasks = [(i, k0, k1) for i, (_, _, lengths) in enumerate(sources) for k0, k1 in plan_chunks(n, lengths, target)]
+    out = [(np.full(len(lengths), np.nan, np.float32), np.full(len(lengths), np.nan, np.float32),
+            np.zeros(len(lengths), bool)) for _, _, lengths in sources]
+    costs = [n * sum(sources[i][2][k0:k1]) for i, k0, k1 in tasks]
+    for (i, k0, k1), r in zip(tasks, workers.map(score, tasks, costs)):
+        s_f, s_r, skipped = out[i]
         s_f[k0:k1], s_r[k0:k1], skipped[k0:k1] = r.s_fwd, r.s_rev, r.skipped
-    return s_f, s_r, skipped
+    return out
 
 
-def _api_panel_scores(qp, panel, *, params, kernel, workspace, table, task_cells: int, max_pair_cells: int):
-    codes, pairs, lengths, _longest = panel
-    panel_f, panel_r, skipped = _api_score(qp, codes, pairs, lengths, params=params, kernel=kernel,
-                                           workspace=workspace, table=table, task_cells=task_cells,
-                                           max_pair_cells=max_pair_cells)
+def _api_panel_scores(scores) -> tuple:
+    """``(S_f, S_r)`` of the panel from its :func:`_api_score` result."""
+    panel_f, panel_r, skipped = scores
     if skipped.any():                                 # the pre-check refuses these first
         raise InternalError("esm-codes Stage 2: a panel pair was skipped after the panel pre-check passed")
     return panel_f, panel_r
+
+
+def _api_trace(qp, codes, pairs, qseq: str, t_seqs: List[str], want, *, params, kernel, workers: _ApiWorkers, table,
+               task_cells: int, max_pair_cells: int, cap: int) -> list:
+    """Round 2: ``[(k0, k1, round-2 outputs, [path, ...]), ...]`` over the survivors ``pairs``, in their order: each
+    chunk's :func:`_trace_rows` outputs and a read-only copy of each pair's path."""
+    n, lengths = qp.shape[0], pairs[:, 1].tolist()
+
+    def trace(k0, k1, workspace):
+        a, outputs = _trace_rows(qp, codes, pairs[k0:k1], qseq, t_seqs[k0:k1], want, params=params,
+                                 block_floats=swkern.DEFAULT_BLOCK_FLOATS, max_pair_cells=max_pair_cells,
+                                 kernel=kernel, workspace=workspace, table=table, cap=cap)
+        paths = [a.path_of(i).copy() for i in range(k1 - k0)]
+        for path in paths:
+            path.setflags(write=False)
+        return k0, k1, outputs, paths
+    tasks = plan_chunks(n, lengths, workers.task_cells(n * sum(lengths), task_cells))
+    return workers.map(trace, tasks, [n * sum(lengths[k0:k1]) for k0, k1 in tasks])
 
 
 def _empty_result(db_residues, provenance, degenerate: bool) -> QueryCodeAlignment:
@@ -2045,6 +2124,7 @@ def align_query_codes(
         min_coverage: float = 0.0,
         max_evalue: Optional[float] = 1e-3,
         output_needs=None,
+        num_workers: Optional[int] = 1,
 ) -> QueryCodeAlignment:
     """The esm-codes Stage 2 of ``fm-search query sequences --scoring esm-codes`` on arrays in memory: one query
     against any number of targets, in this process, with no database, query-encoding file or residue-code store.
@@ -2077,6 +2157,11 @@ def align_query_codes(
             know is a ValueError. The cigar / qaln / taln / qseq / tseq strings are built only when named, and
             render empty otherwise. The panel pass (Q90) runs when the panel is needed: a finite ``max_evalue`` or
             one of evalue, bits, q90, rawadj among the fields.
+        num_workers: the threads that align, for the panel pass, the targets and the tracebacks alike: 1 (the
+            default) or 0 aligns in the calling thread, N > 1 uses N threads, None one per physical core (see
+            :class:`CodeAlignmentPool`, which also says when the CPU affinity mask is widened). The result does not
+            depend on it, bit for bit. Each thread needs about 5 bytes per residue pair of the longest pair it aligns,
+            up to 1.3 GiB (2^28 residue pairs).
 
     Returns:
         :class:`QueryCodeAlignment`: the hits, each hit's path (:class:`AlignedResidues`), the query's Q90, the
@@ -2116,9 +2201,10 @@ def align_query_codes(
     Threads: for the length of a call BLAS and OpenMP run at one thread process-wide (other threads, torch or
     FAISS, too); calls are serialised by a module lock, and they share that one-thread regime with an in-process
     fm-search Stage 2 (0 or 1 workers) in another thread (the last of them to finish restores the thread counts).
-    There is no pool: for throughput run calls in a spawn ``ProcessPoolExecutor`` whose initializer sets
-    ``OMP/OPENBLAS/MKL/VECLIB_MAXIMUM/BLIS_NUM_THREADS=1`` before importing foldmatch, with one
-    ``PreparedSystem`` per worker and ``panel_q90`` once per query.
+    ``num_workers`` makes one call faster: its threads start with the kernel work and end with the call (after Ctrl-C
+    one can first finish the task it runs), each with its own kernel buffers. To run several calls at a time, use a
+    spawn ``ProcessPoolExecutor`` whose initializer sets ``OMP/OPENBLAS/MKL/VECLIB_MAXIMUM/BLIS_NUM_THREADS=1``
+    before importing foldmatch, with one ``PreparedSystem`` per worker.
 
     Raises:
         TypeError / ValueError: the call is wrong (types, values, combinations of parameters), before the system
@@ -2142,6 +2228,7 @@ def align_query_codes(
     min_coverage = _check_fraction("min_coverage", min_coverage)
     ln_max = _log_threshold(max_evalue)
     db_residues = _check_db_residues(db_residues)
+    pool = CodeAlignmentPool(num_workers)                            # only its worker count is used
     need_panel = ln_max is not None or needs.significance
     if db_residues is None and ln_max is not None:
         raise ValueError(f"max_evalue={max_evalue!r} filters by E-value, which needs db_residues (N): pass the "
@@ -2194,15 +2281,18 @@ def align_query_codes(
         codes = np.concatenate([t.codes for t in records])
         pairs = np.column_stack((q.cand_off, q.cand_len))
         # 7. the kernel work: the same leaves as fm-search's task functions, BLAS at one thread as in-process
-        with _in_process_regime():
-            workspace = swkern.Workspace()
+        with _in_process_regime(), _ApiWorkers(pool.workers()) as workers:
             table = swkern.query_table(swkern.query_prep(query.encoding, kernel), kernel)   # S6 table: once for the
             qp = table.qp                                     # call (panel, rounds 1 and 2), and its read-only qp
-            kw = dict(params=params, kernel=kernel, workspace=workspace, table=table, task_cells=task_cells,
+            kw = dict(params=params, kernel=kernel, workers=workers, table=table, task_cells=task_cells,
                       max_pair_cells=max_pair_cells)
+            candidates = (codes, pairs, q.cand_len.tolist())
             if run_panel:
-                q.panel_f, q.panel_r = _api_panel_scores(qp, panel, **kw)
-            q.s_f, q.s_r, q.skipped = _api_score(qp, codes, pairs, q.cand_len.tolist(), **kw)
+                panel_scores, scores = _api_score(qp, [panel[:3], candidates], **kw)
+                q.panel_f, q.panel_r = _api_panel_scores(panel_scores)
+            else:
+                scores, = _api_score(qp, [candidates], **kw)
+            q.s_f, q.s_r, q.skipped = scores
             _statistics(q, run)
             q.panel_f = q.panel_r = None
             surv = q.surv
@@ -2210,23 +2300,13 @@ def align_query_codes(
             if surv.size:
                 want = (needs.cigar, needs.qaln, needs.taln, needs.tseq)
                 surv_l = surv.tolist()
-                t_seqs = [records[k].sequence for k in surv_l]
-                off, ln = q.cand_off[surv], q.cand_len[surv]
-                cap = spec.calibrated_domain.target_min_distinct_codes
-                for k0, k1 in plan_chunks(n, ln.tolist(), task_cells):
-                    chunk = np.column_stack((off[k0:k1], ln[k0:k1]))
-                    a, (scores, ends, columns, end_ok, nonstd, distinct, skipped, strings) = _trace_rows(
-                        qp, codes, chunk, q.seq, t_seqs[k0:k1], want, params=params,
-                        block_floats=swkern.DEFAULT_BLOCK_FLOATS, max_pair_cells=max_pair_cells, kernel=kernel,
-                        workspace=workspace, table=table, cap=cap)
-                    _check_round2(q, k0, k1, scores, skipped)
+                chunks = _api_trace(qp, codes, pairs[surv], q.seq, [records[k].sequence for k in surv_l], want,
+                                    cap=spec.calibrated_domain.target_min_distinct_codes, **kw)
+                for k0, k1, (traced, ends, columns, end_ok, nonstd, distinct, skipped, strings), paths_k in chunks:
+                    _check_round2(q, k0, k1, traced, skipped)
                     q.parts.append(_round2_part(k0, ends, columns, end_ok, nonstd, distinct, strings))
-                    for i, k in enumerate(surv_l[k0:k1]):
-                        path = a.path_of(i).copy()
-                        path.setflags(write=False)
-                        paths_by_k[k] = path
-                    del a
-            del codes, workspace, table
+                    paths_by_k.update(zip(surv_l[k0:k1], paths_k))
+            del codes, candidates, table, kw
     hits = _hits(q, run) if surv.size else []
     position = {tid: k for k, tid in enumerate(ids)}
     paths: Dict[str, AlignedResidues] = {}
@@ -2247,13 +2327,15 @@ def align_query_codes(
                               db_residues=db_residues, provenance=provenance)
 
 
-def panel_q90(query: CodeQuery, *, scoring_system) -> Optional[PanelQ90]:
-    """The panel pass of :func:`align_query_codes` alone (the same chunks and the same ``cs.q90`` call): the
+def panel_q90(query: CodeQuery, *, scoring_system, num_workers: Optional[int] = 1) -> Optional[PanelQ90]:
+    """The panel pass of :func:`align_query_codes` alone (the same kernel and the same ``cs.q90`` call): the
     query's :class:`PanelQ90`, to pass as ``q90=`` to many calls with the same query (the pass costs n x 355,626
     similarity cells for esm-codes-v1, whatever the targets). None for a fully degenerate query (S13b), which never
-    needs a Q90. ``scoring_system`` as for :func:`align_query_codes`. A query too long for the panel pass is a
+    needs a Q90. ``scoring_system`` and ``num_workers`` (threads; the value does not depend on it, bit for bit) as
+    for :func:`align_query_codes`. A query too long for the panel pass is a
     :class:`~foldmatch.errors.RefusalError`."""
     _api_query(query)
+    pool = CodeAlignmentPool(num_workers)                            # only its worker count is used
     system = ss.resolve_system(scoring_system)
     kernel = swkern.load()
     provenance = _provenance(system, kernel)
@@ -2265,12 +2347,11 @@ def panel_q90(query: CodeQuery, *, scoring_system) -> Optional[PanelQ90]:
     with _API_LOCK:
         panel = _api_panel(prepared, spec)
         _check_panel_fits(len(query.encoding), panel[3], max_pair_cells)
-        with _in_process_regime():
-            workspace = swkern.Workspace()
+        with _in_process_regime(), _ApiWorkers(pool.workers()) as workers:
             table = swkern.query_table(swkern.query_prep(query.encoding, kernel), kernel)
-            panel_f, panel_r = _api_panel_scores(table.qp, panel, params=spec.dp_params(), kernel=kernel,
-                                                 workspace=workspace, table=table,
-                                                 task_cells=task_cells, max_pair_cells=max_pair_cells)
+            scores, = _api_score(table.qp, [panel[:3]], params=spec.dp_params(), kernel=kernel, workers=workers,
+                                 table=table, task_cells=task_cells, max_pair_cells=max_pair_cells)
+    panel_f, panel_r = _api_panel_scores(scores)
     return PanelQ90(_panel_q90(panel_f, panel_r, spec), query.encoding_sha256, provenance)
 
 
