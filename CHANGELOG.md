@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While the major version is `0`, breaking changes are released in a minor bump.
 
+## [Unreleased]
+
+### Added
+
+- **The in-memory esm-codes alignment can use several threads**:
+  `align_query_codes` and `panel_q90` take `num_workers` (default 1: the
+  calling thread, as before; `None`: one thread per physical core). The panel
+  pass, the targets and the tracebacks all run on them, so a query against few
+  targets gets faster too: its time is mostly the panel pass. Hits, paths, Q90
+  and their order are the same, bit for bit, for every number. A 300-residue
+  query takes 44 ms instead of 245 ms against 40 targets and 0.43 s instead of
+  2.4 s against 4,096, with 8 threads on an Apple M3 Pro and every target
+  traced.
+
 ## [0.20.0] - 2026-12-21
 
 Searches use the CPU's cores better: the alignments of sequence searches run

@@ -681,7 +681,7 @@ CodeTarget(sequence, codes, *, seq_sha1=None, residue_keys=None)
 
 **Where the arrays come from.** `inference.chain_complete_inference.predict` makes both in memory, in the same ESM3 pass as the chain embedding, from FASTA input only (esm-codes-v1 encodings and codes are defined for sequence-only ESM3; the producer refuses structure input). With `out_folder=None` nothing is written. Each prediction batch is `(chain_embeddings, ids, payloads, seq_sha1s)`, each payload the raw bytes of one sequence: `'<f2'` `[L, 64]` for `residue_output="query_encoding"`, `uint8 [L, 8]` for `residue_output="residue_codes"` (an empty payload: that row failed). The score is directional (the query side is an encoding, the target side codes), so align(A, B) is not align(B, A), and each side needs its own pass. The 0.12.0 route `sequence_inference.predict(out_codes_folder=...)` also returns target codes, as CPU tensors (`CodeTarget(seq, codes[i], seq_sha1=sha1s[i])`, the sequence read from the FASTA), but it writes code files too; when some rows fail it raises `MissingResidueCodesError` at the end, and `except MissingResidueCodesError as e: preds = e.predictions` keeps the others. Structure-conditioned ESM3 rows (`FoldMatch.residue_embedding`, `residue_embedding_by_chain`) run through the encoders by hand are not valid input, and nothing can detect them; a multi-chain `residue_embedding()` table is not one table either (it concatenates per-chain `[L_c + 2]` tables).
 
-#### `align_query_codes(query, targets, *, scoring_system, db_residues, emb_scores=None, q90=None, min_seq_identity=0.0, min_coverage=0.0, max_evalue=1e-3, output_needs=None)`
+#### `align_query_codes(query, targets, *, scoring_system, db_residues, emb_scores=None, q90=None, min_seq_identity=0.0, min_coverage=0.0, max_evalue=1e-3, output_needs=None, num_workers=1)`
 
 **Parameters:**
 - `query`: a `CodeQuery`.
@@ -692,6 +692,7 @@ CodeTarget(sequence, codes, *, seq_sha1=None, residue_keys=None)
 - `q90`: a `PanelQ90` from `panel_q90()` or an earlier result's `.q90`, to skip the panel pass. Refused when the call needs no panel (`ValueError`), and when it is another query's or another setup's (`RefusalError`).
 - `min_seq_identity`, `min_coverage`, `max_evalue`: fm-search's filters and defaults (`fident >= min_seq_identity`, `min(qcov, tcov) >= min_coverage`, `E <= max_evalue`; `max_evalue=None` or `inf` keeps every target with a non-empty alignment).
 - `output_needs`: the `--format-output` field names you will render, or an `OutputNeeds`; `None` is fm-search's default columns (`output.DEFAULT_OUTPUT_FIELDS`). A name `--format-output` does not know is a `ValueError`. The `cigar`, `qaln`, `taln`, `qseq` and `tseq` strings are built only when named, and render empty otherwise. The panel pass (Q90, about n x 355,626 similarity cells) runs when a finite `max_evalue` or one of `evalue`, `bits`, `q90`, `rawadj` asks for it.
+- `num_workers`: the threads that align, for the panel pass, the targets and the tracebacks alike. 1 (the default) or 0 aligns in the calling thread, N > 1 uses N threads, `None` one per physical core. The result is the same, bit for bit, whatever the number. With more than one, the CPU affinity mask is widened first, as for `fm-search`.
 
 **Returns:** a `QueryCodeAlignment`:
 - `hits`: fm-search's `Hit` objects for this query, same fields, bits and order (S descending, then `emb_score` descending, then id); `output.format_row("Q", hit, fields)` renders fm-search's columns and `output.write_aligned_results({"Q": res.hits}, fields, path)` its file;
@@ -705,9 +706,9 @@ A target in neither `hits` nor `skipped` was filtered by the E-value, an empty a
 
 Every refusal of the arguments (`TypeError`, `ValueError`, or `RefusalError` for a Q90 of another query or setup) comes before the system is prepared; a query too long for the panel pass (over 268,973 residues for esm-codes-v1) is a `RefusalError` before any alignment. `RefusalError` is a `ValueError`.
 
-#### `panel_q90(query, *, scoring_system)`
+#### `panel_q90(query, *, scoring_system, num_workers=1)`
 
-The panel pass alone: the query's `PanelQ90(value, encoding_sha256, provenance)`, to pass as `q90=` to many calls with the same query (it depends on the query and the system only, not on the targets or N). None for a degenerate query.
+The panel pass alone: the query's `PanelQ90(value, encoding_sha256, provenance)`, to pass as `q90=` to many calls with the same query (it depends on the query and the system only, not on the targets or N). None for a degenerate query. `num_workers` as above.
 
 #### `load_code_targets(db_path, ids)`
 
@@ -740,7 +741,7 @@ For the same encoding and code arrays, sequences, embedding scores, N, threshold
 
 - threadpoolctl cannot limit Apple Accelerate (numpy's BLAS on macOS): there the API uses Accelerate's own thread count and `blas_limited` is False.
 - **Threads.** For the length of a call BLAS and OpenMP run at one thread process-wide, so torch or FAISS running in other threads do too; calls are serialised by a lock. A call overlapping an fm-search Stage 2 with 0 or 1 workers (`align_candidates_esm_codes`) in another thread shares that one-thread setting with it, and the last of them to finish restores the thread counts.
-- **Parallel use.** The API has no worker pool: one call uses one core. For throughput, run calls in a `spawn` `concurrent.futures.ProcessPoolExecutor` whose initializer sets `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, `VECLIB_MAXIMUM_THREADS` and `BLIS_NUM_THREADS` to 1 before importing foldmatch, with the worker function in an importable module and the script guarded by `if __name__ == "__main__":`; prepare one `PreparedSystem` per worker, and compute `panel_q90` once per query in the same environment (a `PanelQ90` is accepted only where its provenance matches).
+- **Parallel use.** `num_workers` spreads one call over threads, which end with the call; each thread has its own kernel buffers. Calls from several threads still run one after the other. To run several calls at a time, use a `spawn` `concurrent.futures.ProcessPoolExecutor` whose initializer sets `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, `VECLIB_MAXIMUM_THREADS` and `BLIS_NUM_THREADS` to 1 before importing foldmatch, with the worker function in an importable module and the script guarded by `if __name__ == "__main__":`; prepare one `PreparedSystem` per worker, and compute `panel_q90` once per query in the same environment (a `PanelQ90` is accepted only where its provenance matches).
 
 #### Example
 
