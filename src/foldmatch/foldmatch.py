@@ -6,8 +6,7 @@ from foldmatch.utils.esm.chain_parser import parse_chain
 from foldmatch.utils.esm.loaders import check_max_unsplit, per_residue_embedding
 from foldmatch.utils.model import get_aggregator_model, get_residue_model
 from foldmatch.utils.sequence import normalize_sequence
-from foldmatch.utils.structure_parser import get_structure_from_src, protein_chains_with_sizes, \
-    WHOLE_FILE_ASSEMBLY_ID
+from foldmatch.utils.structure_parser import get_protein_chains_from_src, WHOLE_FILE_ASSEMBLY_ID
 
 
 class FoldMatch:
@@ -64,11 +63,10 @@ class FoldMatch:
             assembly_id: str = None
     ):
         self.__check_residue_embedding()
-        structure = get_structure_from_src(src_structure, structure_format, assembly_id=assembly_id)
 
         # The protein chains of the whole structure, or those with chain_id (in an assembly, one per copy)
-        embedding_ch = [self.__chain_embedding(atom_ch)
-                        for atom_ch in self.__protein_chains(structure, chain_id, assembly_id)]
+        embedding_ch = [self.__chain_embedding(atom_ch) for atom_ch in self.__protein_chains(
+            src_structure, structure_format, chain_id, assembly_id)]
         if not embedding_ch:
             chain = "protein chain" if chain_id is None else f"protein chain {chain_id}"
             raise ValueError(f"No {chain} of at least {self.min_res} residues found in the structure")
@@ -84,11 +82,10 @@ class FoldMatch:
             chain_id: str = None
     ):
         self.__check_residue_embedding()
-        structure = get_structure_from_src(src_structure, structure_format)
 
         # Each protein chain once, or the one with chain_id
         return {atom_ch.chain_id[0]: self.__chain_embedding(atom_ch)
-                for atom_ch in self.__protein_chains(structure, chain_id)}
+                for atom_ch in self.__protein_chains(src_structure, structure_format, chain_id)}
 
     def residue_embedding_by_chain_with_geometry(
             self,
@@ -100,9 +97,8 @@ class FoldMatch:
         each chain's residue keys and CA coordinates (:func:`foldmatch.structural.records.chain_geometry`, keyed by
         residue as the build's structure records are)."""
         self.__check_residue_embedding()
-        structure = get_structure_from_src(src_structure, structure_format)
         out = {}
-        for atom_ch in self.__protein_chains(structure, chain_id):
+        for atom_ch in self.__protein_chains(src_structure, structure_format, chain_id):
             name = str(atom_ch.chain_id[0])
             out[name] = self.__chain_embedding(atom_ch, geometry=True)
         return out
@@ -115,11 +111,10 @@ class FoldMatch:
     ):
         self.__check_residue_embedding()
         self.__check_aggregator_embedding()
-        structure = get_structure_from_src(src_structure, structure_format, assembly_id=assembly_id)
 
         # Each protein chain of the assembly, one per copy; none, an empty dict (as residue_embedding_by_chain gives)
-        embedding_ch = [self.__chain_embedding(atom_ch)
-                        for atom_ch in self.__protein_chains(structure, assembly_id=assembly_id)]
+        embedding_ch = [self.__chain_embedding(atom_ch) for atom_ch in self.__protein_chains(
+            src_structure, structure_format, assembly_id=assembly_id)]
         if not embedding_ch:
             return {}
         assembly_id_value = assembly_id if assembly_id is not None else WHOLE_FILE_ASSEMBLY_ID
@@ -138,18 +133,17 @@ class FoldMatch:
         :meth:`residue_embedding_by_assembly` embeds (at least ``min_res`` residues). One ESM3 pass per chain.
 
         ``max_res`` refuses the embedded chains' residues together (``n_res``, counted as ``min_res`` counts them), with
-        :meth:`residue_embedding_by_assembly`'s message, before any ESM3 pass; never a truncation. A chain whose ESM3
-        input cannot be made is refused (:class:`~foldmatch.structural.records.StructureRecordError`, a ValueError,
-        naming the chain)."""
+        :meth:`residue_embedding_by_assembly`'s message, before any ESM3 input is made; never a truncation. A chain
+        whose ESM3 input cannot be made is refused (:class:`~foldmatch.structural.records.StructureRecordError`, a
+        ValueError, naming the chain) before any ESM3 pass."""
         from foldmatch.structural.records import assembly_chains
         self.__check_residue_embedding()
         self.__check_aggregator_embedding()
-        structure, entities = get_structure_from_src(src_structure, structure_format, assembly_id=assembly_id,
-                                                     entities=True)
-        chains = assembly_chains(structure, entities, self.min_res)
-        embedded = [info.n_res for _, info in chains if info.embedded]
+        chains = get_protein_chains_from_src(src_structure, structure_format, assembly_id=assembly_id, entities=True)
+        embedded = [size for size in chains.sizes if size >= self.min_res]
         self.__refuse_too_long(len(embedded), sum(embedded), None, assembly_id)
-        return [(per_residue_embedding(self.__residue_embedding, protein), info) for protein, info in chains]
+        return [(per_residue_embedding(self.__residue_embedding, protein), info)
+                for protein, info in assembly_chains(chains, chains.entities, self.min_res)]
 
     def sequence_embedding(
             self,
@@ -197,13 +191,14 @@ class FoldMatch:
         self.__check_aggregator_embedding()
         return chain_vector(self.__aggregator_embedding, rows).clone()
 
-    def __protein_chains(self, structure, chain_id=None, assembly_id=None):
-        # The protein chains to embed (protein_chain_iter's), refused before any ESM3 pass when they have more than
-        # max_res residues together, counted as min_res counts them; none is never refused (each method then does what
-        # it does without max_res)
-        chains = list(protein_chains_with_sizes(structure, self.min_res, chain_id))
-        self.__refuse_too_long(len(chains), sum(size for _, size in chains), chain_id, assembly_id)
-        return [atom_ch for atom_ch, _ in chains]
+    def __protein_chains(self, src_structure, structure_format, chain_id=None, assembly_id=None):
+        # The protein chains to embed (protein_chain_iter's), refused before any copy is made and any ESM3 pass when
+        # they have more than max_res residues together, counted as min_res counts them; none is never refused (each
+        # method then does what it does without max_res). The atoms of a copy are made when its turn comes
+        chains = get_protein_chains_from_src(src_structure, structure_format, assembly_id=assembly_id,
+                                             min_res_n=self.min_res, chain_id=chain_id)
+        self.__refuse_too_long(len(chains), sum(chains.sizes), chain_id, assembly_id)
+        return (atom_ch for atom_ch, _ in chains)
 
     def __refuse_too_long(self, n, n_res, chain_id=None, assembly_id=None):
         # max_res: n chains (one per copy) of n_res residues together; none is never refused

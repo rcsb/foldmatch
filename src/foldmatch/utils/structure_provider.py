@@ -1,12 +1,12 @@
-from foldmatch.utils.structure_parser import get_assembly_chains, get_structure_from_src
+from foldmatch.utils.structure_parser import get_assembly_chains, get_protein_chains_from_src, get_structure_from_src
 
 
 class StructureProvider:
     """The last structure read, kept so that consecutive requests for it (one per chain of an entry) read the file
     once. It is keyed by the source name, the format, the assembly and whether the file's entities were read too
     (get_structure_from_src's entities: then what is kept is the pair (AtomArray, EntityInfo), from one read): two
-    assemblies of one entry are two structures. The last chain IDs of get_assembly_chains are kept apart, in the same
-    way: they are read without a structure.
+    assemblies of one entry are two structures. The last ProteinChains of get_protein_chains and the last chain IDs of
+    get_assembly_chains are kept apart, in the same way: get_protein_chains_from_src reads both.
 
     A source may be given lazily, as a callable that takes no argument and returns the path or stream to read (a
     download): it is called only when what is asked for is not kept, and the stream it returned is kept too, keyed
@@ -18,12 +18,14 @@ class StructureProvider:
 
     def __init__(self):
         self.__cached = None
+        self.__proteins = None
         self.__chains = None
         self.__source = None
 
     def __getstate__(self):
         state = self.__dict__.copy()
         state["_StructureProvider__cached"] = None
+        state["_StructureProvider__proteins"] = None
         state["_StructureProvider__source"] = None
         state["_StructureProvider__chains"] = None
         return state
@@ -54,6 +56,23 @@ class StructureProvider:
             ))
             self.__cached = cached
         return cached[1]
+
+    def get_protein_chains(self, src_name, src_structure, structure_format="mmcif", *, assembly_id=None, min_res_n=0,
+                           entities=False):
+        """get_protein_chains_from_src(src_structure, structure_format, assembly_id=assembly_id, min_res_n=min_res_n,
+        entities=entities) of src_name: the ProteinChains, which make an assembly's copies one at a time; read once
+        for consecutive equal requests."""
+        key = (src_name, structure_format, assembly_id, min_res_n, bool(entities))
+        if self.__proteins is None or self.__proteins[0] != key:
+            self.__proteins = None  # the previous structure is let go before the next one
+            self.__proteins = (key, get_protein_chains_from_src(
+                self.get_source(src_name, src_structure, structure_format),
+                structure_format,
+                assembly_id=assembly_id,
+                min_res_n=min_res_n,
+                entities=bool(entities)
+            ))
+        return self.__proteins[1]
 
     def get_assembly_chains(self, src_name, src_structure, structure_format="mmcif", *, assembly_id, min_res_n=0):
         """get_assembly_chains(src_structure, structure_format, assembly_id=assembly_id, min_res_n=min_res_n) of

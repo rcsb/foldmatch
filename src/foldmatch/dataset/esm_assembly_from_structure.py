@@ -10,7 +10,7 @@ from foldmatch.structural.failures import chain_label
 from foldmatch.structural.records import assembly_chains
 from foldmatch.utils.data import stringio_from_url
 from foldmatch.utils.esm.chain_parser import parse_chain
-from foldmatch.utils.structure_parser import WHOLE_FILE_ASSEMBLY_ID, assembly_ids, protein_chain_iter
+from foldmatch.utils.structure_parser import WHOLE_FILE_ASSEMBLY_ID, assembly_ids
 from foldmatch.utils.structure_provider import StructureProvider
 
 logger = logging.getLogger(__name__)
@@ -21,11 +21,18 @@ class EsmAssemblyFromStructure(StructureRowsDataset):
     the whole file gets).
 
     Plain (records False): (the ESMProteins of the assembly's protein chains of at least min_res_n residues, in
-    order, item name). With records (an assembly structure-record or code-file pass): (every protein chain of the
-    assembly as (ESMProtein, AssemblyChainInfo) — foldmatch.structural.records.assembly_chains, whose embedded flag
-    marks the chains of at least min_res_n residues, those of the plain item —, item name). An assembly without such a
-    chain is skipped with a warning in both modes; a chain whose ESM3 input cannot be made stops the pass (IOError
-    naming the item and the chain)."""
+    order, item name). With max_res_n > 0, only the chains that AssemblyCompleteModule embeds with that max_res_n:
+    none is made after the one whose ESM3 rows (its residues, BOS and EOS) take the assembly over it.
+
+    With records (an assembly structure-record or code-file pass): (every protein chain of the assembly as
+    (ESMProtein, AssemblyChainInfo) — foldmatch.structural.records.assembly_chains, whose embedded flag marks the
+    chains of at least min_res_n residues, those of the plain item —, item name); max_res_n must be 0.
+
+    An assembly without such a chain is skipped with a warning in both modes; a chain whose ESM3 input cannot be made
+    stops the pass (IOError naming the item and the chain).
+
+    The copies of an assembly are made one at a time, not the whole assembly (get_protein_chains_from_src, which says
+    when it is built)."""
 
     STREAM_NAME_ATTR = 'stream_name'
     STREAM_ATTR = 'stream'
@@ -40,10 +47,14 @@ class EsmAssemblyFromStructure(StructureRowsDataset):
             structure_format: StructureFormat = StructureFormat.mmcif,
             min_res_n: int = 0,
             structure_provider: StructureProvider = None,
-            records: bool = False
+            records: bool = False,
+            max_res_n: int = 0
     ):
         super().__init__()
+        if records and max_res_n != 0:
+            raise ValueError("an assembly record pass keeps every chain: max_res_n must be 0 (no truncation)")
         self.min_res_n = min_res_n
+        self.max_res_n = max_res_n
         # Every protein chain with its record info (assembly_chains), for structure records and code files
         self.records = bool(records)
         self.src_location = src_location
@@ -71,25 +82,28 @@ class EsmAssemblyFromStructure(StructureRowsDataset):
             # The assemblies the file lists; a file that lists none is one whole-file assembly (A1)
             for assembly_id in (assembly_ids(structure=src, structure_format=self.structure_format) or (None,)):
                 entry = f"{item_name}-{WHOLE_FILE_ASSEMBLY_ID if assembly_id is None else assembly_id}"
-                structure = self.__structure_provider.get_structure(
+                protein_chains = self.__structure_provider.get_protein_chains(
                     src_name=src_name,
                     src_structure=src,
                     structure_format=self.structure_format,
                     assembly_id=assembly_id,
+                    min_res_n=0 if self.records else self.min_res_n,  # a record pass keeps every chain
                     entities=self.records
                 )
-                chains = self.__record_chains(structure, src_name, entry) if self.records \
-                    else self.__chains(structure, src_name)
+                chains = self.__record_chains(protein_chains, src_name, entry) if self.records \
+                    else self.__chains(protein_chains, src_name)
+                del protein_chains  # so that the provider can let it go before the next one is read
                 if not chains:
                     logger.warning(f"Assembly {entry} has no protein chain of at least "
                                    f"{self.min_res_n} residues: skipped")
                     continue
                 yield chains, entry
 
-    def __chains(self, structure, src_name):
+    def __chains(self, protein_chains, src_name):
         protein_chain_list = []
+        rows = 0
         # Each protein chain of the assembly, from its own atoms: the copies of a chain share its chain ID
-        for atom_ch in protein_chain_iter(structure, self.min_res_n):
+        for atom_ch, _ in protein_chains:
             chain_id = atom_ch.chain_id[0]
             try:
                 _, protein_chain = parse_chain(atom_ch)
@@ -99,13 +113,17 @@ class EsmAssemblyFromStructure(StructureRowsDataset):
             if len(protein_chain) == 0:
                 raise IOError(f"No atoms were found in structure chain {src_name}.{chain_id}")
             protein_chain_list.append(protein_chain)
+            rows += len(protein_chain) + 2
+            if 0 < self.max_res_n < rows:
+                break  # AssemblyCompleteModule stops here too
         return protein_chain_list
 
-    def __record_chains(self, structure, src_name, entry):
+    def __record_chains(self, protein_chains, src_name, entry):
         # Every protein chain (A2), [] if none reaches min_res_n (the entry would have no embedding)
-        structure, entities = structure
         try:
-            chains = assembly_chains(structure, entities, self.min_res_n)
+            chains = assembly_chains(protein_chains, protein_chains.entities, self.min_res_n)
+        except MemoryError:
+            raise
         except Exception as e:
             # assembly_chains names the chain
             raise IOError(f"Error while creating the ESM3 input of {entry}: {e}") from e
