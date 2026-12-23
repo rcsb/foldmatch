@@ -164,7 +164,7 @@ def get_protein_chains(structure, min_res_n=0):
 class ProteinChains:
     """The protein chains (protein_chain_iter) of a structure file, or of one of its assemblies with one per copy, as
     get_protein_chains_from_src reads them: how many there are and their sizes are known before the atoms of any copy
-    are made.
+    are made. (Where it leaves the assembly to biotite, PDB input for one, the structure held is the built assembly.)
 
     * names, sizes: each chain's ID and its number of residues (protein_chains_with_sizes), in order;
     * iterating gives protein_chains_with_sizes's pairs (AtomArray, size), any number of times. The atoms of a copy
@@ -255,7 +255,8 @@ def get_protein_chains_from_src(src_structure, structure_format="mmcif", *, asse
 
 def get_assembly_chains(src_structure, structure_format="mmcif", *, assembly_id, min_res_n=0):
     """get_protein_chains of get_structure_from_src(src_structure, structure_format, assembly_id=assembly_id): the same
-    chain IDs in the same order, and the same errors, without building the assembly (get_protein_chains_from_src)."""
+    chain IDs in the same order, and the same errors, without building the assembly (get_protein_chains_from_src, which
+    says when it is built)."""
     return get_protein_chains_from_src(src_structure, structure_format, assembly_id=assembly_id,
                                        min_res_n=min_res_n).names
 
@@ -354,7 +355,7 @@ def __chain_atoms(structure, starts, min_res_n):
 
 
 def _transformations(category):
-    # biotite's _get_transformations, which reads every column again for each operation: minutes of a file of thousands
+    # biotite's _get_transformations, which reads every column again for each operation (seconds for 1,000)
     ids = category["id"].as_array(str)
     rotation = np.stack([np.stack([category[f"matrix[{i}][{j}]"].as_array(float) for j in (1, 2, 3)], axis=-1)
                          for i in (1, 2, 3)], axis=-2)

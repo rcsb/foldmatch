@@ -188,6 +188,12 @@ class AssemblyChainsTest(unittest.TestCase):
         self.assertEqual(chains.entities, entities)
         self.assertIsNone(get_protein_chains_from_src(path, assembly_id="1").entities)
         self.assertEqual(get_protein_chains_from_src(path, assembly_id="1", entities=True).entities, entities)
+        # Also where the assembly is left to biotite: a chain twice in a row
+        twice = _text(_file([("1", "1,2", "A,B,A")]))
+        chains = get_protein_chains_from_src(io.StringIO(twice), assembly_id="1", entities=True)
+        self.assertEqual(chains.entities,
+                         get_structure_from_src(io.StringIO(twice), assembly_id="1", entities=True)[1])
+        self.assertIsNotNone(chains.entities)
 
     def test_the_operations_are_biotites(self):
         """_transformations, which reads each column once, gives biotite's numbers, bit for bit."""

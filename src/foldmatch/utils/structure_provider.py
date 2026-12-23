@@ -6,7 +6,7 @@ class StructureProvider:
     once. It is keyed by the source name, the format, the assembly and whether the file's entities were read too
     (get_structure_from_src's entities: then what is kept is the pair (AtomArray, EntityInfo), from one read): two
     assemblies of one entry are two structures. The last ProteinChains of get_protein_chains and the last chain IDs of
-    get_assembly_chains are kept apart, in the same way: they are read without building an assembly.
+    get_assembly_chains are kept apart, in the same way: get_protein_chains_from_src reads both.
 
     A source may be given lazily, as a callable that takes no argument and returns the path or stream to read (a
     download): it is called only when what is asked for is not kept, and the stream it returned is kept too, keyed

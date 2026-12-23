@@ -8,22 +8,31 @@ While the major version is `0`, breaking changes are released in a minor bump.
 
 ## [Unreleased]
 
-Assembly embeddings no longer build the assembly. Every result is the same, bit
-for bit, and nothing needs to be changed to upgrade from 0.22.0.
+Embedding an assembly no longer builds it first, so large assemblies take far
+less memory, and those over `max_res` are refused in seconds. Nothing needs to
+be changed to upgrade from 0.22.0: every embedding, structure record and search
+result is the same, bit for bit. Two cases that failed before end differently
+(see *Changed*).
 
 ### Changed
 
-- **Assemblies are read one chain copy at a time** by `fm-search` (`query
-  structure` and `query structures`, and `build structures`, with
-  `--granularity assembly`), `fm-embedding from-structures assembly` and
-  `FoldMatch`'s methods with `assembly_id`. The assembly's chains and their
-  sizes are listed from the file's own atoms, and the atoms of a copy are made
-  when its turn comes, so the memory is that of the file and of the ESM3
-  inputs, not of every atom of the assembly. (`inference assembly-embedding`
-  and `complete-embedding` did not build it since 0.19.1.) PDB-format files,
-  and mmCIF files with irregular assembly records, are still built whole.
-  - `max_res` (`--max-res`) refuses an assembly from that list, before any
-    copy is made. MEASURED.
+- **Assemblies are read one chain copy at a time** in `fm-search` (`query
+  structure` with `--assembly-id`, and `build structures`, with `--granularity
+  assembly`), in `fm-embedding from-structures assembly` and in `FoldMatch`'s
+  methods with `assembly_id`. The chains and their sizes are listed from the
+  file's own atoms, and the atoms of each copy are made when its turn comes.
+  (`inference assembly-embedding` and `complete-embedding` have not built
+  assemblies since 0.19.1.) On a Perlmutter node, beyond the memory of the
+  loaded program:
+
+  | Assembly 1 of | Chain copies | Work | 0.22.0 | Now |
+  | --- | --- | --- | --- | --- |
+  | 5J7V | 8,280 | refused by `max_res=2000` | 388 s, 15.7 GiB | 0.7 s, 0.14 GiB |
+  | 6CGR | 3,060 | ESM3 inputs of all chains | 33 s, 5.5 GiB | 17 s, 0.9 GiB |
+  | 6NCL | 6,900 | ESM3 inputs of all chains | 55 s, 7.7 GiB | 26 s, 1.1 GiB |
+
+  The memory of ESM3 itself is the same. PDB-format files, and mmCIF files
+  with irregular assembly records, are still built whole.
   - `fm-embedding from-structures assembly --max-res-n` makes no copy after
     the one that reaches the limit. A chain past that point whose atoms ESM3
     cannot take no longer stops the pass.
@@ -31,8 +40,10 @@ for bit, and nothing needs to be changed to upgrade from 0.22.0.
     queries) tests `max_res` before it reads the chains' atoms: an assembly
     that is too long and also has a chain ESM3 cannot take is now refused for
     its length.
-- **Listing the chains of an assembly with thousands of operations is faster**
-  in all three commands. MEASURED2.
+- **Files that list thousands of symmetry operations are read faster**, by
+  `inference assembly-embedding` and `complete-embedding` too: listing an
+  assembly's chains in a file of 2,000 operations takes 0.07 s instead of
+  7.4 s on a Mac.
 
 ### Added
 

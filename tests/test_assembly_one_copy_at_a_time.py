@@ -1,13 +1,16 @@
-"""The assembly paths of the three commands never build an assembly: its chains are listed first, and the atoms of each
-copy are made when its turn comes.
+"""The assembly paths of the three commands do not build an mmCIF file's assembly: its chains are listed first, and the
+atoms of each copy are made when its turn comes.
 
 FoldMatch's assembly methods (fm-search query) refuse an assembly over max_res from the list alone, before any copy is
 made; EsmAssemblyFromStructure (fm-search build structures and fm-embedding from-structures, assembly) stops making
 copies where AssemblyCompleteModule stops embedding them (max_res_n); inference assembly-embedding needs the list alone
 (test_assembly_chains.py). The atoms are those of the built assembly (test_assembly_chains.py). The fixture is 1acb with
 an assembly of twelve copies of its chains, A (241 residues) and B (63)."""
+import gc
+import pickle
 import tempfile
 import unittest
+import weakref
 from pathlib import Path
 from unittest import mock
 
@@ -18,6 +21,7 @@ from biotite.structure.transform import AffineTransformation
 
 from foldmatch import FoldMatch
 from foldmatch.dataset.esm_assembly_from_structure import EsmAssemblyFromStructure
+from foldmatch.inference import assembly_complete_inference
 from foldmatch.modules import assembly_complete_module
 from foldmatch.modules.assembly_complete_module import AssemblyCompleteModule
 from foldmatch.types.api_types import SrcLocation
@@ -171,11 +175,51 @@ class BuildTest(_Case):
             first = provider.get_protein_chains("x", str(self.path), assembly_id="1")
             self.assertIs(provider.get_protein_chains("x", str(self.path), assembly_id="1"), first)
             self.assertEqual(read.call_count, 1)
-            self.assertIsNotNone(provider.get_protein_chains("x", str(self.path), assembly_id="1",
-                                                             entities=True).entities)
+            # A DataLoader worker's copy keeps nothing
+            pickled = pickle.dumps(provider)
+            self.assertLess(len(pickled), 1000)
+            pickle.loads(pickled).get_protein_chains("x", str(self.path), assembly_id="1")
+            self.assertEqual(read.call_count, 2)
             self.assertEqual(provider.get_protein_chains("x", str(self.path), assembly_id="1", min_res_n=64).names,
                              ("A",) * _COPIES)
-            self.assertEqual(read.call_count, 3)
+            self.assertIsNotNone(provider.get_protein_chains("x", str(self.path), assembly_id="1", min_res_n=64,
+                                                             entities=True).entities)
+            self.assertEqual(read.call_count, 4)
+
+    def test_one_structure_at_a_time(self):
+        """The file's atoms of one item are let go before the next file is read."""
+        read, alive = [], []
+
+        def reading(*args, **kwargs):
+            gc.collect()
+            alive.append(sum(chains() is not None for chains in read))
+            chains = get_protein_chains_from_src(*args, **kwargs)
+            read.append(weakref.ref(chains))
+            return chains
+        rows = [(name, str(self.path), name) for name in "xyz"]
+        with mock.patch.object(structure_provider, "get_protein_chains_from_src", reading):
+            for records in (False, True):
+                read.clear()
+                list(EsmAssemblyFromStructure(src_stream=rows, src_location=SrcLocation.stream, records=records))
+        self.assertEqual(alive, [0] * 6)
+
+    def test_memory_errors_are_not_the_chains(self):
+        """No memory for a copy: the MemoryError itself, in both modes."""
+        with mock.patch.object(AffineTransformation, "apply", side_effect=MemoryError("no memory")):
+            for records in (False, True):
+                with self.subTest(records=records), self.assertRaises(MemoryError):
+                    self.items(records=records)
+
+    def test_the_pass_gives_the_dataset_its_limit(self):
+        """fm-embedding from-structures assembly --max-res-n (assembly_complete_inference.predict)."""
+        class Stop(Exception):
+            pass
+        with mock.patch.object(assembly_complete_inference, "EsmAssemblyFromStructure", side_effect=Stop) as dataset:
+            for max_res_n in (0, 243):
+                with self.assertRaises(Stop):
+                    assembly_complete_inference.predict([("x", str(self.path), "x")], SrcLocation.stream,
+                                                        max_res_n=max_res_n)
+                self.assertEqual(dataset.call_args.kwargs["max_res_n"], max_res_n)
 
 
 if __name__ == "__main__":

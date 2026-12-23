@@ -31,7 +31,8 @@ class EsmAssemblyFromStructure(StructureRowsDataset):
     An assembly without such a chain is skipped with a warning in both modes; a chain whose ESM3 input cannot be made
     stops the pass (IOError naming the item and the chain).
 
-    The copies of an assembly are made one at a time (ProteinChains), never the whole assembly."""
+    The copies of an assembly are made one at a time, not the whole assembly (get_protein_chains_from_src, which says
+    when it is built)."""
 
     STREAM_NAME_ATTR = 'stream_name'
     STREAM_ATTR = 'stream'
@@ -91,6 +92,7 @@ class EsmAssemblyFromStructure(StructureRowsDataset):
                 )
                 chains = self.__record_chains(protein_chains, src_name, entry) if self.records \
                     else self.__chains(protein_chains, src_name)
+                del protein_chains  # so that the provider can let it go before the next one is read
                 if not chains:
                     logger.warning(f"Assembly {entry} has no protein chain of at least "
                                    f"{self.min_res_n} residues: skipped")
@@ -120,6 +122,8 @@ class EsmAssemblyFromStructure(StructureRowsDataset):
         # Every protein chain (A2), [] if none reaches min_res_n (the entry would have no embedding)
         try:
             chains = assembly_chains(protein_chains, protein_chains.entities, self.min_res_n)
+        except MemoryError:
+            raise
         except Exception as e:
             # assembly_chains names the chain
             raise IOError(f"Error while creating the ESM3 input of {entry}: {e}") from e
