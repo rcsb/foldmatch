@@ -17,11 +17,12 @@ While the major version is `0`, breaking changes are released in a minor bump.
   it is set. With 500, on a 32-core Linux CPU, embedding a 1,948-residue chain
   (5DCA chain A) took 2.1 GiB beyond the loaded models instead of 18.1 GiB,
   and a 972-residue one (6VXX chain A) 1.3 instead of 4.5 GiB, in about the
-  same time. The rows of both chains were the same, bit for bit; on other CPUs
-  and Apple GPUs a split chain's rows can differ in their last float32 bits.
-  On A100s, 43 chains of 503-1,964 residues had the same rows and structure
-  vectors either way, in the same time to within 10%, and the longest took
-  2.4 GiB beyond the loaded models instead of 16.7 GiB.
+  same time. The rows of both chains were the same, bit for bit, but on the
+  CPU and Apple GPUs a split chain's rows can differ in their last float32
+  bits. Values below 510 save no more: a chain of up to 510 residues fits in
+  one block. On A100s, 43 chains of 503-1,964 residues had the same rows and
+  structure vectors either way, in the same time to within 10%, and the
+  longest took 2.4 GiB beyond the loaded models instead of 16.7 GiB.
   The limit is also an argument of `loaders.esm_open` and
   `get_residue_model` (`max_unsplit`). The command-line tools keep the
   default.
