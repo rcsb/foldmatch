@@ -27,8 +27,10 @@ While the major version is `0`, breaking changes are released in a minor bump.
   (5DCA chain A) took 2.1 GiB beyond the loaded models instead of 18.1 GiB,
   and a 972-residue one (6VXX chain A) 1.3 instead of 4.5 GiB, in about the
   same time. The rows of both chains were the same, bit for bit; on other CPUs
-  and Apple GPUs a split chain's rows can differ in their last float32 bits,
-  and on CUDA splitting chains this short has not been compared.
+  and Apple GPUs a split chain's rows can differ in their last float32 bits.
+  On A100s, 43 chains of 503-1,964 residues had the same rows and structure
+  vectors either way, in the same time to within 10%, and the longest took
+  2.4 GiB beyond the loaded models instead of 16.7 GiB.
   The limit is also an argument of `loaders.esm_open` and
   `get_residue_model` (`max_unsplit`). The command-line tools keep the
   default.
