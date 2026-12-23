@@ -14,7 +14,8 @@ class FoldMatch:
 
     def __init__(self, min_res = 10, max_res = None, max_unsplit_res = None):
         """``max_unsplit_res``: with structure input, ESM3 runs chains of more residues than this in blocks, which
-        need far less memory (``None``: 2,000). It takes effect when the ESM3 model is loaded."""
+        need far less memory (``None``: 2,000). The rows of a chain run in blocks can differ in their last float32
+        bits from those of esm's own code (README, Long chains). It takes effect when the ESM3 model is loaded."""
         check_max_unsplit(max_unsplit_res)
         self.__residue_embedding = None
         self.__aggregator_embedding = None

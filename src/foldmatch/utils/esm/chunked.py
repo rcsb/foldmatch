@@ -1,5 +1,6 @@
-"""Chains over 2,000 residues through ESM3 without its L x L tensors: query-chunked geometric attention in the trunk
-and a chunked k-NN graph in the VQ-VAE structure encoder, installed on the model instances FoldMatch builds.
+"""Long chains (over 2,000 residues by default) through ESM3 without its L x L tensors: query-chunked geometric
+attention in the trunk and a chunked k-NN graph in the VQ-VAE structure encoder, installed on the model instances
+FoldMatch builds.
 
 Both of esm 3.5.1's steps hold an L x L (or larger) tensor:
 

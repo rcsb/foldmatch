@@ -242,8 +242,8 @@ def esm_open(device: torch.device | str = "cpu", max_unsplit: int | None = None)
     (:func:`foldmatch.utils.esm.chunked.install_chunked_geometric_attention`), and the structure encoder ESM3 builds
     from :func:`structure_encoder` the chunked k-NN graph: for chains over ``max_unsplit`` residues (``None``:
     2,000) both run in blocks of rows, without their L x L tensors; at or below that esm's own code runs, so their rows
-    are unchanged. The limit belongs to this model: an encoder it rebuilds after :func:`esm_to_device`
-    has it too, other models do not.
+    are unchanged (above it they can differ in their last bits). The limit belongs to this model: an
+    encoder it rebuilds after :func:`esm_to_device` has it too, other models do not.
     """
     import torch
     from esm.models.esm3 import ESM3

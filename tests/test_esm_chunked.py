@@ -1,11 +1,11 @@
 """P12 C5: query-chunked geometric attention (ESM3 trunk) and chunked k-NN graph (VQ-VAE structure encoder) for
-chains over 2,000 residues, installed per model instance (foldmatch.utils.esm.chunked).
+chains over 2,000 residues, or over the model's own limit, installed per model instance (foldmatch.utils.esm.chunked).
 
 No weights: esm's modules with random weights (small sizes) and a tiny ESM3 built by ``esm_open`` from a tiny weights
 file (as in ``test_esm_lean_load.py``), whose structure encoder, built by ``loaders.structure_encoder``, is a tiny one
 loaded from a tiny weights file. The threshold and the pair budget are lowered through the module's private constants
-to force splits on short chains. The real model, split against unsplit, and chains over 2,000 residues are checked by
-the P12 C5 evidence (verify/c5).
+to force splits on short chains, or the model gets its own limit (``OwnLimitTest``). The real model,
+split against unsplit, and chains over 2,000 residues are checked by the P12 C5 evidence (verify/c5).
 """
 import contextlib
 import copy
@@ -600,16 +600,16 @@ class OwnLimitTest(_TinyWeights):
         self.assertIs(vars(encoder)["find_knn_edges"], chunked._find_knn_edges)
 
     def test_foldmatch_passes_its_limit_to_esm3(self):
-        path = str(_2UZI)
         for kwargs, split in (({}, 0), ({"max_unsplit_res": 5000}, 0), ({"max_unsplit_res": 50}, 1)):
             with self.subTest(**kwargs):
                 model = FoldMatch(**kwargs)
                 model.load_residue_embedding(torch.device("cpu"))
                 with _spies() as spy:
-                    model.residue_embedding(path, chain_id="A")
+                    model.residue_embedding(_2UZI, chain_id="A")
                 self.assertEqual((spy["geom"].call_count, spy["knn"].call_count), (split, split))
 
     def test_a_bad_limit_is_refused_before_the_load(self):
+        self.assertEqual([loaders.check_max_unsplit(n) for n in (None, 1)], [None, 1])
         with mock.patch.object(loaders, "_meta_build", side_effect=AssertionError("ESM3 was built")), \
                 mock.patch.object(api, "_load_res_model", side_effect=AssertionError("ESM3 was loaded")):
             for bad in (0, -1, True, 500.0, "500"):
