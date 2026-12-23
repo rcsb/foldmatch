@@ -8,6 +8,13 @@ While the major version is `0`, breaking changes are released in a minor bump.
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-22
+
+The in-memory esm-codes alignment can use several threads. Nothing needs to be
+changed to upgrade from 0.20.0: the default is still one thread, the commands
+and every result are the same, databases, structure stores and embedding files
+stay valid, and a source checkout keeps its native libraries.
+
 ### Added
 
 - **The in-memory esm-codes alignment can use several threads**:
@@ -19,6 +26,13 @@ While the major version is `0`, breaking changes are released in a minor bump.
   query takes 44 ms instead of 245 ms against 40 targets and 0.43 s instead of
   2.4 s against 4,096, with 8 threads on an Apple M3 Pro and every target
   traced.
+  - More threads are not always faster: on a node with 64 cores, queries of up
+    to 300 residues were fastest with 16 to 32, and longer queries or more
+    targets gained from more. Each thread needs about 5 bytes per residue pair
+    of the longest pair it aligns, up to 1.3 GiB (2^28 residue pairs).
+  - Calls from several threads of a process still run one after the other.
+  - With more than one thread the CPU affinity mask is widened first, as for
+    `fm-search`.
 
 ## [0.20.0] - 2026-12-21
 
@@ -2940,6 +2954,7 @@ explicit `--format-output` to pin the column order you expect.
 
 Not tracked in this file; see the git history and release tags.
 
+[0.21.0]: https://github.com/rcsb/foldmatch/releases/tag/v0.21.0
 [0.20.0]: https://github.com/rcsb/foldmatch/releases/tag/v0.20.0
 [0.19.1]: https://github.com/rcsb/foldmatch/releases/tag/v0.19.1
 [0.19.0]: https://github.com/rcsb/foldmatch/releases/tag/v0.19.0
