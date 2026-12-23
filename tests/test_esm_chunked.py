@@ -1,11 +1,11 @@
 """P12 C5: query-chunked geometric attention (ESM3 trunk) and chunked k-NN graph (VQ-VAE structure encoder) for
-chains over 2,000 residues, installed per model instance (foldmatch.utils.esm.chunked).
+chains over 2,000 residues, or over the model's own limit, installed per model instance (foldmatch.utils.esm.chunked).
 
 No weights: esm's modules with random weights (small sizes) and a tiny ESM3 built by ``esm_open`` from a tiny weights
 file (as in ``test_esm_lean_load.py``), whose structure encoder, built by ``loaders.structure_encoder``, is a tiny one
 loaded from a tiny weights file. The threshold and the pair budget are lowered through the module's private constants
-to force splits on short chains. The real model, split against unsplit, and chains over 2,000 residues are checked by
-the P12 C5 evidence (verify/c5).
+to force splits on short chains, or the model gets its own limit (``OwnLimitTest``). The real model,
+split against unsplit, and chains over 2,000 residues are checked by the P12 C5 evidence (verify/c5).
 """
 import contextlib
 import copy
@@ -26,6 +26,8 @@ from esm.utils import misc
 from esm.utils.constants import esm3 as C
 from esm.utils.structure.affine3d import build_affine3d_from_coordinates
 
+from foldmatch import foldmatch as api
+from foldmatch.foldmatch import FoldMatch
 from foldmatch.utils.esm import chunked, loaders
 from foldmatch.utils.esm.chain_parser import parse_chain
 from foldmatch.utils.structure_parser import get_structure_from_src, protein_chain_iter
@@ -543,6 +545,78 @@ class InstallTest(_TinyWeights):
                 expected_tokens = model.encode(protein).structure
         self.assertTrue(torch.equal(tokens, expected_tokens))
         self.assertLess(_relative_difference(rows, expected), 1e-5)
+
+
+class OwnLimitTest(_TinyWeights):
+    """A model built with its own limit (``esm_open(max_unsplit=)``, ``FoldMatch(max_unsplit_res=)``)."""
+
+    def _calls(self, model, protein):
+        """The calls of the trunk's and the k-NN's chunked code in one pass, and its rows."""
+        with _spies() as spy:
+            rows = loaders.per_residue_embedding(model, protein)
+        return (spy["geom"].call_count, spy["knn"].call_count), rows
+
+    def test_the_limit_is_the_longest_chain_not_split(self):
+        """114 residues: split with a limit of 113, not with 114; the rows are close to esm's, or esm's."""
+        protein = _structure_protein()
+        expected = self._calls(loaders.esm_open("cpu"), protein)[1]
+        for limit, calls in ((113, (1, 1)), (114, (0, 0)), (None, (0, 0))):
+            with self.subTest(limit=limit), mock.patch.object(chunked, "_PAIR_BUDGET", 7 * 116):
+                got, rows = self._calls(loaders.esm_open("cpu", max_unsplit=limit), protein)
+                self.assertEqual(got, calls)
+                self.assertLess(_relative_difference(rows, expected), 1e-5)
+                if calls == (0, 0):
+                    self.assertTrue(torch.equal(rows, expected))
+
+    def test_the_limit_belongs_to_the_model(self):
+        """Other models keep the default, and the model's own limit holds over the default, in both directions."""
+        protein = _structure_protein()
+        low, high, default = (loaders.esm_open("cpu", max_unsplit=n) for n in (50, 5000, None))
+        for model, calls in ((low, (1, 1)), (high, (0, 0)), (default, (0, 0)), (low, (1, 1))):
+            self.assertEqual(self._calls(model, protein)[0], calls)
+        with _limits(50):
+            for model, calls in ((low, (1, 1)), (high, (0, 0)), (default, (1, 1))):
+                self.assertEqual(self._calls(model, protein)[0], calls)
+
+    def test_a_rebuilt_encoder_and_a_copy_keep_the_limit(self):
+        protein = _structure_protein()
+        model = loaders.esm_open("cpu", max_unsplit=50)
+        self.assertEqual(self._calls(model, protein)[0], (1, 1))
+        loaders.esm_to_device(model, "cpu")
+        self.assertIsNone(model._structure_encoder)
+        self.assertEqual(self._calls(model, protein)[0], (1, 1))
+        self.assertEqual(self._calls(copy.deepcopy(model), protein)[0], (1, 1))
+        with mock.patch.object(vqvae, "StructureTokenEncoder", _ENCODER):   # pickle names esm's class
+            encoder = pickle.loads(pickle.dumps(model._structure_encoder))
+        self.assertEqual(vars(encoder)["find_knn_edges"].keywords, {"max_unsplit": 50})
+
+    def test_installing_again_replaces_the_limit(self):
+        m, encoder = _geom_module(), _tiny_encoder()
+        for limit, keywords in ((50, {"max_unsplit": 50}), (70, {"max_unsplit": 70}), (None, {})):
+            chunked.install_chunked_geometric_attention(_in_trunk(m), limit)
+            self.assertEqual(vars(m)["forward"].keywords, keywords)
+            chunked.install_chunked_knn(encoder, limit)
+            self.assertEqual(getattr(vars(encoder)["find_knn_edges"], "keywords", {}), keywords)
+        self.assertIs(vars(encoder)["find_knn_edges"], chunked._find_knn_edges)
+
+    def test_foldmatch_passes_its_limit_to_esm3(self):
+        for kwargs, split in (({}, 0), ({"max_unsplit_res": 5000}, 0), ({"max_unsplit_res": 50}, 1)):
+            with self.subTest(**kwargs):
+                model = FoldMatch(**kwargs)
+                model.load_residue_embedding(torch.device("cpu"))
+                with _spies() as spy:
+                    model.residue_embedding(_2UZI, chain_id="A")
+                self.assertEqual((spy["geom"].call_count, spy["knn"].call_count), (split, split))
+
+    def test_a_bad_limit_is_refused_before_the_load(self):
+        self.assertEqual([loaders.check_max_unsplit(n) for n in (None, 1)], [None, 1])
+        with mock.patch.object(loaders, "_meta_build", side_effect=AssertionError("ESM3 was built")), \
+                mock.patch.object(api, "_load_res_model", side_effect=AssertionError("ESM3 was loaded")):
+            for bad in (0, -1, True, 500.0, "500"):
+                for call in (lambda: loaders.esm_open("cpu", max_unsplit=bad),
+                             lambda: FoldMatch(max_unsplit_res=bad)):
+                    with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "integer of at least 1"):
+                        call()
 
 
 class IsolationTest(_TinyWeights):

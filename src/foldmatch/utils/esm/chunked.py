@@ -1,5 +1,6 @@
-"""Chains over 2,000 residues through ESM3 without its L x L tensors: query-chunked geometric attention in the trunk
-and a chunked k-NN graph in the VQ-VAE structure encoder, installed on the model instances FoldMatch builds.
+"""Long chains (over 2,000 residues by default) through ESM3 without its L x L tensors: query-chunked geometric
+attention in the trunk and a chunked k-NN graph in the VQ-VAE structure encoder, installed on the model instances
+FoldMatch builds.
 
 Both of esm 3.5.1's steps hold an L x L (or larger) tensor:
 
@@ -19,17 +20,19 @@ differently for another row count. With the threshold lowered, on the Mac CPU 3 
 (MPS: 2 of 3) got rows that differ from esm's at the last float32 bits (at most 2.75e-6 relative L2 per row), the
 others esm's bits; structure tokens and k-NN edges and masks were esm's for all (P12 C5 evidence).
 
-Only chains of more than ``_MAX_UNSPLIT_RESIDUES`` (2,000) residues are split, on every device (D4 (a)); at or below
-it the hook calls esm's own function (``GeometricReasoningOriginalImpl.forward``; ``StructureTokenEncoder.
-find_knn_edges``, hence esm's ``knn_graph``), so rows and structure tokens are bit-identical to esm's by construction,
-on any device and BLAS.
+Only chains of more than ``_MAX_UNSPLIT_RESIDUES`` (2,000) residues are split, on every device (D4 (a)), unless the
+model was built with a limit of its own (``max_unsplit`` of the two installers, from ``loaders.esm_open`` and
+``FoldMatch(max_unsplit_res=...)``: less memory for shorter chains, whose rows can then differ in the last bits as
+above). At or below the limit the hook calls esm's own function (``GeometricReasoningOriginalImpl.forward``;
+``StructureTokenEncoder.find_knn_edges``, hence esm's ``knn_graph``), so rows and structure tokens are
+bit-identical to esm's by construction, on any device and BLAS.
 
 Residues, the same count in both hooks: the residues N of the protein ESM3 encodes (``len(ESMProtein)``, the rows
 of its coordinates). The VQ-VAE's k-NN sees N positions (``coords`` (B, N, 3, 3)). The trunk sees N + 2 positions,
 because ``ESM3.encode`` adds BOS and EOS to every protein, so the trunk hook counts its sequence positions minus 2
 (``_TRUNK_SPECIAL_TOKENS``). With a batch the count is the padded length, shared by the batch (FoldMatch always runs
 one protein, B = 1); the pair budget counts query rows x keys per protein, so a block of a batch of B holds B times
-as many pairs. A chain is split, by both hooks, if and only if N > ``_MAX_UNSPLIT_RESIDUES``.
+as many pairs. A chain is split, by both hooks, if and only if N is over the model's limit.
 
 Installed per instance, never by rebinding an esm class attribute or module global for the whole process:
 
@@ -58,7 +61,8 @@ from esm.models.vqvae import StructureTokenEncoder
 from esm.utils.misc import MAX_SUPPORTED_DISTANCE
 from torch.nn import functional as F
 
-# Chains of more residues than this are split; at or below it esm's own code runs (P12 D4 (a)).
+# Chains of more residues than this are split, unless the model has its own limit; at or below it esm's own code runs
+# (P12 D4 (a)).
 _MAX_UNSPLIT_RESIDUES = 2000
 # Query rows x keys per block of a split chain.
 _PAIR_BUDGET = 1 << 18
@@ -66,9 +70,10 @@ _PAIR_BUDGET = 1 << 18
 _TRUNK_SPECIAL_TOKENS = 2
 
 
-def _split(n_residues):
-    """Whether a chain of ``n_residues`` residues is split (both hooks)."""
-    return n_residues > _MAX_UNSPLIT_RESIDUES
+def _split(n_residues, max_unsplit=None):
+    """Whether a chain of ``n_residues`` residues is split (both hooks): over ``max_unsplit``, or
+    ``_MAX_UNSPLIT_RESIDUES`` without it."""
+    return n_residues > (_MAX_UNSPLIT_RESIDUES if max_unsplit is None else max_unsplit)
 
 
 def _rows_per_block(n_keys):
@@ -76,11 +81,13 @@ def _rows_per_block(n_keys):
     return max(1, min(n_keys, _PAIR_BUDGET // max(n_keys, 1)))
 
 
-def install_chunked_geometric_attention(model):
+def install_chunked_geometric_attention(model, max_unsplit=None):
     """Install the query-chunked geometric attention on ``model`` (an ESM3) itself: on each module of its trunk
     (``model.transformer``) whose forward is esm's ``GeometricReasoningOriginalImpl.forward``, set the instance
-    attribute ``forward`` to :func:`_geom_attention_forward` bound to that module. Installing twice acts as once.
+    attribute ``forward`` to :func:`_geom_attention_forward` bound to that module, which splits chains of more than
+    ``max_unsplit`` residues (``None``: ``_MAX_UNSPLIT_RESIDUES``). Installing again replaces the limit.
     Anything that is not a ``torch.nn.Module`` (a test stand-in) is returned unchanged. Returns ``model``."""
+    limit = {} if max_unsplit is None else {"max_unsplit": max_unsplit}
     if not isinstance(model, torch.nn.Module):
         return model
     for module in model.transformer.modules():
@@ -88,25 +95,27 @@ def install_chunked_geometric_attention(model):
                 type(module).forward is GeometricReasoningOriginalImpl.forward:
             # a partial rather than a bound method: a module pickled with it unpickles with it (a bound method
             # pickles as getattr(module, name), which the half-built module cannot answer)
-            module.forward = functools.partial(_geom_attention_forward, module)
+            module.forward = functools.partial(_geom_attention_forward, module, **limit)
     return model
 
 
-def install_chunked_knn(encoder):
+def install_chunked_knn(encoder, max_unsplit=None):
     """Install the chunked k-NN graph on ``encoder`` (a ``StructureTokenEncoder``) itself: its instance attribute
-    ``find_knn_edges`` becomes :func:`_find_knn_edges`. Installing twice acts as once. Anything else is returned
-    unchanged. Returns ``encoder``."""
+    ``find_knn_edges`` becomes :func:`_find_knn_edges`, which splits chains of more than ``max_unsplit`` residues
+    (``None``: ``_MAX_UNSPLIT_RESIDUES``). Installing again replaces the limit. Anything else is returned unchanged.
+    Returns ``encoder``."""
     if isinstance(encoder, StructureTokenEncoder):
-        encoder.find_knn_edges = _find_knn_edges
+        encoder.find_knn_edges = _find_knn_edges if max_unsplit is None else \
+            functools.partial(_find_knn_edges, max_unsplit=max_unsplit)
     return encoder
 
 
-def _geom_attention_forward(self, s, affine, affine_mask, sequence_id, chain_id):
+def _geom_attention_forward(self, s, affine, affine_mask, sequence_id, chain_id, *, max_unsplit=None):
     """The installed forward of a trunk ``GeometricReasoningOriginalImpl`` (``self``): esm's own forward for a chain
-    of at most ``_MAX_UNSPLIT_RESIDUES`` residues (sequence positions minus BOS and EOS), else
+    of at most ``max_unsplit`` (:func:`_split`) residues (sequence positions minus BOS and EOS), else
     :func:`_geom_attention_chunked` with ``_PAIR_BUDGET`` pairs per block."""
     n_positions = s.shape[-2]
-    if not _split(n_positions - _TRUNK_SPECIAL_TOKENS):
+    if not _split(n_positions - _TRUNK_SPECIAL_TOKENS, max_unsplit):
         return GeometricReasoningOriginalImpl.forward(self, s, affine, affine_mask, sequence_id, chain_id)
     return _geom_attention_chunked(self, s, affine, affine_mask, sequence_id, chain_id,
                                    rows_per_block=_rows_per_block(n_positions))
@@ -207,11 +216,12 @@ def _geom_attention_chunked(self, s, affine, affine_mask, sequence_id, chain_id,
     return s
 
 
-def _find_knn_edges(coords, padding_mask, coord_mask, sequence_id=None, knn=None):
+def _find_knn_edges(coords, padding_mask, coord_mask, sequence_id=None, knn=None, *, max_unsplit=None):
     """The installed ``find_knn_edges`` of a ``StructureTokenEncoder`` (its arguments; ``coords`` (B, N, 3, 3), N
-    residues): esm's own ``StructureTokenEncoder.find_knn_edges`` for at most ``_MAX_UNSPLIT_RESIDUES`` residues, else
-    its body (esm/models/vqvae.py:265-289) with :func:`_knn_graph_chunked` in place of ``knn_graph``."""
-    if not _split(coords.shape[-3]):
+    residues): esm's own ``StructureTokenEncoder.find_knn_edges`` for at most ``max_unsplit`` residues
+    (:func:`_split`), else its body (esm/models/vqvae.py:265-289) with :func:`_knn_graph_chunked` in place of
+    ``knn_graph``."""
+    if not _split(coords.shape[-3], max_unsplit):
         return StructureTokenEncoder.find_knn_edges(coords, padding_mask, coord_mask, sequence_id, knn)
     assert knn is not None, "Must specify a non-null knn to find_knn_edges"
     # Coords are N, CA, C
