@@ -8,6 +8,38 @@ While the major version is `0`, breaking changes are released in a minor bump.
 
 ## [Unreleased]
 
+Assembly embeddings no longer build the assembly. Every result is the same, bit
+for bit, and nothing needs to be changed to upgrade from 0.22.0.
+
+### Changed
+
+- **Assemblies are read one chain copy at a time** by `fm-search` (`query
+  structure` and `query structures`, and `build structures`, with
+  `--granularity assembly`), `fm-embedding from-structures assembly` and
+  `FoldMatch`'s methods with `assembly_id`. The assembly's chains and their
+  sizes are listed from the file's own atoms, and the atoms of a copy are made
+  when its turn comes, so the memory is that of the file and of the ESM3
+  inputs, not of every atom of the assembly. (`inference assembly-embedding`
+  and `complete-embedding` did not build it since 0.19.1.) PDB-format files,
+  and mmCIF files with irregular assembly records, are still built whole.
+  - `max_res` (`--max-res`) refuses an assembly from that list, before any
+    copy is made. MEASURED.
+  - `fm-embedding from-structures assembly --max-res-n` makes no copy after
+    the one that reaches the limit. A chain past that point whose atoms ESM3
+    cannot take no longer stops the pass.
+  - `residue_embedding_by_assembly_with_geometry` (structural assembly
+    queries) tests `max_res` before it reads the chains' atoms: an assembly
+    that is too long and also has a chain ESM3 cannot take is now refused for
+    its length.
+- **Listing the chains of an assembly with thousands of operations is faster**
+  in all three commands. MEASURED2.
+
+### Added
+
+- `foldmatch.utils.structure_parser.get_protein_chains_from_src` returns the
+  protein chains of a file or of one of its assemblies (`ProteinChains`): their
+  names and sizes at once, and their atoms one copy at a time.
+
 ## [0.22.0] - 2026-12-23
 
 Embedding structures of about 500 to 2,000 residues can take much less memory,

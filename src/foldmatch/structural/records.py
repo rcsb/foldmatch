@@ -142,7 +142,9 @@ def assembly_chains(structure, entities: "EntityInfo", min_res_n: int
     """Every protein chain of an assembly's structure (an AtomArray of get_structure_from_src, the whole file or one
     assembly), in ``protein_chains_with_sizes(structure, 0)`` order, each with its ESM3 input and its
     :class:`AssemblyChainInfo`: the one enumeration of the chains of an assembly entry, for its build and its query.
-    ``entities`` is the EntityInfo read with the structure (get_structure_from_src(..., entities=True)).
+    ``entities`` is the EntityInfo read with the structure (get_structure_from_src(..., entities=True)). ``structure``
+    may also be the entry's ProteinChains (get_protein_chains_from_src with ``min_res_n`` 0), whose copies are then
+    made one at a time.
 
     Per chain: :func:`~foldmatch.utils.esm.chain_parser.parse_chain` (the ProteinChain and the ESMProtein), then
     :func:`chain_geometry`; entity and entity_seq_id from ``entities.chain_entity(chain id, sequence)``. The chains
@@ -150,13 +152,13 @@ def assembly_chains(structure, entities: "EntityInfo", min_res_n: int
     cannot be made (the parse refuses it, or its geometry is refused) is refused: :class:`StructureRecordError` naming
     the chain (``name`` or ``name:copy``), the cause chained; a MemoryError propagates unchanged."""
     from foldmatch.utils.esm import chain_parser
-    from foldmatch.utils.structure_parser import protein_chains_with_sizes
+    from foldmatch.utils.structure_parser import ProteinChains, protein_chains_with_sizes
 
-    copies = "sym_id" in structure.get_annotation_categories()
+    chains = structure if isinstance(structure, ProteinChains) else protein_chains_with_sizes(structure, 0)
     out = []
-    for atom_ch, n_res in protein_chains_with_sizes(structure, 0):
+    for atom_ch, n_res in chains:
         name = str(atom_ch.chain_id[0])
-        copy = int(atom_ch.sym_id[0]) if copies else 0
+        copy = int(atom_ch.sym_id[0]) if "sym_id" in atom_ch.get_annotation_categories() else 0
         label = name if copy == 0 else f"{name}:{copy}"
         try:
             protein_chain, protein = chain_parser.parse_chain(atom_ch, label)

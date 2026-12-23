@@ -15,8 +15,9 @@ from biotite.structure import filter_amino_acids, filter_polymer, get_chain_star
     filter_peptide_backbone, residue_iter, BadStructureError
 from biotite.structure.io.pdb import PDBFile, get_structure as get_pdb_structure, get_assembly as get_pdb_assembly, list_assemblies as list_pdb_assemblies
 from biotite.structure.io.pdbx import CIFFile, get_structure, get_assembly, BinaryCIFFile, list_assemblies
-# biotite's own reading of an assembly's generator records (biotite is pinned), for get_assembly_chains
-from biotite.structure.io.pdbx.convert import _get_transformations, _parse_operation_expression
+# biotite's own reading of an assembly's generator records (biotite is pinned), for get_protein_chains_from_src
+from biotite.structure.io.pdbx.convert import _parse_operation_expression
+from biotite.structure.transform import AffineTransformation
 
 from foldmatch.errors import InternalError, RefusalError
 
@@ -152,16 +153,7 @@ def protein_chain_iter(structure, min_res_n=0, chain_id=None):
 def protein_chains_with_sizes(structure, min_res_n=0, chain_id=None):
     """protein_chain_iter's protein chains, each with its size: (AtomArray, the number of polymer amino-acid residues
     that min_res_n is tested against, counted piece by piece and summed over the pieces kept)."""
-    starts = get_chain_starts(structure, add_exclusive_stop=True)
-    if chain_id is not None:
-        # The atoms with that chain ID, cut where its pieces end (a selection alone would join pieces that other
-        # chains' records separate): a few milliseconds on the largest structures
-        atoms = np.flatnonzero(structure.chain_id == chain_id)
-        piece_start = np.zeros(structure.array_length() + 1, dtype=bool)
-        piece_start[starts] = True
-        structure = structure[atoms]
-        starts = np.append(np.flatnonzero(piece_start[atoms]), len(atoms))
-    return __protein_chains(structure, starts, min_res_n)
+    return ((structure[atoms], size) for atoms, size in _protein_chain_atoms(structure, min_res_n, chain_id))
 
 
 def get_protein_chains(structure, min_res_n=0):
@@ -169,42 +161,103 @@ def get_protein_chains(structure, min_res_n=0):
     return tuple(str(atom_ch.chain_id[0]) for atom_ch in protein_chain_iter(structure, min_res_n))
 
 
-def get_assembly_chains(src_structure, structure_format="mmcif", *, assembly_id, min_res_n=0):
-    """get_protein_chains of get_structure_from_src(src_structure, structure_format, assembly_id=assembly_id): the same
-    chain IDs in the same order, and the same errors, without building the assembly, whose copies of a capsid can be 60
-    times its file's atoms.
+class ProteinChains:
+    """The protein chains (protein_chain_iter) of a structure file, or of one of its assemblies with one per copy, as
+    get_protein_chains_from_src reads them: how many there are and their sizes are known before the atoms of any copy
+    are made.
 
-    mmCIF/BinaryCIF: the chains are read from the file's own atoms, then listed once per copy as the assembly's records
-    say (_assembly_copies). The assembly is built for PDB input and for records that _assembly_copies leaves to
-    biotite. assembly_id None is the whole file."""
+    * names, sizes: each chain's ID and its number of residues (protein_chains_with_sizes), in order;
+    * iterating gives protein_chains_with_sizes's pairs (AtomArray, size), any number of times. The atoms of a copy
+      are made when it is reached, and not kept: the memory is that of the file's own atoms, whatever the number of
+      copies;
+    * entities: the file's EntityInfo, if it was asked for."""
+
+    def __init__(self, structure, runs, entities=None):
+        # runs: (copy number, the operation to apply, the atoms it is applied to, [(name, size, atoms)]) of each run of
+        # chains that one operation makes, in order; atoms are indices in structure. Without an operation (None), the
+        # chains are structure's own, whose sym_id, if any, is there already
+        self.__structure = structure
+        self.__runs = [run for run in runs if run[3]]
+        self.names = tuple(name for *_, chains in self.__runs for name, _, _ in chains)
+        self.sizes = tuple(size for *_, chains in self.__runs for _, size, _ in chains)
+        self.entities = entities
+
+    def __len__(self):
+        return len(self.names)
+
+    def __iter__(self):
+        for copy, operation, moved, chains in self.__runs:
+            if operation is not None:
+                # On all the atoms that biotite's get_assembly applies it to at once, step by step: the same numbers
+                coord = self.__structure.coord[moved]
+                for transformation in operation:
+                    coord = transformation.apply(coord)
+                placed = np.empty_like(self.__structure.coord)
+                placed[moved] = coord
+            for _, size, atoms in chains:
+                atom_ch = self.__structure[atoms]
+                if operation is not None:
+                    atom_ch.coord = placed[atoms]
+                    atom_ch.set_annotation("sym_id", np.full(len(atoms), copy))
+                yield atom_ch, size
+
+
+def get_protein_chains_from_src(src_structure, structure_format="mmcif", *, assembly_id=None, min_res_n=0,
+                                chain_id=None, entities=False):
+    """The ProteinChains of get_structure_from_src(src_structure, structure_format, assembly_id=assembly_id): what
+    protein_chains_with_sizes(structure, min_res_n, chain_id) gives, the same atoms bit for bit in the same order, and
+    the same errors, without building the assembly, whose copies of a capsid can be 60 times its file's atoms.
+
+    mmCIF/BinaryCIF: the chains are read from the file's own atoms, and listed once per copy as the assembly's records
+    say (_assembly_runs). The assembly is built for PDB input and for records that _assembly_runs leaves to biotite.
+    assembly_id None is the whole file. With entities, the file's EntityInfo is read too (ProteinChains.entities)."""
     structure_format = _check_format(structure_format)
+    runs = info = None
     if structure_format == "pdb" or assembly_id is None:
-        return get_protein_chains(
-            get_structure_from_src(src_structure, structure_format, assembly_id=assembly_id), min_res_n)
-    _check_source(src_structure, structure_format)
-    _check_assembly_id(assembly_id)
-    with _opened(src_structure, structure_format) as src, _refusing("structure", src_structure, structure_format):
-        cif_file = (CIFFile if structure_format == "mmcif" else BinaryCIFFile).read(src)
-        copies = _assembly_copies(cif_file.block, assembly_id)
-        if copies is not None:
-            # As biotite's get_assembly reads it
-            structure = get_structure(cif_file, model=1, extra_fields=["label_asym_id"], use_author_fields=False)
-            if not (np.array_equal(structure.chain_id, structure.label_asym_id)
-                    and np.isin(structure.chain_id, list(frozenset().union(*copies))).any()):
-                copies = None
-        if copies is None:
-            structure = get_assembly(cif_file, assembly_id=assembly_id, model=1, use_author_fields=False)
-    if copies is None:
-        return get_protein_chains(structure, min_res_n)
+        structure = get_structure_from_src(src_structure, structure_format, assembly_id=assembly_id, entities=entities)
+        if entities:
+            structure, info = structure
+    else:
+        _check_source(src_structure, structure_format)
+        _check_assembly_id(assembly_id)
+        with _opened(src_structure, structure_format) as src, _refusing("structure", src_structure, structure_format):
+            cif_file = (CIFFile if structure_format == "mmcif" else BinaryCIFFile).read(src)
+            runs = _assembly_runs(cif_file.block, assembly_id)
+            if runs is not None:
+                # As biotite's get_assembly reads it
+                structure = get_structure(cif_file, model=1, extra_fields=["label_asym_id"], use_author_fields=False)
+                if not (np.array_equal(structure.chain_id, structure.label_asym_id)
+                        and np.isin(structure.chain_id, list(frozenset().union(*(run[3] for run in runs)))).any()):
+                    runs = None
+            if runs is None:
+                structure = get_assembly(cif_file, assembly_id=assembly_id, model=1, use_author_fields=False)
+            else:
+                structure.del_annotation("label_asym_id")
+            info = _entity_info(cif_file.block) if entities else None
+    if runs is None:
+        return ProteinChains(structure, [(None, None, None, _named_chains(structure, min_res_n, chain_id))], info)
 
-    names = {}
-    for chain_ids in copies:
-        if chain_ids not in names:
+    atoms_of = {}
+    chains_of = {}
+    for _, _, row, together in runs:
+        for asym_ids in (row, together):
+            if asym_ids not in atoms_of:
+                atoms_of[asym_ids] = np.flatnonzero(np.isin(structure.chain_id, list(asym_ids)))
+        if together not in chains_of:
             # Their atoms alone, as in the assembly: pieces of a chain that another chain's atoms separate in the file
             # are one piece where that chain is not
-            atoms = np.isin(structure.chain_id, list(chain_ids))
-            names[chain_ids] = get_protein_chains(structure[atoms], min_res_n) if atoms.any() else ()
-    return tuple(name for chain_ids in copies for name in names[chain_ids])
+            atoms = atoms_of[together]
+            chains_of[together] = [(name, size, atoms[chain]) for name, size, chain in _named_chains(
+                structure[atoms], min_res_n, chain_id)] if len(atoms) else []
+    return ProteinChains(structure, [(copy, operation, atoms_of[row], chains_of[together])
+                                     for copy, operation, row, together in runs], info)
+
+
+def get_assembly_chains(src_structure, structure_format="mmcif", *, assembly_id, min_res_n=0):
+    """get_protein_chains of get_structure_from_src(src_structure, structure_format, assembly_id=assembly_id): the same
+    chain IDs in the same order, and the same errors, without building the assembly (get_protein_chains_from_src)."""
+    return get_protein_chains_from_src(src_structure, structure_format, assembly_id=assembly_id,
+                                       min_res_n=min_res_n).names
 
 
 def get_assemblies(structure, structure_format="mmcif"):
@@ -248,8 +301,30 @@ def get_backbone_atoms(atom_ch):
     return np.array([(lambda x: [a.coord for a in x])(r) for r in  residue_iter(atom_ch[filter_peptide_backbone(atom_ch)])])
 
 
-def __protein_chains(structure, starts, min_res_n):
-    # The protein chains, and their sizes, of the structure whose chain_iter pieces start at starts (exclusive stop)
+def _named_chains(structure, min_res_n, chain_id):
+    # [(chain ID, size, atoms)] of protein_chains_with_sizes, without making any chain
+    return [(str(structure.chain_id[atoms[0]]), size, atoms)
+            for atoms, size in _protein_chain_atoms(structure, min_res_n, chain_id)]
+
+
+def _protein_chain_atoms(structure, min_res_n=0, chain_id=None):
+    # The atoms (their indices in structure) and the size of each protein chain of protein_chains_with_sizes
+    starts = get_chain_starts(structure, add_exclusive_stop=True)
+    if chain_id is None:
+        yield from __chain_atoms(structure, starts, min_res_n)
+        return
+    # The atoms with that chain ID, cut where its pieces end (a selection alone would join pieces that other
+    # chains' records separate): a few milliseconds on the largest structures
+    selected = np.flatnonzero(structure.chain_id == chain_id)
+    piece_start = np.zeros(structure.array_length() + 1, dtype=bool)
+    piece_start[starts] = True
+    for atoms, size in __chain_atoms(structure[selected], np.append(np.flatnonzero(piece_start[selected]),
+                                                                    len(selected)), min_res_n):
+        yield selected[atoms], size
+
+
+def __chain_atoms(structure, starts, min_res_n):
+    # _protein_chain_atoms of the structure whose chain_iter pieces start at starts (exclusive stop)
     aa = filter_amino_acids(structure)
     # The amino-acid atoms, and those of ATOM records, of every piece at once: the thousands of water and ligand pieces
     # of a large structure cost no Python loop
@@ -275,18 +350,29 @@ def __protein_chains(structure, starts, min_res_n):
             piece = piece[filter_polymer(piece)]
             n_pol += get_residue_count(piece[filter_amino_acids(piece)])
         if n_pol > 0 and n_pol >= min_res_n:
-            atoms = np.concatenate([starts[k] + np.flatnonzero(aa[starts[k]:starts[k + 1]]) for k in kept])
-            yield structure[atoms], n_pol
+            yield np.concatenate([starts[k] + np.flatnonzero(aa[starts[k]:starts[k + 1]]) for k in kept]), n_pol
 
 
-def _assembly_copies(block, assembly_id):
-    """The label_asym_ids (a frozenset) of each run of atoms of the assembly, in its order, as biotite's get_assembly
-    makes it: every generator row (pdbx_struct_assembly_gen) gives each of its chains one copy per operation, numbered
-    (sym_id) from the copies that earlier rows gave that chain; then the atoms are sorted by copy number, those of one
-    number by row, then by operation. None for records that are better left to biotite: those it refuses, so that it says why, and a
-    chain listed twice in one row, whose copies it can number alike."""
+def _transformations(category):
+    # biotite's _get_transformations, which reads every column again for each operation: minutes of a file of thousands
+    ids = category["id"].as_array(str)
+    rotation = np.stack([np.stack([category[f"matrix[{i}][{j}]"].as_array(float) for j in (1, 2, 3)], axis=-1)
+                         for i in (1, 2, 3)], axis=-2)
+    translation = np.stack([category[f"vector[{i}]"].as_array(float) for i in (1, 2, 3)], axis=-1)
+    return {name: AffineTransformation(np.zeros(3), rotation[k], translation[k]) for k, name in enumerate(ids)}
+
+
+def _assembly_runs(block, assembly_id):
+    """Each run of atoms of the assembly, in its order, as biotite's get_assembly makes it: (copy number, operation,
+    row, chains), the operation as the AffineTransformations to apply one after another, row and chains the
+    label_asym_ids (frozensets) of the generator row and of this run.
+
+    Every generator row (pdbx_struct_assembly_gen) gives each of its chains one copy per operation, numbered (sym_id)
+    from the copies that earlier rows gave that chain; then the atoms are sorted by copy number, those of one number by
+    row, then by operation. None for records that are better left to biotite: those it refuses, so that it says why,
+    and a chain listed twice in one row, whose copies it can number alike."""
     try:
-        transformations = _get_transformations(block["pdbx_struct_oper_list"])
+        transformations = _transformations(block["pdbx_struct_oper_list"])
         generators = block["pdbx_struct_assembly_gen"]
         rows = [(asym_ids.split(","), _parse_operation_expression(operations)) for row_id, operations, asym_ids in zip(
             *(generators[column].as_array(str) for column in ("assembly_id", "oper_expression", "asym_id_list")))
@@ -304,11 +390,13 @@ def _assembly_copies(block, assembly_id):
         for asym_id in asym_ids:
             together.setdefault(numbered[asym_id], []).append(asym_id)
         numbered.update(dict.fromkeys(asym_ids, len(operations)))
+        row = frozenset(asym_ids)
         together = [(first, frozenset(chains)) for first, chains in together.items()]
-        for k in range(len(operations)):
+        for k, operation in enumerate(operations):
+            operation = tuple(transformations[step] for step in operation)
             for first, chains in together:
-                runs.setdefault(first + k, []).append(chains)
-    return [chains for copy in sorted(runs) for chains in runs[copy]]
+                runs.setdefault(first + k, []).append((first + k, operation, row, chains))
+    return [run for copy in sorted(runs) for run in runs[copy]]
 
 
 def _entity_info(block) -> EntityInfo:

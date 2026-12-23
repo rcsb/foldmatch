@@ -1,5 +1,6 @@
 """get_assembly_chains lists the chains of an assembly exactly as get_protein_chains lists those of the assembly biotite
-builds, and refuses what get_structure_from_src refuses, without building the assembly."""
+builds, and get_protein_chains_from_src makes the same chains, bit for bit; both refuse what get_structure_from_src
+refuses, without building the assembly."""
 import io
 import pickle
 import random
@@ -12,12 +13,14 @@ import numpy as np
 from biotite.structure import concatenate
 from biotite.structure.io.pdbx import BinaryCIFBlock, BinaryCIFCategory, BinaryCIFFile, CIFCategory, \
     CIFFile, compress, get_structure, set_structure
+from biotite.structure.io.pdbx.convert import _get_transformations
 
 from foldmatch.dataset.residue_assembly_embedding_from_tensor_file import ResidueAssemblyEmbeddingFromTensorFile
 from foldmatch.errors import RefusalError
 from foldmatch.types.api_types import SrcLocation
 from foldmatch.utils import structure_parser, structure_provider
-from foldmatch.utils.structure_parser import get_assembly_chains, get_protein_chains, get_structure_from_src
+from foldmatch.utils.structure_parser import get_assembly_chains, get_protein_chains, \
+    get_protein_chains_from_src, get_structure_from_src, protein_chains_with_sizes
 from foldmatch.utils.structure_provider import StructureProvider
 
 _RESOURCES = Path(__file__).parent / "resources"
@@ -44,16 +47,23 @@ def _pieces():
         _atoms("B", 31, 60, "C"), _atoms("B", 50, 51, "E", hetero=True), _atoms("B", 20, 34, "F", hetero=True), water])
 
 
+def _rotation(k):
+    """0.7 k radians about z, then 0.3 k about x."""
+    (c, s), (d, t) = ((np.cos(a * k), np.sin(a * k)) for a in (0.7, 0.3))
+    return np.array([[1, 0, 0], [0, d, -t], [0, t, d]]) @ np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
+
+
 def _file(generators, atoms=None, operators=12):
-    """A CIF file of ``atoms`` (_pieces) whose assemblies are the rows (assembly ID, operators, chains)."""
+    """A CIF file of ``atoms`` (_pieces) whose assemblies are the rows (assembly ID, operators, chains). Each operator
+    is a rotation and a translation of its own; the first is the identity."""
     cif = CIFFile()
     set_structure(cif, _pieces() if atoms is None else atoms, data_block="x")
     ids = [*map(str, range(1, operators + 1)), "P", "X0"]
     columns = {"id": ids}
     for i in range(3):
         for j in range(3):
-            columns[f"matrix[{i + 1}][{j + 1}]"] = [str(float(i == j))] * len(ids)
-        columns[f"vector[{i + 1}]"] = [str(50.0 * k) for k in range(len(ids))]
+            columns[f"matrix[{i + 1}][{j + 1}]"] = [f"{_rotation(k)[i, j]:.10f}" for k in range(len(ids))]
+        columns[f"vector[{i + 1}]"] = [f"{(17.31 + i) * k:.5f}" for k in range(len(ids))]
     cif.block["pdbx_struct_oper_list"] = CIFCategory(columns)
     cif.block["pdbx_struct_assembly_gen"] = CIFCategory(dict(zip(
         ("assembly_id", "oper_expression", "asym_id_list"), map(list, zip(*generators)))))
@@ -64,6 +74,20 @@ def _text(cif):
     out = io.StringIO()
     cif.write(out)
     return out.getvalue()
+
+
+def _same_chains(test, chains, expected):
+    """The (AtomArray, size) pairs are the expected ones: the same atoms, annotations and coordinates, bit for bit."""
+    chains, expected = list(chains), list(expected)
+    test.assertEqual([size for _, size in chains], [size for _, size in expected])
+    for (atoms, _), (built, _) in zip(chains, expected):
+        names = built.get_annotation_categories()
+        test.assertEqual(sorted(atoms.get_annotation_categories()), sorted(names))
+        for name in names:
+            test.assertEqual(atoms.get_annotation(name).dtype, built.get_annotation(name).dtype, name)
+            test.assertTrue(np.array_equal(atoms.get_annotation(name), built.get_annotation(name)), name)
+        test.assertEqual(atoms.coord.dtype, built.coord.dtype)
+        test.assertEqual(atoms.coord.tobytes(), built.coord.tobytes())
 
 
 def _outcome(call):
@@ -84,8 +108,17 @@ class AssemblyChainsTest(unittest.TestCase):
             with mock.patch.object(structure_parser, "get_assembly", wraps=structure_parser.get_assembly) as build:
                 chains = _outcome(lambda: get_assembly_chains(
                     io.StringIO(text), assembly_id=assembly_id, min_res_n=min_res_n))
+                made = _outcome(lambda: get_protein_chains_from_src(
+                    io.StringIO(text), assembly_id=assembly_id, min_res_n=min_res_n))
             self.assertEqual(chains, expected)
             self.assertEqual(build.called, built)
+            if isinstance(assembly, tuple):
+                self.assertEqual(made, expected)
+                continue
+            self.assertEqual((made.names, len(made)), (expected, len(expected)))
+            for _ in range(2):  # they can be made again
+                _same_chains(self, made, protein_chains_with_sizes(assembly, min_res_n))
+            self.assertEqual(made.sizes, tuple(size for _, size in made))
         return assembly if isinstance(assembly, tuple) else get_protein_chains(assembly)
 
     def test_records(self):
@@ -132,6 +165,40 @@ class AssemblyChainsTest(unittest.TestCase):
             rows.append(("1", "1", "A"))
             with self.subTest(k=k, rows=rows):
                 self.check(_file(rows, atoms), sizes=(0, 30))
+
+    def test_one_chain_id(self):
+        """The copies of one chain ID: A and E are in pieces, W is water and Z is not in the file."""
+        text = _text(_file([("1", "1", "B,E"), ("1", "(X0)(2-3)", "A,B,E,W"), ("1", "4", "A")]))
+        assembly = get_structure_from_src(io.StringIO(text), assembly_id="1")
+        for chain_id, copies in (("A", 3), ("B", 3), ("E", 3), ("W", 0), ("Z", 0)):
+            for min_res_n in (0, 30):
+                with self.subTest(chain_id=chain_id, min_res_n=min_res_n):
+                    chains = get_protein_chains_from_src(io.StringIO(text), assembly_id="1", min_res_n=min_res_n,
+                                                         chain_id=chain_id)
+                    _same_chains(self, chains, protein_chains_with_sizes(assembly, min_res_n, chain_id))
+                    if not min_res_n:
+                        self.assertEqual(chains.names, (chain_id,) * copies)
+
+    def test_a_whole_file(self):
+        """The chains of the structure as it is, without a copy number; and the file's entities."""
+        path = _RESOURCES / "pdb" / "1acb.cif"
+        chains = get_protein_chains_from_src(path, entities=True)
+        structure, entities = get_structure_from_src(path, entities=True)
+        _same_chains(self, chains, protein_chains_with_sizes(structure))
+        self.assertEqual(chains.entities, entities)
+        self.assertIsNone(get_protein_chains_from_src(path, assembly_id="1").entities)
+        self.assertEqual(get_protein_chains_from_src(path, assembly_id="1", entities=True).entities, entities)
+
+    def test_the_operations_are_biotites(self):
+        """_transformations, which reads each column once, gives biotite's numbers, bit for bit."""
+        category = _file([("1", "1", "A")], _atoms("B", 5, 8)).block["pdbx_struct_oper_list"]
+        ours, theirs = structure_parser._transformations(category), _get_transformations(category)
+        self.assertEqual(list(ours), list(theirs))
+        self.assertEqual(len(ours), 14)
+        for name, transformation in theirs.items():
+            for part in ("center_translation", "rotation", "target_translation"):
+                a, b = getattr(ours[name], part), getattr(transformation, part)
+                self.assertEqual((a.dtype, a.shape, a.tobytes()), (b.dtype, b.shape, b.tobytes()), (name, part))
 
     def test_records_left_to_biotite(self):
         """Refused with biotite's own reason, or a chain twice in a row, whose copies biotite can number alike."""

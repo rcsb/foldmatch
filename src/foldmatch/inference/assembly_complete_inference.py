@@ -107,6 +107,7 @@ def predict(
         structure_format=structure_format,
         min_res_n=min_res_n,
         records=records,
+        max_res_n=max_res_n,
     )
 
     # Before the models: each structure's outputs, <embedding name>-<assembly ID>, name files of their own in
