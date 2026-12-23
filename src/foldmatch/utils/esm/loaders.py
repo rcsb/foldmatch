@@ -6,6 +6,7 @@ never touches a GPU.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import os
 import re
@@ -164,11 +165,12 @@ def download_esm3_snapshot(*, cache_dir=None) -> Path:
     return snapshot
 
 
-def structure_encoder(device: torch.device | str = "cpu"):
+def structure_encoder(device: torch.device | str = "cpu", max_unsplit: int | None = None):
     """ESM3's VQ-VAE structure encoder with its weights (``esm3_structure_encoder_v0.pth``, float32) on ``device``, with
     the chunked k-NN graph installed on it (:func:`foldmatch.utils.esm.chunked.install_chunked_knn`: chains over
-    2,000 residues are split; at or below that esm's own k-NN runs). ESM3 calls this (its ``structure_encoder_fn``)
-    the first time it encodes coordinates, and again after :func:`esm_to_device` dropped the encoder."""
+    ``max_unsplit`` residues, 2,000 by default, are split; at or below that esm's own k-NN runs). ESM3 calls this (its
+    ``structure_encoder_fn``) the first time it encodes coordinates, and again after :func:`esm_to_device`
+    dropped the encoder."""
     import torch
     from esm.models.vqvae import StructureTokenEncoder
 
@@ -181,7 +183,7 @@ def structure_encoder(device: torch.device | str = "cpu"):
         data_root() / "data/weights/esm3_structure_encoder_v0.pth", map_location=device, weights_only=True
     )
     model.load_state_dict(state_dict)
-    return install_chunked_knn(model)
+    return install_chunked_knn(model, max_unsplit)
 
 
 
@@ -207,7 +209,18 @@ def get_model_tokenizers():
     )
 
 
-def esm_open(device: torch.device | str = "cpu"):
+def check_max_unsplit(max_unsplit):
+    """``max_unsplit``, the most residues of a chain ESM3 does not split into blocks
+    (:mod:`foldmatch.utils.esm.chunked`), if it is ``None`` (the default, 2,000) or an int of at least 1; else a
+    ``ValueError``."""
+    if max_unsplit is not None and (isinstance(max_unsplit, bool) or not isinstance(max_unsplit, int)
+                                    or max_unsplit < 1):
+        raise ValueError(f"the most residues of a chain that ESM3 does not split must be an integer of at least 1, or "
+                         f"None for the default; got {max_unsplit!r}")
+    return max_unsplit
+
+
+def esm_open(device: torch.device | str = "cpu", max_unsplit: int | None = None):
     """ESM3 with the pinned weights (``ESM_WEIGHTS_FILE``) on ``device``, in :func:`esm_to_device`'s state.
 
     Lean load: ESM3 is built on the meta device without initialising it (:func:`_meta_build`), and the tensors of the
@@ -227,13 +240,16 @@ def esm_open(device: torch.device | str = "cpu"):
 
     The trunk's geometric attention (block 0) gets the query-chunked forward
     (:func:`foldmatch.utils.esm.chunked.install_chunked_geometric_attention`), and the structure encoder ESM3 builds
-    from :func:`structure_encoder` the chunked k-NN graph: for chains over 2,000 residues both run in blocks of rows,
-    without their L x L tensors; at or below that esm's own code runs, so their rows are unchanged.
+    from :func:`structure_encoder` the chunked k-NN graph: for chains over ``max_unsplit`` residues (``None``:
+    2,000) both run in blocks of rows, without their L x L tensors; at or below that esm's own code runs, so their rows
+    are unchanged. The limit belongs to this model: an encoder it rebuilds after :func:`esm_to_device`
+    has it too, other models do not.
     """
     import torch
     from esm.models.esm3 import ESM3
 
     from foldmatch.utils.esm.chunked import install_chunked_geometric_attention
+    check_max_unsplit(max_unsplit)  # before the load
     device = torch.device(device)
     weights = data_root() / ESM_WEIGHTS_FILE
     with _meta_build():
@@ -242,13 +258,14 @@ def esm_open(device: torch.device | str = "cpu"):
             n_heads=24,
             v_heads=256,
             n_layers=48,
-            structure_encoder_fn=structure_encoder,
+            structure_encoder_fn=structure_encoder if max_unsplit is None else
+            functools.partial(structure_encoder, max_unsplit=max_unsplit),
             structure_decoder_fn=lambda x: x,
             function_decoder_fn=lambda x: x,
             tokenizers=get_model_tokenizers(),
         ).eval()
     _assign_weights(model, weights, device)
-    install_chunked_geometric_attention(model)  # per instance; esm_to_device and later moves keep it
+    install_chunked_geometric_attention(model, max_unsplit)  # per instance; esm_to_device and later moves keep it
     if device.type != "cuda":  # CPU and MPS run ESM3 in float32 (esm_to_device)
         model.to(device=device, dtype=torch.float32)
     return esm_to_device(model, device)
@@ -455,7 +472,7 @@ def geometric_attention_off(model, off=True):
     Without coordinates every frame is masked, so geometric attention adds exactly zero to the
     residue stream, but it still computes O(L^2) terms per head. esm's own code also holds them in
     memory (ESM3 ran out of memory at 2,750 aa on a 40 GB A100, and fits 16,000 aa in about 10 GiB
-    with it off); on a model from :func:`esm_open`, chains over 2,000 residues compute them in
+    with it off); on a model from :func:`esm_open`, chains over its limit (2,000 residues by default) compute them in
     blocks of rows (:mod:`foldmatch.utils.esm.chunked`), and switching off still saves that
     compute. The embeddings are bit-identical (checked on GPU for 300-2,000 aa and on CPU for
     300-1,000 aa).
@@ -493,9 +510,9 @@ def per_residue_embedding(model, esm_prot):
 
     Sequence-only proteins (no coordinates) run without geometric attention; proteins with coordinates take ESM3's
     path, with, on a model from :func:`esm_open`, the geometric attention and the structure encoder's k-NN graph
-    computed in blocks of rows for proteins over 2,000 residues (:mod:`foldmatch.utils.esm.chunked`; at or below that,
-    esm's code). Every call holds the model's lock, so calls on one model from several threads run one at a time
-    (calls on different models do not wait).
+    computed in blocks of rows for proteins over its limit, 2,000 residues by default
+    (:mod:`foldmatch.utils.esm.chunked`; at or below that, esm's code). Every call holds the model's lock, so calls on
+    one model from several threads run one at a time (calls on different models do not wait).
     """
     import torch
     with geometric_attention_off(model, off=esm_prot.coordinates is None):

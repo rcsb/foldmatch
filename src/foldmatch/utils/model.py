@@ -50,12 +50,13 @@ def get_aggregator_model(device=None):
     return aggregator_model
 
 
-def get_residue_model(device=None):
+def get_residue_model(device=None, max_unsplit=None):
+    """ESM3 on ``device`` (CUDA when available without one); ``max_unsplit`` as for ``loaders.esm_open``."""
     import torch
     from foldmatch.utils.esm.loaders import esm_open
     if device is None:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    return esm_open(device)
+    return esm_open(device, max_unsplit)
 
 
 def _aggregator_file(*, cache_dir=None) -> Path:

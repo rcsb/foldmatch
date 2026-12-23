@@ -3,7 +3,7 @@ from esm.sdk.api import ESMProtein
 
 from foldmatch.types.api_types import StreamSrc, StructureFormat
 from foldmatch.utils.esm.chain_parser import parse_chain
-from foldmatch.utils.esm.loaders import per_residue_embedding
+from foldmatch.utils.esm.loaders import check_max_unsplit, per_residue_embedding
 from foldmatch.utils.model import get_aggregator_model, get_residue_model
 from foldmatch.utils.sequence import normalize_sequence
 from foldmatch.utils.structure_parser import get_structure_from_src, protein_chains_with_sizes, \
@@ -12,11 +12,15 @@ from foldmatch.utils.structure_parser import get_structure_from_src, protein_cha
 
 class FoldMatch:
 
-    def __init__(self, min_res = 10, max_res = None):
+    def __init__(self, min_res = 10, max_res = None, max_unsplit_res = None):
+        """``max_unsplit_res``: with structure input, ESM3 runs chains of more residues than this in blocks, which
+        need far less memory (``None``: 2,000). It takes effect when the ESM3 model is loaded."""
+        check_max_unsplit(max_unsplit_res)
         self.__residue_embedding = None
         self.__aggregator_embedding = None
         self.min_res = min_res
         self.max_res = max_res
+        self.max_unsplit_res = max_unsplit_res
 
     def load_models(
             self,
@@ -31,7 +35,7 @@ class FoldMatch:
     ):
         if not device:
             device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        self.__residue_embedding = _load_res_model(device)
+        self.__residue_embedding = _load_res_model(device, self.max_unsplit_res)
 
     def load_aggregator_embedding(
             self,
@@ -245,7 +249,7 @@ def _load_model(device=None):
     return aggregator_model
 
 
-def _load_res_model(device=None):
+def _load_res_model(device=None, max_unsplit=None):
     if not device:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    return get_residue_model(device)
+    return get_residue_model(device, max_unsplit)

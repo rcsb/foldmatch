@@ -19,6 +19,19 @@ While the major version is `0`, breaking changes are released in a minor bump.
   query takes 44 ms instead of 245 ms against 40 targets and 0.43 s instead of
   2.4 s against 4,096, with 8 threads on an Apple M3 Pro and every target
   traced.
+- **`FoldMatch(max_unsplit_res=...)` lowers the memory of structure inputs of
+  2,000 residues or fewer.** ESM3's geometric attention and its structure
+  encoder's k-NN graph run in blocks for chains over `max_unsplit_res`
+  residues; the default (`None`) keeps 2,000, so results do not change unless
+  it is set. With 500, on a 32-core Linux CPU, embedding a 1,948-residue chain
+  (5DCA chain A) took 2.1 GiB beyond the loaded models instead of 18.1 GiB,
+  and a 972-residue one (6VXX chain A) 1.3 instead of 4.5 GiB, in about the
+  same time. The rows of both chains were the same, bit for bit; on other CPUs
+  and Apple GPUs a split chain's rows can differ in their last float32 bits,
+  and on CUDA splitting chains this short has not been compared.
+  The limit is also an argument of `loaders.esm_open` and
+  `get_residue_model` (`max_unsplit`). The command-line tools keep the
+  default.
 
 ## [0.20.0] - 2026-12-21
 
