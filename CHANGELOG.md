@@ -8,6 +8,14 @@ While the major version is `0`, breaking changes are released in a minor bump.
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-23
+
+Embedding structures of about 500 to 2,000 residues can take much less memory,
+with a new option of `FoldMatch`. Nothing needs to be changed to upgrade from
+0.21.0: without the option every result is the same, the commands are the same,
+databases, structure stores and embedding files stay valid, and a source
+checkout keeps its native libraries.
+
 ### Added
 
 - **`FoldMatch(max_unsplit_res=...)` lowers the memory of structure inputs of
@@ -2973,6 +2981,7 @@ explicit `--format-output` to pin the column order you expect.
 
 Not tracked in this file; see the git history and release tags.
 
+[0.22.0]: https://github.com/rcsb/foldmatch/releases/tag/v0.22.0
 [0.21.0]: https://github.com/rcsb/foldmatch/releases/tag/v0.21.0
 [0.20.0]: https://github.com/rcsb/foldmatch/releases/tag/v0.20.0
 [0.19.1]: https://github.com/rcsb/foldmatch/releases/tag/v0.19.1
