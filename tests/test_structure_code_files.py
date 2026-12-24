@@ -6,9 +6,11 @@ compare every file with the head applied to those rows and with the parse; one t
 test_cli_search does) and compares with a direct computation. The bundle tests skip only offline without a cached
 bundle.
 """
+import contextlib
 import gzip
 import hashlib
 import json
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -205,9 +207,7 @@ class RefusalTest(unittest.TestCase):
 
     def test_assembly_codes_refusals_before_esm3(self):
         (self.tmp / "codes").mkdir()
-        for args, words in ((("--output-codes-folder", str(self.tmp / "codes"), "--max-res-n", "5000"),
-                             "--max-res-n"),
-                            (("--include-ca",), "--output-codes-folder"),
+        for args, words in ((("--include-ca",), "--output-codes-folder"),
                             (("--output-codes-name", "x"), "--output-codes-folder"),
                             (("--output-codes-folder", str(self.tmp)), "--output-codes-folder")):
             with self.subTest(args=args), patch("foldmatch.inference.assembly_complete_inference.get_residue_model",
@@ -273,11 +273,12 @@ class AssemblyFormatsTest(unittest.TestCase):
                 "--output-format", fmt, "--output-codes-folder", str(self.tmp / "codes"), "--accelerator", "cpu",
                 "--min-res-n", "100", *extra])
 
-    def _want(self, entry):
-        """(codes, chain, copy, res_id, ins_code, ca) of an entry's table: its chains' rows in entry order."""
+    def _want(self, entry, kept=None):
+        """(codes, chain, copy, res_id, ins_code, ca) of an entry's table: its (first ``kept``) chains' rows in entry
+        order."""
         from structure_fakes import fake_rows
         parts = []
-        for protein, info in self.entries[entry]:
+        for protein, info in self.entries[entry][:kept]:
             g = info.geometry
             parts.append((self.head.encode_target(fake_rows(protein.sequence)[1:-1]).numpy(), [g.name] * len(g),
                           [info.copy] * len(g), g.res_id, ["" if c == " " else c for c in g.ins_code.tolist()],
@@ -362,6 +363,41 @@ class AssemblyFormatsTest(unittest.TestCase):
             np.testing.assert_array_equal(np.array(rec["residue_codes"], np.uint8), codes)
             self.assertEqual((rec["chain"], rec["copy"], rec["ins_code"]), (chain, copy.tolist(), ins))
             np.testing.assert_array_equal(rec["res_id"], res_id)
+
+    def test_max_res_n(self):
+        """--max-res-n: the tables hold the chains up to the last embedded one, and the embeddings are those of the
+        run without codes; the parquet metadata names the limit only when there is one."""
+        from structure_fakes import assembly_build_patches
+        # 243 rows of A, not over 243: the second A is the last chain, B (not embedded) before it is kept
+        for limit, kept in (("100", {"1acb-1": 1, "1acb_noasm-0": 1}), ("243", {"1acb-1": 3, "1acb_noasm-0": 2}),
+                            (None, {"1acb-1": 4, "1acb_noasm-0": 2})):
+            extra = () if limit is None else ("--max-res-n", limit)
+            with self.subTest(limit=limit):
+                for name in ("emb", "codes", "plain"):
+                    shutil.rmtree(self.tmp / name, ignore_errors=True)
+                    (self.tmp / name).mkdir()
+                r = self._run("parquet", *extra)
+                self.assertEqual(r.exit_code, 0, r.output)
+                table = pq.read_table(self.tmp / "codes" / "inference-codes-0.parquet")
+                record = json.loads(table.schema.metadata[b"foldmatch.pass"])
+                self.assertEqual(record.get("max_res_n"), None if limit is None else int(limit))
+                self.assertEqual("max_res_n" in record, limit is not None)
+                rows = {row["id"]: row for row in table.to_pylist()}
+                self.assertEqual(sorted(rows), sorted(kept))
+                for entry, row in rows.items():
+                    codes, chain, copy, *_ = self._want(entry, kept[entry])
+                    np.testing.assert_array_equal(np.array(row["residue_codes"], np.uint8), codes)
+                    self.assertEqual((row["chain"], row["copy"]), (chain, copy.tolist()))
+                with contextlib.ExitStack() as stack:
+                    for p in assembly_build_patches():
+                        stack.enter_context(p)
+                    r = CliRunner().invoke(_app(), [
+                        "from-structures", "assembly", "--src-folder", str(self.src), "--output-folder",
+                        str(self.tmp / "plain"), "--output-format", "parquet", "--accelerator", "cpu",
+                        "--min-res-n", "100", *extra])
+                self.assertEqual(r.exit_code, 0, r.output)
+                self.assertTrue(pq.read_table(self.tmp / "plain" / "inference-0.parquet").equals(
+                    pq.read_table(self.tmp / "emb" / "inference-0.parquet")))
 
     def test_an_assembly_with_a_chain_without_codes_gets_an_empty_table_and_exit_status_1(self):
         bad = self.entries["1acb-1"][1][0].sequence  # chain B, in both entries

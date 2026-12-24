@@ -204,6 +204,74 @@ class AssemblyBuildCliTest(_Databases):
         self.assertTrue(all(r.vector is not None for rs in records.values() for r in rs))
         self.assertIn("assembly entries", _text(self.build))
 
+    def test_max_res_n(self):
+        """build and query with one --max-res-n: 1acb-1 finds itself with the same chain, in the embedding (score 1)
+        and in the structural Stage 2 (tm 1). Its rows are A 243, B 65, so 100 keeps A alone, whose vector is not that
+        of A and B: both sides must be cut for a score of 1. The manifest names the limit, and a query that cuts
+        elsewhere (another limit, none, or another --min-res) warns."""
+        from foldmatch.structural.store import StructureStore
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for name in ("src", "emb", "db"):
+            (folder / name).mkdir()
+        query = _two_copies(folder / "src")
+        db = str(folder / "db" / "db")
+        r = CliRunner().invoke(_app(), [
+            "build", "structures", "--structure-folder", str(folder / "src"), "--output-db", db,
+            "--tmp-embedding-folder", str(folder / "emb"), "--granularity", "assembly", "--structure-store",
+            "--accelerator", "cpu", "--max-res-n", "100"])
+        self.assertEqual(r.exit_code, 0, r.output)
+        with StructureStore.from_db_path(db) as store:
+            self.assertEqual((store.max_res_n, store.manifest()["build"]["max_res_n"]), (100, 100))
+            self.assertEqual([(rec.name, rec.copy) for rec in store.get(["1acb-1"])["1acb-1"]], [("A", 0)])
+        with StructureStore.from_db_path(self.asm_db) as store:
+            self.assertIsNone(store.max_res_n)
+            self.assertNotIn("max_res_n", store.manifest()["build"])
+        cut = ("--max-res-n", "100")
+        warning = "The database was built with --max-res-n 100 and --min-res 10 and this query runs "
+        # query structures: the whole file 1acb-0, one copy of A and B
+        for command, where, one, qid in (("structure", query, ("--assembly-id", "1"), "1acb-1"),
+                                         ("structures", folder / "src", (), "1acb-0")):
+            for args, same, runs in ((cut, True, None), ((), False, "without --max-res-n"),
+                                     (("--max-res-n", "310"), False, "with --max-res-n 310 and --min-res 10"),
+                                     ((*cut, "--min-res", "64"), True, "with --max-res-n 100 and --min-res 64")):
+                with self.subTest(command=command, args=args):
+                    r, out = self._query(command, db, "assembly", "--scoring", "structure", *one, *args, where=where)
+                    self.assertEqual(r.exit_code, 0, r.output)
+                    (_, row) = _read(out)
+                    self.assertEqual(row[:2], [qid, "1acb-1"])
+                    if same:
+                        self.assertEqual(row[2:], ["1.000000", "1.0000", "1.0000", "1.0000", "241", "1", "ok"])
+                    else:
+                        self.assertLess(float(row[2]), 0.99)
+                        self.assertLess(float(row[4]), 0.9)                 # qtm: the query has more chains
+                    self.assertEqual(warning in _text(r), runs is not None)
+                    if runs is not None:
+                        self.assertIn(warning + runs + ":", _text(r))
+                    r, out = self._query(command, db, "assembly", "--threshold", "-1", *one, *args, where=where)
+                    self.assertEqual(r.exit_code, 0, r.output)
+                    self.assertEqual(_read(out)[1], row[:3])                # embedding scoring: the same Stage 1
+
+    def test_max_res_n_refusals(self):
+        """Exit status 2 before ESM3: chains, and values below 1, in the three commands."""
+        with patch("foldmatch.foldmatch.get_residue_model", Mock(side_effect=AssertionError("ESM3 was loaded"))), \
+                patch("foldmatch.search.embedding_computer.assembly_predict", Mock(side_effect=AssertionError("ran"))), \
+                patch("foldmatch.search.embedding_computer.chain_predict", Mock(side_effect=AssertionError("ran"))):
+            for granularity, value, words in (("chain", "300", "it needs --granularity assembly"),
+                                              ("assembly", "0", "must be at least 1, got 0"),
+                                              ("assembly", "-5", "must be at least 1, got -5")):
+                db = self.chain_db if granularity == "chain" else self.asm_db
+                runs = {c: (lambda c=c: self._query(c, db, granularity, "--max-res-n", value)[0])
+                        for c in ("structure", "structures")}
+                runs["build"] = lambda: CliRunner().invoke(_app(), [
+                    "build", "structures", "--structure-folder", str(_PDB), "--output-db", str(self.tmp / "none"),
+                    "--tmp-embedding-folder", str(self.tmp), "--granularity", granularity, "--max-res-n", value])
+                for command, run in runs.items():
+                    with self.subTest(command=command, granularity=granularity, value=value):
+                        r = run()
+                        self.assertEqual(r.exit_code, 2, r.output)
+                        self.assertIn(words, _text(r))
+                        self.assertIn("--max-res-n", _text(r))
+
     def test_store_and_granularity_must_agree(self):
         # exit status 1 before ESM3, naming the --granularity to use
         with patch("foldmatch.foldmatch.get_residue_model", Mock(side_effect=AssertionError("ESM3 was loaded"))):

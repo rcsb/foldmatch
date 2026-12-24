@@ -10,6 +10,7 @@ import typer
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from types import MappingProxyType
 from typing import Annotated, Any, List, Mapping, Optional, Tuple
@@ -170,8 +171,8 @@ _STRUCTURE_STORE_HELP = (
     "Also store each chain's structure record in the same pass (structure-conditioned 8-byte residue codes, "
     "CA coordinates and residue ids: about 30 B per residue), for the structural Stage 2; a one-time ~26 MB "
     "download. Chain and assembly databases: an assembly entry keeps every protein chain whatever --min-res (which "
-    "still selects the chains of the assembly embedding) and adds one chain vector per chain (4 B times the "
-    "embedding dimension)."
+    "still selects the chains of the assembly embedding), up to --max-res-n, and adds one chain vector per chain "
+    "(4 B times the embedding dimension)."
 )
 
 _STRUCTURE_SCORING_HELP = (
@@ -209,8 +210,27 @@ _STRUCTURE_ALIGN_WORKERS_HELP = (
     "pairs aligned, 2^28 residue pairs)."
 )
 _STRUCTURE_MIN_RES_HELP = (
-    "Minimum residue length for chains. With --granularity assembly --scoring structure every protein chain takes "
-    "part in the structural Stage 2; --min-res only decides which chains enter the assembly embedding (Stage 1)."
+    "Minimum residue length for chains. With --granularity assembly --scoring structure every protein chain (up to "
+    "--max-res-n) takes part in the structural Stage 2; --min-res only decides which chains enter the assembly "
+    "embedding (Stage 1) and count towards --max-res-n."
+)
+
+# build structures and query structure(s): the limit of fm-embedding from-structures assembly, same name and rule.
+_MAX_RES_N_HELP = (
+    "With --granularity assembly: stop adding an assembly's chains when its number of residues is greater than "
+    "<max_res_n>. The chain that takes the assembly over it is the last one: ESM3 runs on no chain after it, and the "
+    "embedding{store} leave the rest out. Chains are taken in the assembly's order; each counts its residues plus 2 "
+    "(the ESM3 BOS and EOS rows), and chains under --min-res are not counted. Default: no limit. Refused with "
+    "--granularity chain."
+)
+_BUILD_MAX_RES_N_HELP = (
+    _MAX_RES_N_HELP.format(store=" and the structure store")
+    + " Query the database with the same value (and --min-res)."
+)
+_QUERY_MAX_RES_N_HELP = (
+    _MAX_RES_N_HELP.format(store=" and the structural Stage 2") + " Use the value (and the --min-res) the database was "
+    "built with. Unlike --max-res, which refuses a query that is too long, it shortens it; with both, --max-res counts "
+    "the chains kept."
 )
 
 _FROM_SHARDS_HELP = (
@@ -347,6 +367,9 @@ def build_database_from_structures(
         min_res: Annotated[int, typer.Option(
             help='Minimum residue length for chains.'
         )] = 10,
+        max_res_n: Annotated[Optional[int], typer.Option(
+            help=_BUILD_MAX_RES_N_HELP
+        )] = None,
         use_gpu_index: Annotated[bool, typer.Option(
             help='Use GPU for FAISS index (requires faiss-gpu).'
         )] = False,
@@ -395,6 +418,7 @@ def build_database_from_structures(
     """Build an embedding database from structure files."""
 
     set_log_level(log_level)
+    _check_max_res_n(max_res_n, granularity)
 
     # Parse output_db into directory and prefix
     # Files will be saved as: {output_db}.index and {output_db}.metadata
@@ -439,6 +463,7 @@ def build_database_from_structures(
         devices=arg_devices(devices),
         strategy=strategy,
         structure_system=structure_system,
+        max_res_n=max_res_n or 0,
     )
 
     if not _is_rank_zero():
@@ -455,7 +480,7 @@ def build_database_from_structures(
         index_config=IndexConfig(nlist=ivf_nlist, nprobe=ivf_nprobe),
     )
     if structure_system is not None:
-        _build_structure_store(embedding_computer, embedding_db, structure_system, granularity)
+        _build_structure_store(embedding_computer, embedding_db, structure_system, granularity, max_res_n)
     if cleanup_embeddings:
         embedding_computer.remove_shards()
 
@@ -467,10 +492,11 @@ def _structure_record_kind(granularity) -> str:
     return ASSEMBLY_STRUCTURE_RECORD if Granularity(granularity) is Granularity.assembly else STRUCTURE_RECORD
 
 
-def _build_structure_store(embedding_computer, embedding_db, system, granularity):
+def _build_structure_store(embedding_computer, embedding_db, system, granularity, max_res_n: Optional[int] = None):
     """Rank 0, after the FAISS index: the structure store of ``granularity`` (chain or assembly entries) from this
-    run's shards (``create`` then ``validate`` against the FAISS ids, manifest last). A refusal removes only the
-    store's files and keeps the shards and the index."""
+    run's shards (``create`` then ``validate`` against the FAISS ids, manifest last; its build block names the
+    ``max_res_n`` of a build with one). A refusal removes only the store's files and keeps the shards and the
+    index."""
     from foldmatch.search.residue_shards import check_shards
     from foldmatch.structural.store import StructureStore, iter_structure_records
     granularity = Granularity(granularity)
@@ -484,6 +510,8 @@ def _build_structure_store(embedding_computer, embedding_db, system, granularity
         record, build = _code_store_build(embedding_computer.run_id, infos, from_shards=False)
         build["esm_revision"] = record["esm_revision"]
         build["min_res_n"] = record["min_res_n"]
+        if max_res_n is not None:
+            build["max_res_n"] = max_res_n
         store.create(iter_structure_records(shards, system, kind), system, build=build,
                      granularity=granularity.value)
         manifest = store.validate(embedding_db.db.chain_ids)
@@ -1074,8 +1102,11 @@ def query_database_from_structure(
             help='Maximum number of residues to embed (None for no limit), counted as --min-res counts them: with '
                  '"granularity=chain", those of the chain given by --chain-id, else of every protein chain of the '
                  'structure, together; with "granularity=assembly", those of every protein chain of the assembly '
-                 '(or asymmetric unit). Chains under --min-res are not counted. A longer query is refused, also '
-                 'under --scoring structure.'
+                 '(or asymmetric unit), or of those that --max-res-n keeps. Chains under --min-res are not '
+                 'counted. A longer query is refused, also under --scoring structure.'
+        )] = None,
+        max_res_n: Annotated[Optional[int], typer.Option(
+            help=_QUERY_MAX_RES_N_HELP
         )] = None,
         accelerator: Annotated[Accelerator, typer.Option(
             help='Device used for inference.'
@@ -1103,6 +1134,7 @@ def query_database_from_structure(
                                                             threshold=threshold, min_tm=min_tm,
                                                             on_pair_error=on_pair_error, chain_id=chain_id,
                                                             assembly_id=assembly_id, align_workers=align_workers)
+    _check_max_res_n(max_res_n, granularity)
     _refuse_output_over_inputs(output_file, files=[("the query structure file", query_structure)],
                                databases=[("the database", db_path)])
     set_hub_progress_bars(log_level)  # the models and the bundle come from the Hub; no Lightning pass
@@ -1110,12 +1142,14 @@ def query_database_from_structure(
     if scoring is StructureScoring.structure:
         granularity = Granularity(granularity)
         store = _open_structure_store(db_path, granularity)
+        _warn_of_another_max_res_n(store, max_res_n, min_res)
         with store:
             computer = _structure_query_computer(store, min_res=min_res, max_res=max_res, accelerator=accelerator)
             with _refusals():
                 if granularity is Granularity.assembly:
                     ids, vectors, queries = computer.assembly_queries(query_structure, structure_format,
-                                                                      assembly_id=assembly_id)
+                                                                      assembly_id=assembly_id,
+                                                                      max_res_n=max_res_n or 0)
                 else:
                     ids, vectors, queries = computer.chain_queries(query_structure, structure_format,
                                                                    chain_id=chain_id)
@@ -1136,7 +1170,8 @@ def query_database_from_structure(
         assembly_id=assembly_id,
         min_res=min_res,
         max_res=max_res,
-        accelerator=accelerator
+        accelerator=accelerator,
+        max_res_n=max_res_n or 0
     )
     _embedding_search(db_path, embedding_batches, top_k=top_k, threshold=threshold, use_gpu_index=use_gpu_index,
                       nprobe=nprobe, output_file=output_file, format_mode=format_mode)
@@ -1196,6 +1231,9 @@ def query_database_from_structures(
             help="Maximum number of residues to embed per query file (None for no limit), counted as 'query "
                  "structure' counts them for all its chains: a longer file is skipped with a warning."
         )] = None,
+        max_res_n: Annotated[Optional[int], typer.Option(
+            help=_QUERY_MAX_RES_N_HELP
+        )] = None,
         accelerator: Annotated[Accelerator, typer.Option(
             help='Device used for inference.'
         )] = Accelerator.auto,
@@ -1222,6 +1260,7 @@ def query_database_from_structures(
                                                             threshold=threshold, min_tm=min_tm,
                                                             on_pair_error=on_pair_error,
                                                             align_workers=align_workers)
+    _check_max_res_n(max_res_n, granularity)
     files = _query_structure_files(structure_folder, structure_format, file_extension)
     _refuse_output_over_inputs(output_file, files=[("a query structure file", f) for f in files],
                                databases=[("the database", db_path)])
@@ -1241,10 +1280,12 @@ def query_database_from_structures(
     if scoring is StructureScoring.structure:
         granularity = Granularity(granularity)
         store = _open_structure_store(db_path, granularity)
+        _warn_of_another_max_res_n(store, max_res_n, min_res)
         with store:
             computer = _structure_query_computer(store, min_res=min_res, max_res=max_res, accelerator=accelerator)
             # assembly: each file's whole-file query <stem>-0
-            compute = (computer.assembly_queries if granularity is Granularity.assembly else computer.chain_queries)
+            compute = (partial(computer.assembly_queries, max_res_n=max_res_n or 0)
+                       if granularity is Granularity.assembly else computer.chain_queries)
 
             def compute_one(path):
                 ids, vectors, file_queries = compute(path, structure_format)
@@ -1265,7 +1306,7 @@ def query_database_from_structures(
     foldmatch = load_foldmatch(min_res=min_res, max_res=max_res, accelerator=accelerator)
     batches = [(ids, vectors) for ids, vectors in _each(
         lambda p: structure_file_embeddings(foldmatch, p, structure_format=structure_format,
-                                            granularity=granularity)) if ids]
+                                            granularity=granularity, max_res_n=max_res_n or 0)) if ids]
     _embedding_search(db_path, batches, top_k=top_k, threshold=threshold, use_gpu_index=use_gpu_index,
                       nprobe=nprobe, output_file=output_file, format_mode=format_mode)
 
@@ -1294,7 +1335,7 @@ def _resolve_structure_scoring(scoring: StructureScoring, *, granularity, top_k:
                                      "--min-tm instead.", param_hint="--threshold")
         if chain_id is not None and granularity is Granularity.assembly:
             raise typer.BadParameter("an assembly query under --scoring structure is the whole assembly (or "
-                                     "asymmetric unit): every protein chain takes part. Use --granularity chain to "
+                                     "asymmetric unit), not one of its chains. Use --granularity chain to "
                                      "query one chain.", param_hint="--chain-id")
         if assembly_id is not None and granularity is Granularity.chain:
             raise typer.BadParameter("--assembly-id selects an assembly query: it needs --granularity assembly",
@@ -1321,6 +1362,30 @@ def _resolve_structure_scoring(scoring: StructureScoring, *, granularity, top_k:
     if min_tm is not None and not 0.0 <= min_tm <= 1.0:
         raise typer.BadParameter(f"must be a TM-score between 0 and 1, got {min_tm}", param_hint="--min-tm")
     return top_k, threshold, on_error
+
+
+def _check_max_res_n(max_res_n: Optional[int], granularity) -> None:
+    """Refuse (exit status 2), before anything is read, a --max-res-n below 1 or without assemblies."""
+    if max_res_n is None:
+        return
+    if Granularity(granularity) is not Granularity.assembly:
+        raise typer.BadParameter("stops adding the chains of an assembly: it needs --granularity assembly",
+                                 param_hint="--max-res-n")
+    if max_res_n < 1:
+        raise typer.BadParameter(f"must be at least 1, got {max_res_n}", param_hint="--max-res-n")
+
+
+def _warn_of_another_max_res_n(store, max_res_n: Optional[int], min_res: int) -> None:
+    """A warning when the query does not cut assemblies where ``store``'s build cut them: another --max-res-n, or the
+    same one with another --min-res (which chooses the chains that count towards it). An assembly over the limit then
+    has other chains in the query than in the database."""
+    def shown(limit, shortest):
+        return "without --max-res-n" if limit is None else f"with --max-res-n {limit} and --min-res {shortest}"
+    built, built_min_res = store.max_res_n, store.manifest().get("build", {}).get("min_res_n")
+    if built != max_res_n or (built is not None and built_min_res not in (None, min_res)):
+        logging.warning(f"The database was built {shown(built, built_min_res)} and this query runs "
+                        f"{shown(max_res_n, min_res)}: the two may keep different chains of an assembly over the "
+                        f"limit, which changes its scores. Use the build's values.")
 
 
 def _no_query_message(granularity: Granularity, *, chain_id: Optional[str] = None,

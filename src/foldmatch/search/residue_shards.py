@@ -6,8 +6,8 @@ of the sequence it was computed from:
 * builds, ``residue_codes``: the S4 target codes, ``uint8[L, 8]`` as ``L * 8`` bytes;
 * queries, ``query_encoding``: the S5 query encodings, ``float16[L, 64]`` little-endian as ``L * 128`` bytes;
 * structure databases with a structure store, ``structure_record`` (one chain per row) or
-  ``assembly_structure_record`` (one assembly entry per row, every protein chain of it; ``seq_sha1`` is then the
-  SHA-1 of its chains' ``seq_sha1`` concatenated in entry order): :mod:`foldmatch.structural.records`.
+  ``assembly_structure_record`` (one assembly entry per row, every protein chain of it, up to the pass's ``max_res_n``;
+  ``seq_sha1`` is then the SHA-1 of its chains' ``seq_sha1`` concatenated in entry order): :mod:`foldmatch.structural.records`.
 
 Columns ``id: string | embedding: list<float32> | <residue_output>: large_binary | seq_sha1: fixed_size_binary(20)``.
 ``large_binary`` has 64-bit offsets, so a row group may hold more than 2 GiB of payloads. ``seq_sha1`` is
@@ -72,9 +72,9 @@ QUERY_ENCODING = "query_encoding"
 #: the CA coordinates and residue ids), from ESM3 rows computed WITH coordinates. Structure input only.
 STRUCTURE_RECORD = "structure_record"
 #: Builds of assembly structure databases with a structure store (``build structures --granularity assembly
-#: --structure-store``): one payload per assembly entry holding every protein chain of the assembly
-#: (:func:`foldmatch.structural.records.pack_assembly`: per chain its copy, entity, entity_seq_id, seq_sha1, chain
-#: vector and ``structure_record``). The row's ``id`` is the entry id, its ``embedding`` the entry's embedding and its
+#: --structure-store``): one payload per assembly entry holding every protein chain of the assembly,
+#: up to the pass's ``max_res_n`` (:func:`foldmatch.structural.records.pack_assembly`: per chain its copy, entity, entity_seq_id,
+#: seq_sha1, chain vector and ``structure_record``). The row's ``id`` is the entry id, its ``embedding`` the entry's embedding and its
 #: ``seq_sha1`` the SHA-1 of the chains' ``seq_sha1`` concatenated in entry order. Structure input only.
 ASSEMBLY_STRUCTURE_RECORD = "assembly_structure_record"
 #: The structure-record kinds, chain and assembly: payloads of no fixed size per residue.
@@ -185,11 +185,13 @@ def _dist_version(name: str) -> Optional[str]:
 
 
 def pass_record(*, min_res_n: Optional[int] = None, esm_revision: Optional[str] = None,
-                accelerator: Optional[str] = None, world_size: Optional[int] = None) -> Dict[str, Any]:
+                accelerator: Optional[str] = None, world_size: Optional[int] = None,
+                max_res_n: Optional[int] = None) -> Dict[str, Any]:
     """The ``foldmatch.pass`` record of a residue pass (``PASS_KEYS``): ``min_res_n``, ``accelerator`` (the device
     type the module ran on: ``cpu``, ``cuda``, ``mps``), ``world_size`` (the pass's ranks), the ESM3 and encoder
     precision, the ESM3 revision, and the versions of FoldMatch, torch and esm and the platform of this process.
-    ``None`` where unknown."""
+    ``None`` where unknown. ``max_res_n``, the limit of an assembly pass that stops adding chains, is a key of the
+    record only when it is given."""
     from foldmatch import __version__
     return {
         "min_res_n": min_res_n,
@@ -202,6 +204,7 @@ def pass_record(*, min_res_n: Optional[int] = None, esm_revision: Optional[str] 
         "torch": _dist_version("torch"),
         "esm": _dist_version("esm"),
         "platform": f"{platform.system()}-{platform.machine()}",
+        **({} if max_res_n is None else {"max_res_n": max_res_n}),
     }
 
 

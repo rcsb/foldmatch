@@ -8,6 +8,31 @@ While the major version is `0`, breaking changes are released in a minor bump.
 
 ## [Unreleased]
 
+### Added
+
+- **`fm-search build structures`, `query structure` and `query structures` take
+  `--max-res-n`** with `--granularity assembly`, the option of `fm-embedding
+  from-structures assembly`: an assembly's chains stop being added once their
+  number of residues is greater than the value. ESM3 runs on no chain after
+  the one that passes it, and the embedding, the structure store and the
+  structural Stage 2 leave those chains out. Use the same value, and the same
+  `--min-res`, for a database and its queries: the structure store's manifest
+  records them (`build.max_res_n`, `build.min_res_n`), and `--scoring
+  structure` warns when a query's differ.
+  Without the option nothing changes. It is refused with `--granularity chain`.
+- `max_res_n` in `FoldMatch.residue_embedding_by_assembly` and
+  `residue_embedding_by_assembly_with_geometry`, and in
+  `StructureQueryComputer.assembly_queries`. `max_res` then counts the chains
+  kept.
+
+### Changed
+
+- **`fm-embedding from-structures assembly` accepts `--max-res-n` with
+  `--output-codes-folder`**, which it refused: an assembly's table holds the
+  codes of its chains up to the last one of the assembly embedding, chains
+  under `--min-res-n` that come before it included. The embeddings are those
+  of the same run without codes, and the Parquet metadata names the limit.
+
 ## [0.23.0] - 2026-12-23
 
 Embedding an assembly no longer builds it first, so large assemblies take far

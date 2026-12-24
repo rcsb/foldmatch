@@ -25,8 +25,9 @@ class AssemblyCompleteModule(ResiduePayloads, LightningModule):
     chains (those of at least min_res_n residues), in order, make the assembly embedding exactly as a plain pass
     makes it, and every chain is recorded (:meth:`ResiduePayloads._assembly_payload`: target codes, geometry, chain
     vector). The step then returns ``(assembly_embeddings, names, payloads, seq_sha1s)``. ``code_files``: the records
-    go to fm-embedding's code files (``--output-codes-folder``) instead of a build's shards. A record pass keeps every
-    chain, so ``max_res_n`` must be 0 (no truncation).
+    go to fm-embedding's code files (``--output-codes-folder``) instead of a build's shards. With ``max_res_n`` > 0 the
+    chains stop, for the embedding and the record alike, after the ``embedded`` one that takes the rows of the
+    ``embedded`` chains over it, where a plain pass stops: the assembly embedding is the plain pass's.
     """
 
     def __init__(
@@ -43,8 +44,6 @@ class AssemblyCompleteModule(ResiduePayloads, LightningModule):
         self.aggregator =  aggregator_model
         self.max_res_n = max_res_n
         self._init_residue_payloads(residue_head, residue_output, code_files)
-        if self.residue_output is not None and max_res_n != 0:
-            raise ValueError("an assembly record pass keeps every chain: max_res_n must be 0 (no truncation)")
 
     def on_predict_start(self):
         esm_to_device(self.esm3, self.device)  # the training state (esm_to_device); Lightning built it on the CPU
@@ -77,7 +76,15 @@ class AssemblyCompleteModule(ResiduePayloads, LightningModule):
         payloads = []
         digests = []
         for chains, name in prot_batch:
-            rows = [per_residue_embedding(self.esm3, protein) for protein, _ in chains]
+            rows = []
+            assembly_n_res = 0
+            for protein, info in chains:
+                rows.append(per_residue_embedding(self.esm3, protein))
+                if info.embedded:
+                    assembly_n_res += rows[-1].shape[0]
+                    if 0 < self.max_res_n < assembly_n_res:
+                        break
+            chains = chains[:len(rows)]
             assembly_embeddings.append(cat([r for r, (_, info) in zip(rows, chains) if info.embedded], dim=0))
             assembly_names.append(name)
             payload, digest = self._assembly_payload(name, chains, rows)

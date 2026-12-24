@@ -26,7 +26,8 @@ class EsmAssemblyFromStructure(StructureRowsDataset):
 
     With records (an assembly structure-record or code-file pass): (every protein chain of the assembly as
     (ESMProtein, AssemblyChainInfo) — foldmatch.structural.records.assembly_chains, whose embedded flag marks the
-    chains of at least min_res_n residues, those of the plain item —, item name); max_res_n must be 0.
+    chains of at least min_res_n residues, those of the plain item —, item name). With max_res_n > 0, the chains up to
+    the last one of the plain item: the shorter ones between them are kept, and not counted.
 
     An assembly without such a chain is skipped with a warning in both modes; a chain whose ESM3 input cannot be made
     stops the pass (IOError naming the item and the chain).
@@ -51,8 +52,6 @@ class EsmAssemblyFromStructure(StructureRowsDataset):
             max_res_n: int = 0
     ):
         super().__init__()
-        if records and max_res_n != 0:
-            raise ValueError("an assembly record pass keeps every chain: max_res_n must be 0 (no truncation)")
         self.min_res_n = min_res_n
         self.max_res_n = max_res_n
         # Every protein chain with its record info (assembly_chains), for structure records and code files
@@ -87,7 +86,7 @@ class EsmAssemblyFromStructure(StructureRowsDataset):
                     src_structure=src,
                     structure_format=self.structure_format,
                     assembly_id=assembly_id,
-                    min_res_n=0 if self.records else self.min_res_n,  # a record pass keeps every chain
+                    min_res_n=0 if self.records else self.min_res_n,  # a record pass keeps shorter ones
                     entities=self.records
                 )
                 chains = self.__record_chains(protein_chains, src_name, entry) if self.records \
@@ -119,9 +118,9 @@ class EsmAssemblyFromStructure(StructureRowsDataset):
         return protein_chain_list
 
     def __record_chains(self, protein_chains, src_name, entry):
-        # Every protein chain (A2), [] if none reaches min_res_n (the entry would have no embedding)
+        # Every protein chain (A2), up to max_res_n, [] if none reaches min_res_n (the entry would have no embedding)
         try:
-            chains = assembly_chains(protein_chains, protein_chains.entities, self.min_res_n)
+            chains = assembly_chains(protein_chains, protein_chains.entities, self.min_res_n, self.max_res_n)
         except MemoryError:
             raise
         except Exception as e:

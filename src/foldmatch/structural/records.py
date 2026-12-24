@@ -23,7 +23,7 @@ chain the pass could not record (the pass never raises; the store refuses it aft
 
 Assembly entries (``assembly_structure_record`` column): one payload per entry holding every protein chain of the
 assembly (:func:`assembly_chains`: all of them, whatever ``min_res_n``, which only selects the chains of the entry's
-embedding), in entry order, little-endian:
+embedding; in a pass with ``max_res_n``, up to the last chain of that embedding), in entry order, little-endian:
 ``"FMSA" | u32 version (1) | u32 n_chains (>= 1) | u32 vector_dim (>= 1)``, then per chain
 ``u32 copy | u32 entity bytes | u32 entity_seq_id bytes | u32 record bytes`` followed by ``entity`` (UTF-8),
 ``entity_seq_id`` (ASCII), the chain's ``seq_sha1`` (20 bytes), its chain vector (``vector_dim`` ``<f4``) and its
@@ -137,7 +137,7 @@ class AssemblyChainInfo:
     n_res: int
 
 
-def assembly_chains(structure, entities: "EntityInfo", min_res_n: int
+def assembly_chains(structure, entities: "EntityInfo", min_res_n: int, max_res_n: int = 0
                     ) -> List[Tuple["ESMProtein", AssemblyChainInfo]]:
     """Every protein chain of an assembly's structure (an AtomArray of get_structure_from_src, the whole file or one
     assembly), in ``protein_chains_with_sizes(structure, 0)`` order, each with its ESM3 input and its
@@ -145,6 +145,11 @@ def assembly_chains(structure, entities: "EntityInfo", min_res_n: int
     ``entities`` is the EntityInfo read with the structure (get_structure_from_src(..., entities=True)). ``structure``
     may also be the entry's ProteinChains (get_protein_chains_from_src with ``min_res_n`` 0), whose copies are then
     made one at a time.
+
+    With ``max_res_n`` > 0, the chains stop after the ``embedded`` one whose ESM3 rows (its residues, BOS and EOS) take
+    those of the embedded chains over it, where a plain pass with that ``max_res_n`` stops
+    (:class:`foldmatch.dataset.esm_assembly_from_structure.EsmAssemblyFromStructure`), so the embedded chains are that
+    pass's. The chains under ``min_res_n`` that come before it are kept and never counted; nothing is made after it.
 
     Per chain: :func:`~foldmatch.utils.esm.chain_parser.parse_chain` (the ProteinChain and the ESMProtein), then
     :func:`chain_geometry`; entity and entity_seq_id from ``entities.chain_entity(chain id, sequence)``. The chains
@@ -156,6 +161,7 @@ def assembly_chains(structure, entities: "EntityInfo", min_res_n: int
 
     chains = structure if isinstance(structure, ProteinChains) else protein_chains_with_sizes(structure, 0)
     out = []
+    rows = 0
     for atom_ch, n_res in chains:
         name = str(atom_ch.chain_id[0])
         copy = int(atom_ch.sym_id[0]) if "sym_id" in atom_ch.get_annotation_categories() else 0
@@ -171,6 +177,10 @@ def assembly_chains(structure, entities: "EntityInfo", min_res_n: int
         entity, eid = entities.chain_entity(name, protein_chain.sequence)
         out.append((protein, AssemblyChainInfo(geometry=geometry, copy=copy, entity=entity, entity_seq_id=eid,
                                                embedded=n_res >= min_res_n, n_res=int(n_res))))
+        if n_res >= min_res_n:
+            rows += len(protein) + 2
+            if 0 < max_res_n < rows:
+                break
     return out
 
 
@@ -387,8 +397,8 @@ def code_table(record: Optional[ChainRecord], code_bytes: int, include_ca: bool,
 
 def assembly_code_table(records: Optional[Sequence[ChainRecord]], code_bytes: int, include_ca: bool) -> dict:
     """The structure code table of an assembly entry: its chains' :func:`code_table` (with ``copy``) concatenated in
-    entry order (every protein chain of the assembly). ``records`` ``None`` (an entry the pass could not record)
-    gives an empty table."""
+    entry order (every protein chain of the assembly, or those up to the pass's ``max_res_n``). ``records``
+    ``None`` (an entry the pass could not record) gives an empty table."""
     tables = [code_table(record, code_bytes, include_ca, copy=True) for record in (records or ())]
     if not tables:
         return code_table(None, code_bytes, include_ca, copy=True)

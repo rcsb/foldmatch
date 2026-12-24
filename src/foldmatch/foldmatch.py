@@ -107,14 +107,25 @@ class FoldMatch:
             self,
             src_structure: StreamSrc,
             structure_format: StructureFormat = StructureFormat.mmcif,
-            assembly_id: str = None
+            assembly_id: str = None,
+            max_res_n: int = 0
     ):
+        """``{assembly id: ESM3 rows}`` of the protein chains of the assembly ``assembly_id`` (the whole file without
+        it), one per copy, concatenated; an empty dict without one of at least ``min_res`` residues.
+
+        With ``max_res_n`` > 0, chains stop being added once their rows (each chain's residues, BOS and EOS) exceed
+        it: the chains that ``build structures --granularity assembly --max-res-n`` embeds. ``max_res`` then counts
+        the residues of those chains only, still before any ESM3 pass."""
         self.__check_residue_embedding()
         self.__check_aggregator_embedding()
 
         # Each protein chain of the assembly, one per copy; none, an empty dict (as residue_embedding_by_chain gives)
-        embedding_ch = [self.__chain_embedding(atom_ch) for atom_ch in self.__protein_chains(
-            src_structure, structure_format, assembly_id=assembly_id)]
+        if max_res_n > 0:
+            embedding_ch = [per_residue_embedding(self.__residue_embedding, protein) for protein in
+                            self.__proteins_up_to(max_res_n, src_structure, structure_format, assembly_id)]
+        else:
+            embedding_ch = [self.__chain_embedding(atom_ch) for atom_ch in self.__protein_chains(
+                src_structure, structure_format, assembly_id=assembly_id)]
         if not embedding_ch:
             return {}
         assembly_id_value = assembly_id if assembly_id is not None else WHOLE_FILE_ASSEMBLY_ID
@@ -124,7 +135,8 @@ class FoldMatch:
             self,
             src_structure: StreamSrc,
             structure_format: StructureFormat = StructureFormat.mmcif,
-            assembly_id: str = None
+            assembly_id: str = None,
+            max_res_n: int = 0
     ):
         """``[(ESM3 rows [L + 2, 1536], AssemblyChainInfo)]`` of EVERY protein chain of the assembly ``assembly_id``
         (the whole file without it), one per copy, in the order of
@@ -133,17 +145,24 @@ class FoldMatch:
         :meth:`residue_embedding_by_assembly` embeds (at least ``min_res`` residues). One ESM3 pass per chain.
 
         ``max_res`` refuses the embedded chains' residues together (``n_res``, counted as ``min_res`` counts them), with
-        :meth:`residue_embedding_by_assembly`'s message, before any ESM3 input is made; never a truncation. A chain
+        :meth:`residue_embedding_by_assembly`'s message, before any ESM3 input is made; never a truncation. With
+        ``max_res_n`` > 0 the chains stop after the last one that :meth:`residue_embedding_by_assembly` embeds with it
+        (the shorter ones between them are kept), and ``max_res`` counts those, before any ESM3 pass. A chain
         whose ESM3 input cannot be made is refused (:class:`~foldmatch.structural.records.StructureRecordError`, a
         ValueError, naming the chain) before any ESM3 pass."""
         from foldmatch.structural.records import assembly_chains
         self.__check_residue_embedding()
         self.__check_aggregator_embedding()
         chains = get_protein_chains_from_src(src_structure, structure_format, assembly_id=assembly_id, entities=True)
-        embedded = [size for size in chains.sizes if size >= self.min_res]
-        self.__refuse_too_long(len(embedded), sum(embedded), None, assembly_id)
-        return [(per_residue_embedding(self.__residue_embedding, protein), info)
-                for protein, info in assembly_chains(chains, chains.entities, self.min_res)]
+        if max_res_n > 0:
+            kept = assembly_chains(chains, chains.entities, self.min_res, max_res_n)
+            embedded = [info.n_res for _, info in kept if info.embedded]
+            self.__refuse_too_long(len(embedded), sum(embedded), None, assembly_id, max_res_n)
+        else:
+            embedded = [size for size in chains.sizes if size >= self.min_res]
+            self.__refuse_too_long(len(embedded), sum(embedded), None, assembly_id)
+            kept = assembly_chains(chains, chains.entities, self.min_res)
+        return [(per_residue_embedding(self.__residue_embedding, protein), info) for protein, info in kept]
 
     def sequence_embedding(
             self,
@@ -200,12 +219,29 @@ class FoldMatch:
         self.__refuse_too_long(len(chains), sum(chains.sizes), chain_id, assembly_id)
         return (atom_ch for atom_ch, _ in chains)
 
-    def __refuse_too_long(self, n, n_res, chain_id=None, assembly_id=None):
-        # max_res: n chains (one per copy) of n_res residues together; none is never refused
+    def __proteins_up_to(self, max_res_n, src_structure, structure_format, assembly_id):
+        # The ESM3 inputs of the assembly's protein chains up to the one whose rows exceed max_res_n, where the build
+        # stops (EsmAssemblyFromStructure); no copy is made after it. The rows are known once a chain is parsed, so
+        # max_res is tested after that, and before any ESM3 pass
+        proteins, n_res, rows = [], 0, 0
+        for atom_ch, size in get_protein_chains_from_src(src_structure, structure_format, assembly_id=assembly_id,
+                                                         min_res_n=self.min_res):
+            proteins.append(parse_chain(atom_ch)[1])
+            n_res += size
+            rows += len(proteins[-1]) + 2
+            if rows > max_res_n:
+                break
+        self.__refuse_too_long(len(proteins), n_res, None, assembly_id, max_res_n)
+        return proteins
+
+    def __refuse_too_long(self, n, n_res, chain_id=None, assembly_id=None, max_res_n=0):
+        # max_res: n chains (one per copy) of n_res residues together; none is never refused. With max_res_n, they are
+        # the first ones of the assembly
         if self.max_res is not None and n and n_res > self.max_res:
             if chain_id is None:
                 where = "the structure" if assembly_id is None else f"assembly {assembly_id}"
-                counted = f"the {n} protein chain{'s' if n > 1 else ''} of {where}"
+                counted = f"the {'first ' if max_res_n > 0 else ''}{n} protein chain{'s' if n > 1 else ''} of {where}"
+                counted += f" (up to max_res_n {max_res_n})" if max_res_n > 0 else ""
             elif assembly_id is None:
                 counted = f"protein chain {chain_id}"
             else:
