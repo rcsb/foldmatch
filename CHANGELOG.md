@@ -8,11 +8,14 @@ While the major version is `0`, breaking changes are released in a minor bump.
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-23
+
 Embedding an assembly no longer builds it first, so large assemblies take far
 less memory, and those over `max_res` are refused in seconds. Nothing needs to
 be changed to upgrade from 0.22.0: every embedding, structure record and search
-result is the same, bit for bit. Two cases that failed before end differently
-(see *Changed*).
+result is the same, bit for bit, databases, structure stores and embedding
+files stay valid, and a source checkout keeps its native libraries. Two cases
+that failed before end differently (see *Changed*).
 
 ### Changed
 
@@ -3024,6 +3027,7 @@ explicit `--format-output` to pin the column order you expect.
 
 Not tracked in this file; see the git history and release tags.
 
+[0.23.0]: https://github.com/rcsb/foldmatch/releases/tag/v0.23.0
 [0.22.0]: https://github.com/rcsb/foldmatch/releases/tag/v0.22.0
 [0.21.0]: https://github.com/rcsb/foldmatch/releases/tag/v0.21.0
 [0.20.0]: https://github.com/rcsb/foldmatch/releases/tag/v0.20.0
