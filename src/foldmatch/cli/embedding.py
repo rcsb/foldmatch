@@ -75,9 +75,10 @@ _OUTPUT_ASSEMBLY_CODES_FOLDER_HELP = (
     "--min-res-n (which still chooses the chains of the assembly embedding): per residue its chain (label_asym_id for "
     "mmCIF), the chain's copy in the assembly (0 for the first or only one), its residue number (label_seq_id for "
     "mmCIF, the author number for PDB files), its insertion code and 8 integers (0-255); with --include-ca also its "
-    "CA coordinates (empty, or NaN, for a residue without one). Written in --output-format: <id>.csv (with a header) "
-    "or <id>.pt (a dict) per assembly, or <output-codes-name>-<rank>.parquet or .json.gz. Not with --max-res-n: every "
-    "chain is kept. An assembly with a chain whose codes cannot be computed gets an empty table, and the run exits "
+    "CA coordinates (empty, or NaN, for a residue without one). With --max-res-n, the rows stop after the last chain "
+    "of the assembly embedding. Written in --output-format: <id>.csv (with a header) "
+    "or <id>.pt (a dict) per assembly, or <output-codes-name>-<rank>.parquet or .json.gz. An assembly "
+    "with a chain whose codes cannot be computed gets an empty table, and the run exits "
     "with status 1 once every file is written. The esm-codes-s8 bundle (~26 MB) is downloaded once; on several nodes, "
     "or under srun or torchrun, run 'fm-embedding download-models' first."
 )
@@ -328,8 +329,10 @@ def from_structures_assembly(
             help='Consider only assembly chains with at least <min_res_n> residues.'
         )] = 0,
         max_res_n: Annotated[int, typer.Option(
-            help='Stop adding assembly chains when number of residues is greater than <max_res_n> residues. Not '
-                 'with --output-codes-folder, which keeps every chain.'
+            help='Stop adding assembly chains when number of residues is greater than <max_res_n> residues: the chain '
+                 'that takes the assembly over it is the last one embedded, and the last one in the tables of '
+                 '--output-codes-folder. Each chain counts its residues plus 2 (the ESM3 BOS and EOS rows); chains '
+                 'under --min-res-n are not counted. Default: no limit.'
         )] = sys.maxsize,
         output_codes_folder: Annotated[Optional[Path], typer.Option(
             exists=True,
@@ -370,10 +373,6 @@ def from_structures_assembly(
     if include_ca and codes is None:
         raise typer.BadParameter("adds CA coordinates to the structure codes of --output-codes-folder, which is not "
                                  "given.", param_hint="--include-ca")
-    if codes is not None and max_res_n != sys.maxsize:
-        raise typer.BadParameter("drops the chains past its residue count, and the structure codes of "
-                                 "--output-codes-folder keep every chain of an assembly: leave it out.",
-                                 param_hint="--max-res-n")
     set_log_level(log_level)
     import_lightning()  # the pass's modules import it
     from foldmatch.inference.assembly_complete_inference import predict
@@ -386,8 +385,7 @@ def from_structures_assembly(
             src_location=SrcLocation.stream,
             structure_format=structure_format,
             min_res_n=min_res_n,
-            # every chain with codes (sys.maxsize never truncates either)
-            max_res_n=0 if codes is not None else max_res_n,
+            max_res_n=max_res_n,
             batch_size=batch_size,
             num_workers=num_workers,
             num_nodes=num_nodes,

@@ -94,14 +94,18 @@ class EmbeddingComputer:
             devices: Devices = 'auto',
             strategy: Strategy = Strategy.auto,
             structure_system=None,
+            max_res_n: int = 0,
     ):
         """Compute chain or assembly embeddings from a directory of structure files.
 
         ``structure_system`` (a structure-code system or its name) also writes the structure records to the shards:
         each chain's (residue output ``structure_record``) at chain granularity, each assembly entry's, every protein
         chain of it whatever ``min_res`` (``assembly_structure_record``), at assembly granularity; read back with
-        :func:`foldmatch.structural.store.iter_structure_records`. Returns once every rank has left the pass, so rank 0
-        may read the shards."""
+        :func:`foldmatch.structural.store.iter_structure_records`. ``max_res_n`` > 0 (assembly granularity only)
+        stops adding an assembly's chains, to its embedding and its record, once their ESM3 rows exceed it
+        (:func:`foldmatch.inference.assembly_complete_inference.predict`). Returns once every rank has left the
+        pass, so rank 0 may read the shards."""
+        _refuse_max_res_n_of_chains(max_res_n, granularity)
         if file_extension is None:
             file_extension = default_structure_extension(structure_format)
 
@@ -151,6 +155,7 @@ class EmbeddingComputer:
                     src_location=SrcLocation.stream,
                     structure_format=structure_format,
                     min_res_n=min_res,
+                    max_res_n=max_res_n,
                     out_folder=self.embedding_folder,
                     out_name=self.out_name,
                     accelerator=accelerator,
@@ -458,6 +463,11 @@ def _wait_for_every_rank() -> None:
         dist.barrier()
 
 
+def _refuse_max_res_n_of_chains(max_res_n: int, granularity) -> None:
+    if max_res_n > 0 and Granularity(granularity) is not Granularity.assembly:
+        raise ValueError("max_res_n stops adding the chains of an assembly: it needs the assembly granularity")
+
+
 def compute_from_structure_file(
         query_structure: Path,
         structure_format: StructureFormat = StructureFormat.mmcif,
@@ -467,11 +477,13 @@ def compute_from_structure_file(
         min_res: int = 10,
         max_res: int = None,
         accelerator: Accelerator = Accelerator.auto,
+        max_res_n: int = 0,
 ) -> Iterator[tuple[list[str], np.ndarray]]:
     """Compute per-chain (or per-assembly) embeddings for a single structure
     file and yield them in the same ``(ids, [B, D] float32)`` batch shape as
     :meth:`get_embedding_batches`. A single structure produces one batch
-    containing all of its chains (or assemblies).
+    containing all of its chains (or assemblies). ``max_res_n``: see
+    :func:`structure_file_embeddings`.
     """
     query_path = Path(query_structure)
     if not query_path.exists():
@@ -479,10 +491,12 @@ def compute_from_structure_file(
 
     if granularity != 'chain' and granularity != 'assembly':
         raise ValueError(f"Unknown granularity value {granularity}")
+    _refuse_max_res_n_of_chains(max_res_n, granularity)  # before the models load
 
     foldmatch = load_foldmatch(min_res=min_res, max_res=max_res, accelerator=accelerator)
     ids, arr = structure_file_embeddings(foldmatch, query_path, structure_format=structure_format,
-                                         granularity=granularity, chain_id=chain_id, assembly_id=assembly_id)
+                                         granularity=granularity, chain_id=chain_id, assembly_id=assembly_id,
+                                         max_res_n=max_res_n)
     if ids:
         yield ids, arr
 
@@ -509,9 +523,12 @@ def load_foldmatch(min_res: int = 10, max_res: int = None, accelerator: Accelera
 def structure_file_embeddings(foldmatch, query_structure: Path,
                               structure_format: StructureFormat = StructureFormat.mmcif,
                               granularity: Granularity = Granularity.chain, chain_id: str = None,
-                              assembly_id: str = None):
+                              assembly_id: str = None, max_res_n: int = 0):
     """``(ids, [B, D] float32)`` of one structure file with a loaded FoldMatch (:func:`load_foldmatch`), as
-    :func:`compute_from_structure_file` computes them; a file without a chain to embed is refused (ValueError)."""
+    :func:`compute_from_structure_file` computes them; a file without a chain to embed is refused (ValueError).
+    ``max_res_n`` > 0 (assembly granularity only) stops adding the assembly's chains once their ESM3 rows exceed it
+    (:meth:`foldmatch.foldmatch.FoldMatch.residue_embedding_by_assembly`)."""
+    _refuse_max_res_n_of_chains(max_res_n, granularity)
     query_path = Path(query_structure)
     structure_name = query_path.stem
     logging.info(f"Processing residue embeddings: {structure_name}")
@@ -523,7 +540,8 @@ def structure_file_embeddings(foldmatch, query_structure: Path,
     ) if granularity == 'chain' else foldmatch.residue_embedding_by_assembly(
         src_structure=query_structure,
         structure_format=structure_format,
-        assembly_id=assembly_id
+        assembly_id=assembly_id,
+        max_res_n=max_res_n
     )
 
     if not residue_embeddings:

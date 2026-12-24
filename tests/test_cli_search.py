@@ -754,6 +754,7 @@ class TestCliSearch(unittest.TestCase):
                 predict.assert_called_once()
                 self.assertEqual(predict.call_args.kwargs["min_res_n"], 37)
                 self.assertEqual(predict.call_args.kwargs["batch_size"], 3)
+                self.assertEqual(predict.call_args.kwargs.get("max_res_n", 0), 0)  # no limit by default
 
     def test_29_build_chain_filter_keeps_chains_of_exactly_min_res(self):
         """Build-time chain selection keeps chains with >= min_res residues,

@@ -11,7 +11,8 @@ Three files sit next to a FAISS database ``P`` = ``{db_folder}/{index_name}``:
   the ``.bin``. A chain database (granularity ``chain``) has one chain per entry, ``ord`` 0, ``copy`` 0, and
   ``entity``, ``entity_seq_id`` and ``vector`` NULL. An assembly database (granularity ``assembly``, from
   ``assembly_structure_record`` shards) has every protein chain of each assembly entry, in entry order, whatever the
-  build's ``min_res_n`` (which only chooses the chains of the entry's embedding; chains without a CA atom included),
+  build's ``min_res_n`` (which only chooses the chains of the entry's embedding; chains without a CA atom included)
+  and, for a build with ``--max-res-n`` (the manifest's ``build.max_res_n``), up to the last chain of that embedding,
   each with its copy, entity, entity_seq_id and chain vector (``vector_dim`` float32, little-endian). A ``meta``
   table holds the build's totals; create() writes it last.
 * ``P.structures.json``: the manifest, the commit point, written last by :meth:`StructureStore.validate` once every
@@ -438,6 +439,12 @@ class StructureStore:
     def granularity(self) -> str:
         """``"chain"`` or ``"assembly"`` (the manifest's)."""
         return self.manifest()["granularity"]
+
+    @property
+    def max_res_n(self) -> Optional[int]:
+        """The build's ``--max-res-n``, past which an assembly entry has no more chains; None for a build without
+        it."""
+        return self.manifest().get("build", {}).get("max_res_n")
 
     @property
     def vector_dim(self) -> Optional[int]:

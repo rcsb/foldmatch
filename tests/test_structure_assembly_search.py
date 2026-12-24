@@ -229,6 +229,22 @@ class AssemblyQueriesTest(_Fixture):
         _, vectors, _ = self.computer.assembly_queries(self.paths["1acb"], assembly_id="1")
         self.assertEqual(vectors[0].tobytes(), np.asarray(self.stage1["1acb-1"], np.float32).tobytes())
 
+    def test_max_res_n(self):
+        """The query stops at the chain a build stops at, its Stage-1 vector the embedding scoring's (A alone is
+        embedded, 243 rows a copy; B before the last chain is kept)."""
+        from foldmatch.search.embedding_computer import structure_file_embeddings
+        for max_res_n, kept in ((100, 1), (243, 3), (486, 4), (0, 4)):
+            with self.subTest(max_res_n=max_res_n):
+                ids, vectors, queries = self.computer.assembly_queries(self.paths["1acb"], assembly_id="1",
+                                                                       max_res_n=max_res_n)
+                self.assertEqual(queries["1acb-1"].chain_keys, (("A", 0), ("B", 0), ("A", 1), ("B", 1))[:kept])
+                want_ids, want = structure_file_embeddings(
+                    self.computer.foldmatch, self.paths["1acb"], granularity=Granularity.assembly, assembly_id="1",
+                    max_res_n=max_res_n)
+                self.assertEqual((ids, vectors.tobytes()), (want_ids, want.tobytes()))
+        with self.assertRaisesRegex(ValueError, "assembly granularity"):
+            structure_file_embeddings(self.computer.foldmatch, self.paths["1acb"], max_res_n=100)
+
     def test_no_embedded_chain(self):
         with patch.object(self.computer.foldmatch, "min_res", 1000):
             self.assertEqual(self.computer.assembly_queries(self.paths["1acb"])[0], [])

@@ -1,5 +1,6 @@
 import dataclasses
 import logging
+import sys
 from datetime import timedelta
 from pathlib import Path
 from typing import Optional
@@ -53,7 +54,8 @@ def predict(
     the rows exceed it).
 
     ``residue_output="assembly_structure_record"`` (``build structures --granularity assembly --structure-store``)
-    also records every protein chain of each assembly, whatever ``min_res_n`` (P11 step 5, A2): structure input,
+    also records every protein chain of each assembly, whatever ``min_res_n`` (P11 step 5, A2; up to ``max_res_n``, see
+    below): structure input,
     ``scoring_system`` a structure-code system (:mod:`foldmatch.structural.system`; ``None`` = ``esm-codes-s8``), and
     each payload the entry's assembly structure record (:func:`foldmatch.structural.records.pack_assembly`: per chain
     the system's target codes of the ESM3 rows computed with coordinates, the geometry, entity, entity_seq_id, copy
@@ -68,9 +70,11 @@ def predict(
     (:func:`~foldmatch.inference.chain_complete_inference.predict`): an assembly with a chain whose codes cannot be
     computed gets an empty table and the call raises :class:`~foldmatch.errors.MissingResidueCodesError` at the end.
 
-    A record pass keeps every chain: ``max_res_n`` must be 0 with ``residue_output`` or ``out_codes_folder``. Every
-    refusal comes before ESM3 loads. Without them nothing changes: same module, same writer, same outputs byte for
-    byte, same predictions ``(assembly_embeddings, ids)``."""
+    With ``max_res_n`` > 0, ``residue_output`` and ``out_codes_folder`` record the chains up to the last one of the
+    assembly embedding, the shorter ones between them included (:func:`foldmatch.structural.records.assembly_chains`);
+    ESM3 runs on no other chain, and the embedding is that of a pass without them. The code files in Parquet name the
+    limit in their pass record. Every refusal comes before ESM3 loads. Without them nothing changes: same module, same writer, same outputs
+    byte for byte, same predictions ``(assembly_embeddings, ids)``."""
     logger = logging.getLogger(__name__)
 
     residue_output = check_residue_output(residue_output)
@@ -83,8 +87,6 @@ def predict(
         raise ValueError("out_codes_name and out_codes_ca are for the structure codes of out_codes_folder, which is "
                          "not given")
     records = residue_output is not None or out_codes_folder is not None
-    if records and max_res_n != 0:
-        raise ValueError("an assembly record pass keeps every chain: max_res_n must be 0 (no truncation)")
     if scoring_system is not None and not records:
         raise ValueError("scoring_system is only used with residue_output or out_codes_folder, and neither is given")
     residue_head = None
@@ -93,7 +95,8 @@ def predict(
     if out_codes_folder is not None:
         codes = structure_codes_pass(out_codes_folder, out_folder=out_folder, out_name=out_name,
                                      out_codes_name=out_codes_name, scoring_system=scoring_system,
-                                     min_res_n=min_res_n, include_ca=out_codes_ca, kind=ASSEMBLY_STRUCTURE_RECORD)
+                                     min_res_n=min_res_n, include_ca=out_codes_ca, kind=ASSEMBLY_STRUCTURE_RECORD,
+                                     max_res_n=max_res_n if 0 < max_res_n < sys.maxsize else None)
     elif residue_output is not None:
         shard_system = check_structure_record_pass(scoring_system, kind=ASSEMBLY_STRUCTURE_RECORD,
                                                   out_folder=out_folder, out_format=out_format)
@@ -145,6 +148,7 @@ def predict(
         module = AssemblyCompleteModule(
             res_model=res_model,
             aggregator_model=aggregator_model,
+            max_res_n=max_res_n,
             residue_head=codes.head,
             residue_output=codes.residue_output,
             code_files=True,
@@ -157,6 +161,7 @@ def predict(
         ) if residue_output is None else AssemblyCompleteModule(
             res_model=res_model,
             aggregator_model=aggregator_model,
+            max_res_n=max_res_n,
             residue_head=residue_head,
             residue_output=residue_output,
         )

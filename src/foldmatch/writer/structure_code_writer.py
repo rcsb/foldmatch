@@ -8,7 +8,8 @@ gets an empty table.
 
 An assembly's table (``from-structures assembly``, record kind ``assembly_structure_record``;
 :func:`foldmatch.structural.records.assembly_code_table`) is its chains' tables one after the other, in entry order
-(every protein chain of the assembly, whatever ``--min-res-n``), with a ``copy`` column after ``chain``: the chain's
+(every protein chain of the assembly, whatever ``--min-res-n``; with ``--max-res-n``, up to the last chain of the
+assembly embedding), with a ``copy`` column after ``chain``: the chain's
 copy in the assembly (0 in a whole-file entry ``<stem>-0``). An assembly with a chain whose codes could not be computed
 gets an empty table. Formats (``[copy]``: assembly tables only):
 
@@ -189,7 +190,8 @@ class ParquetStructureCodeWriter(BasePredictionWriter):
     a rank without rows."""
 
     def __init__(self, output_path, codes_name, system, *, include_ca=False, min_res_n=None, esm_revision=None,
-                 write_interval="batch", buffer_size=16384, byte_budget=DEFAULT_BYTE_BUDGET, kind=STRUCTURE_RECORD):
+                 write_interval="batch", buffer_size=16384, byte_budget=DEFAULT_BYTE_BUDGET, kind=STRUCTURE_RECORD,
+                 max_res_n=None):
         super().__init__(write_interval)
         self.out_path = output_path
         self.codes_name = codes_name
@@ -199,7 +201,7 @@ class ParquetStructureCodeWriter(BasePredictionWriter):
         self.copy = self.kind == ASSEMBLY_STRUCTURE_RECORD
         self.buffer_size = buffer_size
         self.byte_budget = int(byte_budget)
-        self._pass = {"min_res_n": min_res_n, "esm_revision": esm_revision}
+        self._pass = {"min_res_n": min_res_n, "esm_revision": esm_revision, "max_res_n": max_res_n}
         self._schema = structure_code_table_schema(system, pass_record(**self._pass), include_ca=self.include_ca,
                                                    copy=self.copy)
         self._writer = None
@@ -272,13 +274,15 @@ class ParquetStructureCodeWriter(BasePredictionWriter):
 
 
 def structure_code_writer(out_format, codes_folder, codes_name, system, *, include_ca=False, min_res_n=None,
-                          esm_revision=None, kind=STRUCTURE_RECORD):
+                          esm_revision=None, kind=STRUCTURE_RECORD, max_res_n=None):
     """The writer of an fm-embedding pass's structure codes in ``out_format`` (module docstring), of chains
-    (``kind`` ``structure_record``) or assemblies (``assembly_structure_record``)."""
+    (``kind`` ``structure_record``) or assemblies (``assembly_structure_record``; ``max_res_n`` their pass's limit,
+    kept in the Parquet pass record)."""
     fmt = getattr(out_format, "value", out_format)
     if fmt == "parquet":
         return ParquetStructureCodeWriter(codes_folder, codes_name, system, include_ca=include_ca,
-                                          min_res_n=min_res_n, esm_revision=esm_revision, kind=kind)
+                                          min_res_n=min_res_n, esm_revision=esm_revision, kind=kind,
+                                          max_res_n=max_res_n)
     if fmt == "json":
         return JsonStructureCodeStorage(codes_folder, codes_name, system.code_bytes, include_ca, kind=kind)
     cls = TensorStructureCodeWriter if fmt == "pt" else CsvStructureCodeWriter

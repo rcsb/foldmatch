@@ -381,6 +381,8 @@ class ResidueCodesPass:
     #: The record kind of a structure-code pass: ``structure_record`` (one table per chain, ``from-structures chain``)
     #: or ``assembly_structure_record`` (one table per assembly, ``from-structures assembly``).
     structure_kind: str = STRUCTURE_RECORD
+    #: The limit of an assembly pass that stops adding chains (``--max-res-n``); None without one.
+    max_res_n: Optional[int] = None
 
     @property
     def system(self):
@@ -406,7 +408,8 @@ class ResidueCodesPass:
             from foldmatch.writer.structure_code_writer import structure_code_writer
             return structure_code_writer(out_format, self.out_codes_folder, self.out_codes_name, self.system,
                                          include_ca=self.include_ca, min_res_n=self.min_res_n,
-                                         esm_revision=ESM_REVISION, kind=self.structure_kind)
+                                         esm_revision=ESM_REVISION, kind=self.structure_kind,
+                                         max_res_n=self.max_res_n)
         return residue_code_writer(out_format, self.out_codes_folder, self.out_codes_name, self.prepared.system,
                                    min_res_n=self.min_res_n, esm_revision=ESM_REVISION)
 
@@ -691,7 +694,8 @@ def residue_codes_pass(src_stream, out_codes_folder, *, min_res_n: int = 0, out_
 
 def structure_codes_pass(out_codes_folder, *, out_folder=None, out_name: str = "inference",
                          out_codes_name: Optional[str] = None, scoring_system=None, min_res_n: int = 0,
-                         include_ca: bool = False, kind: str = STRUCTURE_RECORD) -> ResidueCodesPass:
+                         include_ca: bool = False, kind: str = STRUCTURE_RECORD,
+                         max_res_n: Optional[int] = None) -> ResidueCodesPass:
     """The first checks of a pass with structure codes (``from-structures chain|assembly --output-codes-folder``,
     ``kind`` ``structure_record`` or ``assembly_structure_record``), before the structures are read: the codes folder
     is not ``out_folder`` (a ValueError) and is an existing folder; the structure-code system (``None`` =
@@ -710,7 +714,8 @@ def structure_codes_pass(out_codes_folder, *, out_folder=None, out_name: str = "
         else _structure_system.registered(scoring_system)
     return ResidueCodesPass(None, None, None, out_codes_folder,
                             default_codes_name(out_name) if out_codes_name is None else out_codes_name, min_res_n,
-                            structure_system=system, include_ca=bool(include_ca), structure_kind=kind)
+                            structure_system=system, include_ca=bool(include_ca), structure_kind=kind,
+                            max_res_n=max_res_n)
 
 
 def fasta_item_ids(fasta, min_res_n: int, out_format, *folders) -> Optional[List[str]]:

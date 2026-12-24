@@ -125,7 +125,38 @@ class FoldMatchTest(_Case):
         with self.assertRaisesRegex(ValueError, f"the {_COPIES} copies of protein chain B in assembly 1 have"):
             FoldMatch(max_res=100).residue_embedding(self.path, chain_id="B", assembly_id="1")
         self.assertEqual(self.done, [])
+        # max_res_n 0 is no limit: the same refusal, from the list alone
+        with self.assertRaisesRegex(ValueError, message):
+            api.residue_embedding_by_assembly(self.path, assembly_id="1", max_res_n=0)
+        self.assertEqual(self.done, [])
         self.assertEqual(len(FoldMatch(max_res=total).residue_embedding_by_assembly(self.path, assembly_id="1")), 1)
+
+
+    def test_max_res_n(self):
+        """The chains a build with that max_res_n embeds (BuildTest.test_max_res_n), and no copy made after them."""
+        api = FoldMatch()
+        for max_res_n, chains in ((1, 1), (242, 1), (243, 2), (307, 2), (308, 3), (550, 3), (551, 4),
+                                  (10 ** 9, 2 * _COPIES)):
+            for call in (api.residue_embedding_by_assembly, api.residue_embedding_by_assembly_with_geometry):
+                with self.subTest(max_res_n=max_res_n, method=call.__name__):
+                    self.done.clear()
+                    result = call(self.path, assembly_id="1", max_res_n=max_res_n)
+                    self.assert_proteins([step for step in self.done if step != "copy"], self.expected[:chains])
+                    self.assertEqual(self.done.count("copy"), (chains + 1) // 2)
+                    rows = len(result["1"]) if isinstance(result, dict) else sum(len(r) for r, _ in result)
+                    self.assertEqual(rows, sum(len(p) + 2 for p in self.expected[:chains]))
+
+    def test_max_res_counts_the_chains_that_max_res_n_keeps(self):
+        # max_res_n 308 keeps A, B and the second A: 241 + 63 + 241 residues
+        for name in ("residue_embedding_by_assembly", "residue_embedding_by_assembly_with_geometry"):
+            with self.subTest(method=name):
+                self.done.clear()
+                self.assertTrue(getattr(FoldMatch(max_res=545), name)(self.path, assembly_id="1", max_res_n=308))
+                self.done.clear()
+                with self.assertRaisesRegex(ValueError, r"the first 3 protein chains of assembly 1 \(up to max_res_n "
+                                                        r"308\) have 545 residues \(max 544 residues\)"):
+                    getattr(FoldMatch(max_res=544), name)(self.path, assembly_id="1", max_res_n=308)
+                self.assertEqual(self.done, ["copy"] * 2)  # before any ESM3 pass
 
 
 class BuildTest(_Case):
@@ -164,9 +195,16 @@ class BuildTest(_Case):
                 self.assertEqual(steps[0], steps[1])
                 self.assertEqual(steps[0][3], chains)
 
-    def test_records_keep_every_chain(self):
-        with self.assertRaisesRegex(ValueError, "keeps every chain"):
-            self.items(records=True, max_res_n=100)
+    def test_max_res_n_with_records(self):
+        """A record pass stops where the plain pass stops, and makes no copy after it."""
+        for max_res_n in (1, 242, 243, 307, 308, 550, 551, 615, 616, 10 ** 9):
+            with self.subTest(max_res_n=max_res_n):
+                self.done.clear()
+                plain = self.items(max_res_n=max_res_n)
+                copies = self.done[:]
+                self.done.clear()
+                self.assert_proteins([protein for protein, _ in self.items(records=True, max_res_n=max_res_n)], plain)
+                self.assertEqual(self.done, copies)
 
     def test_the_provider_reads_once(self):
         provider = StructureProvider()

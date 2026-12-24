@@ -259,10 +259,10 @@ class AssemblyModuleTest(unittest.TestCase):
         cls.tmp = Path(tempfile.mkdtemp())
         cls.path = _two_copies(cls.tmp)
 
-    def _items(self, records, min_res_n=100):
+    def _items(self, records, min_res_n=100, **kwargs):
         from foldmatch.dataset.esm_assembly_from_structure import EsmAssemblyFromStructure
         return list(EsmAssemblyFromStructure([("1acb", str(self.path), "1acb")], SrcLocation.stream,
-                                             min_res_n=min_res_n, records=records))
+                                             min_res_n=min_res_n, records=records, **kwargs))
 
     def _module(self, **kwargs):
         from foldmatch.modules.assembly_complete_module import AssemblyCompleteModule
@@ -311,9 +311,29 @@ class AssemblyModuleTest(unittest.TestCase):
         self.assertEqual(len(digests[0]), 20)
         self.assertEqual(tuple(emb.shape), (1, 1536))
 
+    def test_max_res_n(self):
+        """The record and the embedding stop at the same chain, the embedding a plain pass gives; B (under min_res_n)
+        is recorded where it comes before that chain, and never counted. The dataset and the module agree: a module
+        given every chain stops where the dataset does. A has 243 rows."""
+        everything = self._items(True)
+        for max_res_n, kept in ((1, 1), (242, 1), (243, 3), (308, 3), (485, 3), (486, 4), (10 ** 9, 4)):
+            with self.subTest(max_res_n=max_res_n):
+                plain = self._step(self._module(max_res_n=max_res_n), self._items(False, max_res_n=max_res_n))
+                items = self._items(True, max_res_n=max_res_n)
+                self.assertEqual(len(items[0][0]), kept)
+                module = self._module(max_res_n=max_res_n, residue_head=self.head,
+                                      residue_output=ASSEMBLY_STRUCTURE_RECORD)
+                got = [self._step(module, given) for given in (items, everything)]
+                self.assertEqual(module.residue_failures, 0)
+                for emb, names, payloads, digests in got:
+                    self.assertEqual(emb.numpy().tobytes(), plain[0].numpy().tobytes())
+                    records = unpack_assembly(payloads[0], 8)
+                    self.assertEqual([(r.name, r.copy) for r, _ in records],
+                                     [("A", 0), ("B", 0), ("A", 1), ("B", 1)][:kept])
+                    self.assertEqual(digests[0], hashlib.sha1(b"".join(d for _, d in records)).digest())
+                self.assertEqual(got[0][2:], got[1][2:])
+
     def test_record_pass_refusals(self):
-        with self.assertRaisesRegex(ValueError, "max_res_n must be 0"):
-            self._module(max_res_n=500, residue_head=self.head, residue_output=ASSEMBLY_STRUCTURE_RECORD)
         with self.assertRaisesRegex(ValueError, "go together"):
             self._module(residue_output=ASSEMBLY_STRUCTURE_RECORD)
 
@@ -461,8 +481,6 @@ class AssemblyPredictRefusalTest(unittest.TestCase):
             path = _no_assemblies(tmp)
             src = [(path.stem, str(path), path.stem)]
             cases = (
-                (dict(residue_output=ASSEMBLY_STRUCTURE_RECORD, max_res_n=500, out_folder=tmp,
-                      out_format=OutFormat.parquet), "max_res_n must be 0"),
                 (dict(residue_output=STRUCTURE_RECORD, out_folder=tmp, out_format=OutFormat.parquet),
                  "records assembly_structure_record, not structure_record"),
                 (dict(residue_output=ASSEMBLY_STRUCTURE_RECORD, out_folder=tmp, out_format=OutFormat.csv),

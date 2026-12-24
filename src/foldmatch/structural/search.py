@@ -283,7 +283,7 @@ class StructureQueryComputer:
         arr = (np.ascontiguousarray(np.stack(vectors)) if vectors else np.zeros((0, 0), np.float32))
         return ids, arr, queries
 
-    def assembly_queries(self, path, structure_format="mmcif", assembly_id: Optional[str] = None
+    def assembly_queries(self, path, structure_format="mmcif", assembly_id: Optional[str] = None, max_res_n: int = 0
                          ) -> Tuple[List[str], np.ndarray, Dict[str, "AssemblyRecord"]]:
         """``([id], vectors float32 [1, D], {id: AssemblyRecord})`` of the file's assembly ``assembly_id``, or of the
         whole file without it; id ``<file stem>-<assembly_id>`` (``<file stem>-0`` for the whole file) as the build
@@ -296,8 +296,10 @@ class StructureQueryComputer:
         embedding scoring's assembly vector bit for bit. No such chain: ``([], (0, 0), {})`` (the caller refuses, as
         for embedding scoring). Refused (:class:`~foldmatch.errors.RefusalError`, naming the file and the chain):
         query encodings that are not finite, and an assembly without a chain with a CA atom. ``max_res`` refuses as
-        in the embedding scoring; never a truncation. ESM3 and the aggregator run outside the one-thread BLAS limit;
-        the record (its Stage A) is built after them, inside it."""
+        in the embedding scoring; never a truncation. ``max_res_n`` > 0 truncates: the query, its Stage-1 vector and
+        its chains alike, is the assembly up to the chain that takes the rows of the embedded chains over it, as
+        ``build structures --max-res-n`` stores an entry. ESM3 and the aggregator run outside the one-thread BLAS
+        limit; the record (its Stage A) is built after them, inside it."""
         import torch
         from foldmatch.errors import RefusalError
         from foldmatch.structural.assembly import AssemblyChain, AssemblyRecord
@@ -305,7 +307,7 @@ class StructureQueryComputer:
         from foldmatch.utils.structure_parser import WHOLE_FILE_ASSEMBLY_ID
         path = Path(path)
         chains = self.foldmatch.residue_embedding_by_assembly_with_geometry(
-            src_structure=path, structure_format=structure_format, assembly_id=assembly_id)
+            src_structure=path, structure_format=structure_format, assembly_id=assembly_id, max_res_n=max_res_n)
         embedded = [rows for rows, info in chains if info.embedded]
         if not embedded:
             return [], np.zeros((0, 0), np.float32), {}
