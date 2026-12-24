@@ -1,6 +1,6 @@
 # FoldMatch
 
-**Version** 0.23.0
+**Version** 0.24.0
 
 
 ## Overview
