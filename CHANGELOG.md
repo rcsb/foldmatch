@@ -8,6 +8,14 @@ While the major version is `0`, breaking changes are released in a minor bump.
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-24
+
+`--max-res-n`, which limits how much of a large assembly is embedded, now works
+in `fm-search` and together with `--output-codes-folder`. Nothing needs to be
+changed to upgrade from 0.23.0: without the option every result is the same,
+databases, structure stores and embedding files stay valid, and a source
+checkout keeps its native libraries.
+
 ### Added
 
 - **`fm-search build structures`, `query structure` and `query structures` take
@@ -3052,6 +3060,7 @@ explicit `--format-output` to pin the column order you expect.
 
 Not tracked in this file; see the git history and release tags.
 
+[0.24.0]: https://github.com/rcsb/foldmatch/releases/tag/v0.24.0
 [0.23.0]: https://github.com/rcsb/foldmatch/releases/tag/v0.23.0
 [0.22.0]: https://github.com/rcsb/foldmatch/releases/tag/v0.22.0
 [0.21.0]: https://github.com/rcsb/foldmatch/releases/tag/v0.21.0
